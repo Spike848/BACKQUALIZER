@@ -1,0 +1,571 @@
+#include <JuceHeader.h>
+#if JUCE_WINDOWS
+ extern "C" __declspec(dllimport) long __stdcall SetCurrentProcessExplicitAppUserModelID (const wchar_t*);
+ #pragma comment(lib, "shell32.lib")
+#endif
+#include "MainComponent.h"
+#include "MainComponent.cpp.inc"
+#include "PresetIO.h"
+
+class BackqualizerApp : public juce::JUCEApplication
+{
+public:
+    const juce::String getApplicationName() override    { return "BACKQUALIZER"; }
+    const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
+    bool moreThanOneInstanceAllowed() override          { return false; }
+
+    void initialise (const juce::String& commandLine) override
+    {
+        auto args = juce::StringArray::fromTokens (commandLine, true);
+        if (args[0] == "--snapshot")
+        {
+            juce::File dir (args[1].unquoted());
+            auto* mc = new MainComponent();
+            snapHolder = std::make_unique<ScaledContent> (mc, 1380, 560, ScaledContent::Mode::fill);
+            juce::Timer::callAfterDelay (1500, [this, dir]
+            {
+                auto shot = [] (juce::Component& c, int w, int h, const juce::File& f)
+                {
+                    c.setSize (w, h);
+                    auto img = c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+                    f.deleteFile();
+                    juce::FileOutputStream os (f);
+                    juce::PNGImageFormat().writeImageToStream (img, os);
+                };
+                shot (*snapHolder, 1500, 860, dir.getChildFile ("main_1500.png"));
+                shot (*snapHolder, 1000, 600, dir.getChildFile ("main_1000.png"));
+                shot (*snapHolder, 700, 420, dir.getChildFile ("main_700.png"));
+                snapHolder->setZoom (1.25f);
+                shot (*snapHolder, 1500, 860, dir.getChildFile ("main_zoom125.png"));
+                snapHolder->setZoom (1.0f);
+
+                for (int k = 0; k < 5; ++k)
+                {
+                    auto inst = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));
+                    inst->prepareToPlay (48000.0, 256);
+                    auto* ed = inst->createEditorIfNeeded();
+                    inst->editorBeingDeleted (ed);   // l'editor sara' distrutto dal contenitore
+                    const int w = ed->getWidth(), h = ed->getHeight();
+                    {
+                        ScaledContent sc (ed, w, h, ScaledContent::Mode::fit);
+                        shot (sc, w, h, dir.getChildFile ("fx" + juce::String (k) + "_100.png"));
+                        shot (sc, w * 6 / 10, h * 6 / 10, dir.getChildFile ("fx" + juce::String (k) + "_60.png"));
+                    }
+                }
+                for (int sz : { 16, 20, 24, 32 })
+                {
+                    auto ti = makeIconImage (juce::ImageCache::getFromMemory (BinaryData::tray_png, BinaryData::tray_pngSize), sz);
+                    auto big = ti.rescaled (sz * 8, sz * 8, juce::Graphics::lowResamplingQuality);   // ingrandita per controllo
+                    juce::File f = dir.getChildFile ("tray_" + juce::String (sz) + ".png");
+                    f.deleteFile();
+                    juce::FileOutputStream os (f);
+                    juce::PNGImageFormat().writeImageToStream (big, os);
+                }
+                snapHolder.reset();
+                quit();
+            });
+            return;
+        }
+        if (args[0] == "--test-apo")
+        {
+            runApoTest (juce::File (args[1].unquoted()), juce::File (args[2].unquoted()));
+            quit();
+            return;
+        }
+        if (args[0] == "--test-sesx")
+        {
+            runSesxTest (juce::File (args[1].unquoted()), juce::File (args[2].unquoted()), juce::File (args[3].unquoted()));
+            quit();
+            return;
+        }
+        if (args[0] == "--test-plugin")
+        {
+            runPluginTest (args[1].unquoted(), juce::File (args[2].unquoted()));
+            return;
+        }
+       #if JUCE_WINDOWS
+        // identità propria nella barra delle applicazioni (evita icone vecchie in cache di Windows)
+        SetCurrentProcessExplicitAppUserModelID (L"BACKQUALIZER.App");
+       #endif
+        mainWindow = std::make_unique<MainWindow>();
+        trayIcon = std::make_unique<TrayIcon> (*mainWindow);
+        mainWindow->onHiddenToTray = [this]
+        {
+            if (trayIcon != nullptr && ! bubbleShown)
+            {
+                bubbleShown = true;
+                trayIcon->showInfoBubble ("BACKQUALIZER", "Continua a funzionare in background. Clicca l'icona per riaprire, tasto destro -> Esci per chiudere.");
+            }
+        };
+    }
+
+    //==============================================================================
+    /** Prepara un'icona nitida alla dimensione esatta in pixel: ritaglia i bordi trasparenti
+        e rimpicciolisce a passi di metà (molto più definito di un unico ridimensionamento). */
+    static juce::Image makeIconImage (const juce::Image& source, int size)
+    {
+        auto src = source.convertedToFormat (juce::Image::ARGB);
+        int x0 = src.getWidth(), y0 = src.getHeight(), x1 = -1, y1 = -1;
+        {
+            juce::Image::BitmapData bd (src, juce::Image::BitmapData::readOnly);
+            for (int y = 0; y < src.getHeight(); ++y)
+                for (int x = 0; x < src.getWidth(); ++x)
+                    if (bd.getPixelColour (x, y).getAlpha() > 12)
+                    { x0 = juce::jmin (x0, x); y0 = juce::jmin (y0, y); x1 = juce::jmax (x1, x); y1 = juce::jmax (y1, y); }
+        }
+        if (x1 >= x0 && y1 >= y0)
+            src = src.getClippedImage ({ x0, y0, x1 - x0 + 1, y1 - y0 + 1 }).createCopy();
+
+        while (juce::jmax (src.getWidth(), src.getHeight()) > size * 2)
+            src = src.rescaled (juce::jmax (1, src.getWidth() / 2), juce::jmax (1, src.getHeight() / 2), juce::Graphics::highResamplingQuality);
+
+        juce::Image out (juce::Image::ARGB, size, size, true);
+        {
+            juce::Graphics g (out);   // il contesto va chiuso prima di leggere i pixel
+            g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+            const float s = (float) size / (float) juce::jmax (src.getWidth(), src.getHeight());
+            const float w = src.getWidth() * s, h = src.getHeight() * s;
+            g.drawImage (src, juce::Rectangle<float> ((size - w) * 0.5f, (size - h) * 0.5f, w, h));
+        }
+
+        if (size <= 40)
+        {
+            // piccole dimensioni: più contrasto + contorno luminoso, così si stacca dalla barra scura o chiara
+            juce::Image res (juce::Image::ARGB, size, size, true);
+            juce::Image::BitmapData in (out, juce::Image::BitmapData::readOnly);
+            juce::Image::BitmapData o (res, juce::Image::BitmapData::writeOnly);
+            for (int y = 0; y < size; ++y)
+                for (int x = 0; x < size; ++x)
+                {
+                    auto c = in.getPixelColour (x, y);
+                    float maxNeighbour = 0.0f;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            if (juce::isPositiveAndBelow (x + dx, size) && juce::isPositiveAndBelow (y + dy, size))
+                                maxNeighbour = juce::jmax (maxNeighbour, in.getPixelColour (x + dx, y + dy).getFloatAlpha());
+
+                    // nitidezza (unsharp) sui colori
+                    float r = 0, gg = 0, b = 0; int n = 0;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            if (juce::isPositiveAndBelow (x + dx, size) && juce::isPositiveAndBelow (y + dy, size))
+                            { auto q = in.getPixelColour (x + dx, y + dy); r += q.getFloatRed(); gg += q.getFloatGreen(); b += q.getFloatBlue(); ++n; }
+                    const float k = 0.35f;
+                    auto sharp = juce::Colour::fromFloatRGBA (juce::jlimit (0.0f, 1.0f, c.getFloatRed()   + k * (c.getFloatRed()   - r / n)),
+                                                              juce::jlimit (0.0f, 1.0f, c.getFloatGreen() + k * (c.getFloatGreen() - gg / n)),
+                                                              juce::jlimit (0.0f, 1.0f, c.getFloatBlue()  + k * (c.getFloatBlue()  - b / n)),
+                                                              c.getFloatAlpha());
+                    juce::ignoreUnused (maxNeighbour);
+                    o.setPixelColour (x, y, sharp);   // il disegno ha già il suo contorno: solo nitidezza
+                }
+            return res;
+        }
+        return out;
+    }
+
+    /** Icona nella barra delle applicazioni (vicino all'orologio). */
+    class TrayIcon : public juce::SystemTrayIconComponent
+    {
+    public:
+        explicit TrayIcon (juce::DocumentWindow& w) : window (w)
+        {
+            const auto scale = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() != nullptr
+                             ? juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->scale : 1.0;
+            auto img = makeIconImage (juce::ImageCache::getFromMemory (BinaryData::tray_png, BinaryData::tray_pngSize),
+                                      juce::roundToInt (16.0 * scale));
+            setIconImage (img, img);
+            setIconTooltip ("BACKQUALIZER");
+        }
+
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            if (! e.mods.isPopupMenu()) { toggle(); return; }
+
+            juce::Process::makeForegroundProcess();
+            juce::PopupMenu m;
+            m.addItem (1, window.isVisible() && ! window.isMinimised() ? "Nascondi finestra" : "Mostra finestra");
+            m.addSeparator();
+            m.addItem (2, "Esci (ferma l'audio)");
+            m.showMenuAsync (juce::PopupMenu::Options(), [this] (int r)
+            {
+                if (r == 1) toggle();
+                if (r == 2) juce::JUCEApplication::getInstance()->systemRequestedQuit();
+            });
+        }
+
+    private:
+        void toggle()
+        {
+            if (window.isVisible() && ! window.isMinimised())
+            {
+                window.setVisible (false);
+            }
+            else
+            {
+                window.setVisible (true);
+                window.setMinimised (false);
+                window.toFront (true);
+            }
+        }
+
+        juce::DocumentWindow& window;
+    };
+
+    static void runApoTest (const juce::File& cfg, const juce::File& logFile)
+    {
+        juce::String log;
+        auto desc = AuditionFx::describe (AuditionFx::infos()[4]);
+        auto inst = AuditionFx::create (desc);
+        auto* apo = dynamic_cast<AuditionFx::ApoEQ*> (inst.get());
+        inst->prepareToPlay (48000.0, 256);
+        auto w = apo->importFile (cfg);
+        log << "Filtri: " << apo->getProgram()->numFilters << "  avvisi: " << w.joinIntoString (" | ") << "\n";
+        for (double f : { 50.0, 100.0, 1000.0, 3000.0, 10000.0 })
+        {
+            inst->prepareToPlay (48000.0, 256);
+            juce::Thread::sleep (300);
+            juce::AudioBuffer<float> b (2, 256); juce::MidiBuffer m;
+            double inE = 0, outE = 0;
+            for (int blk = 0; blk < 400; ++blk)
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float v = 0.1f * std::sin ((float) ((blk * 256 + i) * 2.0 * juce::MathConstants<double>::pi * f / 48000.0));
+                    b.setSample (0, i, v); b.setSample (1, i, v);
+                    if (blk > 200) inE += v * v;
+                }
+                inst->processBlock (b, m);
+                if (blk > 200) for (int i = 0; i < 256; ++i) outE += b.getSample (0, i) * b.getSample (0, i);
+            }
+            log << "  " << f << " Hz: " << juce::String (10.0 * std::log10 (outE / inE), 2) << " dB\n";
+        }
+        logFile.replaceWithText (log);
+    }
+
+    /** Autotest Audition: importa la sessione, applica i preset, riesporta e confronta. */
+    static void runSesxTest (const juce::File& sesxFile, const juce::File& outSesx, const juce::File& logFile)
+    {
+        juce::String log;
+        juce::AudioPluginFormatManager fm;
+        juce::addDefaultFormatsToManager (fm);
+
+        juce::KnownPluginList known;
+        juce::PropertiesFile::Options opts;
+        opts.applicationName = "BACKQUALIZER"; opts.filenameSuffix = ".settings"; opts.folderName = "BACKQUALIZER";
+        juce::PropertiesFile props (opts);
+        if (auto xml = props.getXmlValue ("knownPlugins")) known.recreateFromXml (*xml);
+        log << "Plugin conosciuti: " << known.getNumTypes() << "\n";
+
+        juce::String err;
+        auto tracks = PresetIO::readAuditionSession (sesxFile, err);
+        log << "Tracce lette: " << (int) tracks.size() << " " << err << "\n";
+
+        AudioEngine engine (fm);
+        engine.prepareForTest (48000.0, 512, 2, 2);
+        std::vector<const Track*> list;
+        int same_ = 0, diff = 0;
+        for (auto& at : tracks)
+        {
+            Track* t = at.isMaster ? &engine.getMaster() : engine.addTrack (at.name, juce::Colours::red);
+            if (! at.isMaster) list.push_back (t);
+            t->gainDb = at.gainDb; t->pan = at.pan; t->mute = at.mute;
+            log << (at.isMaster ? "MASTER " : "TRACCIA ") << at.name << "  vol " << at.gainDb << " dB, " << (int) at.slots.size() << " slot\n";
+            for (auto& w : PresetIO::loadAuditionRack (engine, *t, at, known.getTypes()))
+                log << "   avviso: " << w << "\n";
+            size_t si = 0;
+            for (auto& s : t->plugins)
+            {
+                // trova lo slot Audition corrispondente (stesso ordine, saltando quelli non caricati)
+                while (si < at.slots.size() && ! PresetIO::findPluginForAudition (at.slots[si].componentID, at.slots[si].name, known.getTypes()))
+                    ++si;
+                if (si >= at.slots.size()) break;
+                auto& orig = at.slots[si++];
+                auto back = PresetIO::toAuditionChunk (*s->instance);
+                const bool eq = back == orig.chunk;
+                eq ? ++same_ : ++diff;
+                if (auto* fxb = dynamic_cast<AuditionFx::EffectBase*> (s->instance.get()))
+                {
+                    juce::XmlElement c ("component");
+                    fxb->writeAudition (c);
+                    auto ch = AuditionFx::readChunk (c);
+                    auto pa = AuditionFx::readParams (c);
+                    auto pb = orig.xml != nullptr ? AuditionFx::readParams (*orig.xml) : std::map<int, double>();
+                    double maxd = 0; int worst = -1;
+                    for (auto& [k, v] : pb) { const double d = std::abs (v - pa[k]); if (d > maxd) { maxd = d; worst = k; } }
+                    const bool same = pb.empty() ? ch == orig.chunk : maxd < 1.0e-5;
+                    same ? ++same_ : ++diff;
+                    log << "   [CLONE AUDITION] " << s->description.name << (pb.empty() ? "  chunk " : "  parametri ")
+                        << (same ? "IDENTICI" : "DIVERSI") << (pb.empty() ? juce::String() : "  (max diff " + juce::String (maxd) + " idx " + juce::String (worst) + ")") << "\n";
+                    for (auto* prm : fxb->getParameters())
+                        log << "        " << prm->getName (40) << " = " << prm->getCurrentValueAsText() << "\n";
+
+                    // prova audio: sinusoide 1 kHz a -6 dBFS + raffica a 0 dBFS
+                    juce::AudioBuffer<float> buf (2, 512);
+                    juce::MidiBuffer midi;
+                    float inPk = 0, outPk = 0; double outSum = 0; int cnt = 0;
+                    for (int blk = 0; blk < 200; ++blk)
+                    {
+                        for (int i2 = 0; i2 < 512; ++i2)
+                        {
+                            const int n2 = blk * 512 + i2;
+                            const float amp = (n2 / 24000) % 2 == 1 ? 1.0f : 0.5f;
+                            const float v = amp * std::sin ((float) n2 * 2.0f * juce::MathConstants<float>::pi * 1000.0f / 48000.0f);
+                            buf.setSample (0, i2, v); buf.setSample (1, i2, v);
+                            inPk = juce::jmax (inPk, std::abs (v));
+                        }
+                        s->instance->processBlock (buf, midi);
+                        if (blk > 20) { outPk = juce::jmax (outPk, buf.getMagnitude (0, 512)); outSum += buf.getRMSLevel (0, 0, 512); ++cnt; }
+                    }
+                    log << "        audio: picco in " << juce::Decibels::gainToDecibels (inPk) << " dB -> picco out "
+                        << juce::Decibels::gainToDecibels (outPk) << " dB, RMS medio out " << juce::Decibels::gainToDecibels ((float) (outSum / juce::jmax (1, cnt))) << " dB\n";
+                    continue;
+                }
+                int changed = 0, total = 0;
+                {
+                    juce::String e2;
+                    if (auto def = fm.createPluginInstance (s->description, 48000.0, 512, e2))
+                    {
+                        auto& pa = s->instance->getParameters();
+                        auto& pb = def->getParameters();
+                        total = juce::jmin (pa.size(), pb.size());
+                        for (int k = 0; k < total; ++k)
+                            if (std::abs (pa[k]->getValue() - pb[k]->getValue()) > 1.0e-4f) ++changed;
+                    }
+                }
+                log << "   parametri diversi dal default: " << changed << "/" << total << "\n";
+                log << "   " << s->description.name << " [" << s->description.pluginFormatName << "]  id export: " << PresetIO::auditionComponentID (*s->instance)
+                    << "  (orig " << orig.componentID << ")  chunk " << (int) orig.chunk.getSize() << " -> " << (int) back.getSize()
+                    << (orig.chunk.getSize() == 0 ? "  (nessun preset)" : (eq ? "  IDENTICO" : "  diverso")) << "\n";
+            }
+        }
+        {
+            log << "CPU (percentuale di un core, tempo reale 48 kHz / 256 campioni):\n";
+            double total = 0;
+            for (auto& t : engine.getTracks())
+                for (auto& s : t->plugins)
+                {
+                    juce::AudioBuffer<float> buf (juce::jmax (2, s->numChannels), 256); juce::MidiBuffer midi;
+                    juce::Random rnd (1);
+                    const int blocks = 48000 * 10 / 256;
+                    double secs = 0;
+                    for (int k = 0; k < blocks; ++k)
+                    {
+                        for (int c = 0; c < 2; ++c) for (int i = 0; i < 256; ++i) buf.setSample (c, i, (rnd.nextFloat() - 0.5f) * 0.5f);
+                        const auto t0 = juce::Time::getHighResolutionTicks();
+                        s->instance->processBlock (buf, midi);
+                        secs += juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+                    }
+                    const double pct = secs / 10.0 * 100.0;
+                    total += pct;
+                    log << "   " << s->description.name.paddedRight (' ', 32) << juce::String (pct, 3) << " %\n";
+                }
+            log << "   TOTALE " << juce::String (total, 2) << " %\n";
+        }
+        juce::StringArray w;
+        const bool ok = PresetIO::writeAuditionSession (outSesx, engine, list, true, w);
+        log << "Export sesx: " << (ok ? "OK" : "ERRORE") << "  avvisi: " << w.joinIntoString (" | ") << "\n";
+        auto again = PresetIO::readAuditionSession (outSesx, err);
+        int slots = 0; for (auto& a : again) slots += (int) a.slots.size();
+        log << "Rilettura export: " << (int) again.size() << " tracce, " << slots << " slot\n";
+        log << "Preset identici: " << same_ << "  diversi: " << diff << "\n";
+        logFile.replaceWithText (log);
+    }
+
+    /** Autotest: carica il plugin nel motore, lascia girare il message loop, poi ci fa passare audio. */
+    struct TestState
+    {
+        juce::AudioPluginFormatManager fm;
+        std::unique_ptr<AudioEngine> engine;
+        PluginSlot* slot = nullptr;
+        juce::String log;
+        juce::File logFile;
+    };
+    std::unique_ptr<TestState> test;
+
+    void runPluginTest (const juce::String& path, const juce::File& logFile)
+    {
+        test = std::make_unique<TestState>();
+        test->logFile = logFile;
+        auto& fm = test->fm;
+        auto& log = test->log;
+        juce::addDefaultFormatsToManager (fm);
+
+        juce::OwnedArray<juce::PluginDescription> found;
+        for (auto* f : fm.getFormats())
+            if (f->fileMightContainThisPluginType (path))
+                f->findAllTypesForFile (found, path);
+
+        log << "Trovati: " << found.size() << "\n";
+        if (found.isEmpty()) { finishTest(); return; }
+
+        auto& d = *found[0];
+        log << "Plugin: " << d.name << " | " << d.manufacturerName << " | " << d.pluginFormatName << "\n";
+
+        test->engine = std::make_unique<AudioEngine> (fm);
+        test->engine->prepareForTest (48000.0, 256, 2, 2);
+        auto* t = test->engine->addTrack ("Test", juce::Colours::white);
+        t->inRoute = { "", 0, true };
+        test->engine->applyRouting (*t, nullptr, nullptr, true, false);
+
+        juce::String err;
+        test->slot = test->engine->addPlugin (*t, d, err);
+        log << "Caricato: " << (test->slot != nullptr ? "SI" : "NO " + err) << "\n";
+        if (test->slot == nullptr) { finishTest(); return; }
+
+        juce::Timer::callAfterDelay (3000, [this] { processTest(); });
+    }
+
+    void processTest()
+    {
+        auto& log = test->log;
+        auto& engine = *test->engine;
+        auto& p = *test->slot->instance;
+        log << "Canali in/out: " << test->slot->numIns << "/" << test->slot->numOuts << "  latenza: " << p.getLatencySamples() << "\n";
+
+        juce::AudioBuffer<float> in (2, 256), out (2, 256);
+        double sumIn = 0, sumOut = 0, seg = 0;
+        for (int block = 0; block < 2000; ++block)
+        {
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < 256; ++i)
+                    in.setSample (c, i, 0.25f * std::sin ((float) (block * 256 + i) * 0.0577f));
+            engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+            seg += out.getRMSLevel (0, 0, 256);
+            if (block % 200 == 199) { log << "  seg " << block / 200 << ": " << seg / 200 << "\n"; seg = 0; }
+            if (block >= 200 && block < 400) { sumIn += in.getRMSLevel (0, 0, 256); sumOut += out.getRMSLevel (0, 0, 256); }
+        }
+        log << "RMS in: " << sumIn / 200 << "  RMS out: " << sumOut / 200 << "\n";
+        log << "Stato salvato: " << (int) engine.createState()->toString().length() << " caratteri\n";
+
+        // allineamento L/R: impulso identico su entrambi i canali, cerca il picco in uscita
+        {
+            const int total = 48000;
+            juce::AudioBuffer<float> outAll (2, total);
+            outAll.clear();
+            for (int pos = 0; pos < total; pos += 256)
+            {
+                in.clear();
+                if (pos == 0) { in.setSample (0, 10, 1.0f); in.setSample (1, 10, 1.0f); }
+                engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+                for (int c = 0; c < 2; ++c)
+                    outAll.copyFrom (c, pos, out, c, 0, juce::jmin (256, total - pos));
+            }
+            int peak[2] = { -1, -1 };
+            for (int c = 0; c < 2; ++c)
+            {
+                float best = 0.0f;
+                for (int i = 0; i < total; ++i)
+                    if (std::abs (outAll.getSample (c, i)) > best) { best = std::abs (outAll.getSample (c, i)); peak[c] = i; }
+            }
+            log << "Impulso: picco L a " << peak[0] - 10 << " campioni, R a " << peak[1] - 10
+                << " -> differenza L/R = " << (peak[0] - peak[1]) << " campioni\n";
+        }
+        // MONO: segnale solo a sinistra -> deve arrivare uguale su L e R
+        {
+            auto* t = engine.getTracks().front().get();
+            for (auto& sl : t->plugins) sl->bypassed = true;
+            t->monoToStereo = true;
+            double diff = 0, rmsL = 0, rmsR = 0;
+            for (int block = 0; block < 50; ++block)
+            {
+                in.clear();
+                for (int i = 0; i < 256; ++i) in.setSample (0, i, 0.3f * std::sin ((float) (block * 256 + i) * 0.05f));
+                engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+                for (int i = 0; i < 256; ++i) diff = juce::jmax (diff, (double) std::abs (out.getSample (0, i) - out.getSample (1, i)));
+                if (block > 10) { rmsL += out.getRMSLevel (0, 0, 256); rmsR += out.getRMSLevel (1, 0, 256); }
+            }
+            log << "MONO (ingresso solo sinistra): RMS L " << rmsL / 39 << "  R " << rmsR / 39 << "  differenza max L-R " << diff << "\n";
+        }
+        finishTest();
+    }
+
+    void finishTest()
+    {
+        test->logFile.replaceWithText (test->log);
+        test->engine.reset();
+        test.reset();
+        quit();
+    }
+
+    void shutdown() override
+    {
+        trayIcon.reset();
+        mainWindow.reset();
+    }
+
+    void systemRequestedQuit() override
+    {
+        if (mainWindow != nullptr)
+        {
+            auto* sc = dynamic_cast<ScaledContent*> (mainWindow->getContentComponent());
+            if (auto* mc = sc != nullptr ? dynamic_cast<MainComponent*> (sc->getContent()) : nullptr)
+                mc->saveSessionOnExit();
+        }
+        quit();
+    }
+
+    class MainWindow : public juce::DocumentWindow
+    {
+    public:
+        MainWindow()
+            : DocumentWindow ("BACKQUALIZER", Palette::background, DocumentWindow::allButtons)
+        {
+            setUsingNativeTitleBar (true);
+            // il contenuto ha una dimensione minima di progetto: sotto quella si rimpicciolisce tutto in proporzione
+            auto* mc = new MainComponent();
+            auto* sc = new ScaledContent (mc, 1410, 560, ScaledContent::Mode::fill);
+            sc->onZoomChanged = [mc] (float z) { mc->saveZoom (z); };
+            sc->setZoom (mc->getSavedZoom());
+            setContentOwned (sc, false);
+            setSize (juce::jmin (1500, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea.getWidth() - 40),
+                     juce::jmin (860, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea.getHeight() - 60));
+            setResizable (true, false);
+            setResizeLimits (480, 260, 10000, 10000);
+            centreWithSize (getWidth(), getHeight());
+            setVisible (true);
+            applyIcon();
+        }
+
+        void applyIcon()
+        {
+            // icona della finestra/barra di Windows impostata sulla finestra vera (dopo che esiste)
+            setIcon (juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize));
+            if (auto* peer = getPeer())
+                peer->setIcon (juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize));
+        }
+
+        /** La X non chiude il programma: nasconde la finestra e l'audio continua in background.
+            Per uscire davvero: icona nella tray -> Esci. */
+        void closeButtonPressed() override
+        {
+            if (auto* sc = dynamic_cast<ScaledContent*> (getContentComponent()))
+                if (auto* mc = dynamic_cast<MainComponent*> (sc->getContent()))
+                    mc->saveSessionOnExit();
+            setVisible (false);
+            if (onHiddenToTray) onHiddenToTray();
+        }
+
+        void showAndFocus()
+        {
+            setVisible (true);
+            applyIcon();
+            setMinimised (false);
+            toFront (true);
+        }
+
+        std::function<void()> onHiddenToTray;
+    };
+
+    void anotherInstanceStarted (const juce::String&) override
+    {
+        if (mainWindow != nullptr) mainWindow->showAndFocus();   // riaperto mentre era in background
+    }
+
+private:
+    std::unique_ptr<MainWindow> mainWindow;
+    std::unique_ptr<TrayIcon> trayIcon;
+    std::unique_ptr<ScaledContent> snapHolder;
+    bool bubbleShown = false;
+};
+
+START_JUCE_APPLICATION (BackqualizerApp)

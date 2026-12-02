@@ -1,0 +1,10 @@
+# build e dipendenze scaricate
+build/
+dist/
+JUCE/
+.vs/
+*.user
+
+# immagini originali (le copie per il repo sono in assets/)
+icona barra di windows BackMultitrackLIVE.png
+tray icon.png
