@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(Backqualizer VERSION 1.0.0 LANGUAGES C CXX)
+project(Backqualizer VERSION 1.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,7 +22,7 @@ endif()
 juce_add_gui_app(Backqualizer
     PRODUCT_NAME "BACKQUALIZER"
     COMPANY_NAME "BACKQUALIZER"
-    VERSION 1.0.0
+    VERSION 1.0.1
     ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon.png"
     NEEDS_WEB_BROWSER FALSE
     NEEDS_CURL FALSE)

@@ -639,18 +639,54 @@ std::vector<Route> MainComponent::fillRouteBox (ComboBox& box, RouteKind kind)
         }
     }
 
-    if (auto* type = deviceManager.getCurrentDeviceTypeObject())
+    // tutti i dispositivi: prima quelli del driver attuale, poi quelli di Windows (es. il cavo virtuale VB-Audio
+    // quando la scheda principale usa ASIO)
+    StringArray listed;
+    listed.add (mainName);
+    for (auto* type : auxDeviceTypes())
     {
         for (auto& name : type->getDeviceNames (input))
         {
-            if (name == mainName) continue;
-            box.addSectionHeading (name);
-            add (name + "  " + p + "1+2", { name, 0, true });
-            add (name + "  " + p + "1", { name, 0, false });
-            add (name + "  " + p + "2", { name, 1, false });
+            if (listed.contains (name)) continue;
+            listed.add (name);
+            String shown = name;
+            if (! input && name.containsIgnoreCase ("CABLE Input"))
+                shown = name + "  ->  CABLE Output";
+            box.addSectionHeading (shown);
+            const String shortName = name.upToFirstOccurrenceOf (" (", false, false);
+            add (shortName + "  " + p + "1+2", { name, 0, true });
+            add (shortName + "  " + p + "1", { name, 0, false });
+            add (shortName + "  " + p + "2", { name, 1, false });
         }
     }
     return opts;
+}
+
+juce::Array<juce::AudioIODeviceType*> MainComponent::auxDeviceTypes()
+{
+    Array<AudioIODeviceType*> result;
+    auto* current = deviceManager.getCurrentDeviceTypeObject();
+    if (current != nullptr) result.add (current);
+    // "Windows Audio" condiviso e' il modo piu' compatibile per affiancare un secondo dispositivo
+    // ordine di preferenza: bassa latenza condivisa, poi condivisa normale, DirectSound; l'esclusiva per ultima
+    // (bloccherebbe il dispositivo per gli altri programmi, es. Discord che legge CABLE Output)
+    for (auto* order : { "Windows Audio (Low Latency Mode)", "Windows Audio", "DirectSound", "Windows Audio (Exclusive Mode)", "ASIO" })
+        for (auto* t : deviceManager.getAvailableDeviceTypes())
+            if (t != current && t->getTypeName() == order && ! result.contains (t))
+            {
+                if (! scannedTypes.contains (t)) { t->scanForDevices(); scannedTypes.add (t); }
+                result.add (t);
+            }
+    return result;
+}
+
+juce::Array<juce::AudioIODeviceType*> MainComponent::findTypesFor (const String& name, bool input)
+{
+    Array<AudioIODeviceType*> r;
+    for (auto* t : auxDeviceTypes())
+        if (t->getDeviceNames (input).contains (name))
+            r.add (t);
+    return r;
 }
 
 void MainComponent::setRoute (Track& t, bool input, const Route& r)
@@ -686,7 +722,10 @@ void MainComponent::resolveRouting (bool forceReopen)
                 }
         if (type == nullptr || dev == nullptr) return nullptr;
         auto a = std::make_unique<AuxDevice> (name, input);
-        auto err = a->open (*type, sr, bs);
+        String err = "dispositivo non trovato";
+        for (auto* devType : findTypesFor (name, input))   // se un driver rifiuta il dispositivo prova il successivo
+            if ((err = a->open (*devType, sr, bs)).isEmpty())
+                break;
         if (err.isNotEmpty()) { errors.addIfNotAlreadyThere (name + ": " + err); return nullptr; }
         auxDevices.push_back (std::move (a));
         return auxDevices.back().get();

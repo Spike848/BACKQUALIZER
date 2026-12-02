@@ -68,3 +68,8 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
   - Sotto la dimensione minima tutto si rimpicciolisce in proporzione, senza sovrapposizioni.
   - Zoom dell'interfaccia: pulsante "100%" in alto a destra, oppure Ctrl + / Ctrl - / Ctrl 0.
   - Le finestre degli effetti integrati si ridimensionano trascinando l'angolo e mantengono le proporzioni.
+
+## Novita' 1.0.1
+
+- Il cavo virtuale VB-Audio compare tra le uscite anche quando la scheda principale usa ASIO: scegli "CABLE Input -> CABLE Output" e l'audio arriva su CABLE Output (da usare come microfono in Discord, OBS...).
+- Tutti i dispositivi di Windows sono disponibili come ingressi/uscite aggiuntivi; se un driver rifiuta il dispositivo viene provato il successivo (prima la modalita' a bassa latenza).

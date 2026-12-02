@@ -457,6 +457,9 @@ public:
     juce::AudioDeviceManager::AudioDeviceSetup getDeviceSetup() const { return deviceManager.getAudioDeviceSetup(); }
     enum class RouteKind { input, trackOutput, masterOutput };
     std::vector<Route> fillRouteBox (juce::ComboBox&, RouteKind);
+    juce::Array<juce::AudioIODeviceType*> auxDeviceTypes();
+    juce::Array<juce::AudioIODeviceType*> findTypesFor (const juce::String& name, bool input);
+    juce::Array<juce::AudioIODeviceType*> scannedTypes;
     void setRoute (Track&, bool input, const Route&);
     void showChainPresetMenu (Track&, juce::Component& target);
     void showPresetMenu();

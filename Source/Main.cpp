@@ -66,6 +66,36 @@ public:
             });
             return;
         }
+        if (args[0] == "--test-devices")
+        {
+            juce::AudioDeviceManager dm;
+            juce::String log;
+            for (auto* t : dm.getAvailableDeviceTypes())
+            {
+                t->scanForDevices();
+                log << "== " << t->getTypeName() << "\n";
+                for (int io = 0; io < 2; ++io)
+                    for (auto& n : t->getDeviceNames (io == 0))
+                    {
+                        log << (io == 0 ? "  IN  " : "  OUT ") << n;
+                        if (n.containsIgnoreCase ("CABLE") && t->getTypeName() != "ASIO")
+                        {
+                            std::unique_ptr<juce::AudioIODevice> d (t->createDevice (io == 0 ? juce::String() : n, io == 0 ? n : juce::String()));
+                            if (d != nullptr)
+                            {
+                                juce::BigInteger ch; ch.setRange (0, 2, true);
+                                auto err = d->open (io == 0 ? ch : juce::BigInteger(), io == 0 ? juce::BigInteger() : ch, 48000.0, 128);
+                                log << "   [open 48k: " << (err.isEmpty() ? "OK" : err) << ", sr " << d->getCurrentSampleRate() << ", buf " << d->getCurrentBufferSizeSamples() << "]";
+                                d->close();
+                            }
+                        }
+                        log << "\n";
+                    }
+            }
+            juce::File (args[1].unquoted()).replaceWithText (log);
+            quit();
+            return;
+        }
         if (args[0] == "--test-apo")
         {
             runApoTest (juce::File (args[1].unquoted()), juce::File (args[2].unquoted()));
