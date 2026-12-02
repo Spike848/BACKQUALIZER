@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/Spike848/BACKQUALIZER/releases/latest/download/BACKQUALIZER.zip">
-    <img src="assets/download-button.svg" alt="Scarica BACKQUALIZER" width="460">
+    <img src="assets/download-button.svg" alt="Scarica BACKQUALIZER" width="520">
   </a>
 </p>
 
