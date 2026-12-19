@@ -1029,6 +1029,21 @@ namespace PluginProbe
         for (size_t i = 0; i + 480 < base.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += base[i + k] * base[i + k]; e /= 480; if (e > 1e-6) { act += e; ++na; } }
         const double gl = std::pow (10.0, SystemStats::getEnvironmentVariable ("BQ_LEVEL", "-24").getDoubleValue() / 20.0) / std::sqrt (act / jmax (1, na) + 1e-20);
         for (auto& x : base) x = (float) (x * gl);
+        if (SystemStats::getEnvironmentVariable ("BQ_SYNTH", "0") == "1")
+        {
+            // raffiche di tono a 300 Hz: picco a +3/+9/+15/+25 dB sopra -24,39 dBFS, durate 5/20/80/300 ms, pause di 1,5 s
+            base.clear();
+            const double thrPk = std::pow (10.0, -24.39 / 20.0);
+            for (double ov : { 3.0, 9.0, 15.0, 25.0 })
+                for (double durMs : { 5.0, 20.0, 80.0, 300.0 })
+                {
+                    base.insert (base.end(), (size_t) (0.3 * sr), 0.0f);
+                    const int nb = (int) (durMs * 0.001 * sr);
+                    const double a = thrPk * std::pow (10.0, ov / 20.0);
+                    for (int k = 0; k < nb; ++k) base.push_back ((float) (a * std::sin (MathConstants<double>::twoPi * SystemStats::getEnvironmentVariable ("BQ_SYNTHF", "300").getDoubleValue() * k / sr)));
+                    base.insert (base.end(), (size_t) (1.2 * sr), 0.0f);
+                }
+        }
         const double fT = SystemStats::getEnvironmentVariable ("BQ_TONEF", "316").getDoubleValue(), aT = std::pow (10.0, -50.0 / 20.0);
         const double w = MathConstants<double>::twoPi * fT / sr;
         const double f4 = std::pow (fT, 4.0), Hm = (f4 / (f4 + std::pow (158.03, 4.0))) * (std::pow (632.12, 4.0) / (f4 + std::pow (632.12, 4.0)));

@@ -81,7 +81,7 @@ namespace AuditionFx
             for (auto& d : delay) d.assign ((size_t) cap, 0.0f);
             maRing.assign ((size_t) cap, 0.0f); maRing2.assign ((size_t) cap, 0.0f);
             dPos = 0; maLen = -1;
-            y0 = y1 = yc = z1 = z2 = 0.0;
+            y0 = y1 = yc = z1 = z2 = ov = 0.0;
             mxW = jmax (1, roundToInt (sr * (100.0 / 48000.0)));
             mxVal.assign ((size_t) mxW + 2, 0.0); mxIdx.assign ((size_t) mxW + 2, 0);
             mxHead = mxCount = 0; mxT = 0;
@@ -100,7 +100,7 @@ namespace AuditionFx
             if (nc == 0 || delay[0].empty()) return;
             for (auto& f : sc) f.sanitize();
             for (auto& f : dyn) f.sanitize();
-            if (! std::isfinite (y0) || ! std::isfinite (y1) || ! std::isfinite (yc) || ! std::isfinite (z1) || ! std::isfinite (z2)) y0 = y1 = yc = z1 = z2 = 0.0;
+            if (! std::isfinite (y0) || ! std::isfinite (y1) || ! std::isfinite (yc) || ! std::isfinite (z1) || ! std::isfinite (z2) || ! std::isfinite (ov)) y0 = y1 = yc = z1 = z2 = ov = 0.0;
 
             // filtri della banda (rilevatore) e tabella del filtro dinamico se sono cambiati gli incroci
             const double fLo = lowF->get(), fHi = jmax ((double) highF->get(), fLo * 1.01);
@@ -121,13 +121,14 @@ namespace AuditionFx
             // scalati con le tabelle misurate sui gradini
             const double atkMs = attackMs (attack->get());
             double rf, rs; releaseMs (release->get(), rf, rs);
-            const double cA = coef (atkMs * 3.678, sampleRate), cH = coef (atkMs * 0.3156, sampleRate);
-            const double cF = coef (rf * 1.8256, sampleRate), cS = coef (rs * 0.5598, sampleRate);
-            const double cC = coef (rs * 0.8278, sampleRate), cCls = coef (0.031, sampleRate);
+            const double cA = coef (atkMs * 1.9667, sampleRate), cH = coef (atkMs * 0.7378, sampleRate);
+            const double cF = coef (rf * 1.4174, sampleRate), cS = coef (rs * 0.17727, sampleRate);
+            const double cC = coef (rs * 0.38423, sampleRate), cCls = coef (0.066, sampleRate);
+            const double cO = coef (41.31, sampleRate);
             const float outG = (float) fromDb (outGain->get());
 
             int la = latency.get();
-            if (la != roundToInt (lookahead->get() * 0.001 * sampleRate)) latency.requestUpdate();
+            if (la != lookaheadSamples()) latency.requestUpdate();
             la = jlimit (0, (int) delay[0].size() - 3, la);
             if (la != maLen) resetLookahead (la);
 
@@ -152,7 +153,10 @@ namespace AuditionFx
                 }
                 pk = slideMax (pk);
                 const double over = (pk > 1.0e-10 ? dB (pk) : -200.0) - thr;
-                const double tgt = curveAt (curve, over, maxGr);
+                // spinta d'attacco: oltre +20,6 dB il livello sale di 0,47 dB che si esauriscono in ~41 ms
+                const double u = over > 20.604 ? 1.0 : 0.0;
+                ov = u + cO * (ov - u);
+                const double tgt = curveAt (curve, over + 0.471 * (u - ov), maxGr);
 
 
                 // tenuta breve dei picchi (toglie l'ondulazione della forma d'onda), attacco a un polo e rilascio veloce
@@ -261,7 +265,7 @@ namespace AuditionFx
         std::vector<float> delay[2];
         std::vector<float> maRing, maRing2;
         int dPos = 0, maPos = 0, maPos2 = 0, maLen = -1, maHalfA = 1, maHalfB = 1;
-        double ma1Sum = 0.0, ma2Sum = 0.0, y0 = 0.0, y1 = 0.0, yc = 0.0, z1 = 0.0, z2 = 0.0;
+        double ov = 0.0, ma1Sum = 0.0, ma2Sum = 0.0, y0 = 0.0, y1 = 0.0, yc = 0.0, z1 = 0.0, z2 = 0.0;
         // massimo scorrevole del rilevatore (circa 2 ms, coda monotona)
         std::vector<double> mxVal; std::vector<int64> mxIdx;
         double scHist[2][3] {};
@@ -288,7 +292,14 @@ namespace AuditionFx
         int builtUpTo = -1;
         std::complex<double> contRoots[4];
 
-        LatencyFollower latency { *this, [this] { return roundToInt (lookahead->get() * 0.001 * sampleRate); }, 0 };
+        LatencyFollower latency { *this, [this] { return lookaheadSamples(); }, 0 };
+        /** Ritardo del segnale: look-ahead + 1 ms di anticipo in piu' (Pro-MB anticipa la riduzione di ~2 ms con
+            look-ahead 1 ms grazie alla sua latenza globale); la rampa dura quanto il look-ahead. */
+        int lookaheadSamples() const
+        {
+            const double l = lookahead->get();
+            return l > 0.0 ? roundToInt ((l + 1.0) * 0.001 * sampleRate) : 0;
+        }
 
         static int prevIdx (int i, int cap) { return i == 0 ? cap - 1 : i - 1; }
 
@@ -328,7 +339,8 @@ namespace AuditionFx
         void resetLookahead (int la)
         {
             maLen = la;
-            maHalfA = jmax (1, (la + 1) / 2); maHalfB = jmax (1, la - maHalfA + 1);   // durata totale della rampa = la campioni
+            const int rl = jmax (1, la - roundToInt (0.001 * sampleRate));            // rampa = look-ahead (senza il ms di anticipo)
+            maHalfA = jmax (1, (rl + 1) / 2); maHalfB = jmax (1, rl - maHalfA + 1);
             maPos = maPos2 = 0;
             std::fill (maRing.begin(), maRing.end(), (float) gr0());
             std::fill (maRing2.begin(), maRing2.end(), (float) gr0());
