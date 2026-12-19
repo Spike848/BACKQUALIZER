@@ -4,6 +4,8 @@
 
 /** Autotest DSP senza dispositivi reali: deriva del cavo virtuale, click dell'EQ, CPU.
     Uso: BACKQUALIZER.exe --test-dsp "log.txt" */
+double bqProcessMemoryMB();   // WinUtil.cpp
+
 namespace DspSelfTest
 {
     using namespace juce;
@@ -511,6 +513,33 @@ namespace DspSelfTest
         return log;
     }
 
+    /** Costo di creazione della riduzione rumore: tempo e memoria per istanza, per motore. */
+    inline String nrCreationTest()
+    {
+        String log;
+        for (int mode = 0; mode < 3; ++mode)
+            for (int chans = 0; chans < 2; ++chans)
+            {
+                std::vector<std::unique_ptr<AudioPluginInstance>> v;
+                const double m0 = bqProcessMemoryMB();
+                const double t0 = Time::getMillisecondCounterHiRes();
+                for (int i = 0; i < 4; ++i)
+                {
+                    auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
+                    setParam (*nr, "engine", (float) mode);
+                    setParam (*nr, "channels", (float) chans);
+                    nr->setRateAndBufferSizeDetails (48000.0, 256);
+                    nr->prepareToPlay (48000.0, 256);
+                    v.push_back (std::move (nr));
+                }
+                const double ms = (Time::getMillisecondCounterHiRes() - t0) / 4.0, mb = (bqProcessMemoryMB() - m0) / 4.0;
+                log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale") << (chans == 0 ? " stereo" : " mono")
+                    << " (motori creati " << dynamic_cast<AuditionFx::NoiseReduction*> (v[0].get())->numEnginesCreated() << ")"
+                    << ": creazione " << String (ms, 1) << " ms, memoria " << String (mb, 1) << " MB per istanza\n";
+            }
+        return log;
+    }
+
     /** Silenzio: riduzione rumore "congelata" e tracce in pausa. Stesso risultato, meno CPU. */
     inline String silenceTest()
     {
@@ -751,6 +780,10 @@ namespace DspSelfTest
     inline String run()
     {
         String log;
+        // avanzamento scritto subito accanto all'exe: se un test fa chiudere il programma si vede dove
+        const File progress = File::getSpecialLocation (File::currentExecutableFile).getSiblingFile ("dsp-avanzamento.txt");
+        progress.replaceWithText ({});
+        auto mark = [&] (const String& s) { progress.appendText (s + "\n"); };
         log << "== Deriva cavo virtuale ==\n";
         for (double ppm : { 150.0, -150.0 })
             for (bool dir : { true, false })
@@ -758,15 +791,49 @@ namespace DspSelfTest
         log << "con uno stallo di 300 ms al minuto 1:\n";
         for (bool dir : { true, false })
             log << "  " << driftTest (150.0, dir, 300.0, 60.0);
+        mark ("Click EQ");
         log << "\n== Click EQ ==\n" << eqClickTest();
+        mark ("Mute");
         log << "\n== Mute ==\n" << muteTailTest();
+        mark ("Cambio preset");
         log << "\n== Cambio preset ==\n" << crossfadeTest();
+        mark ("Protezione crash plugin");
         log << "\n== Protezione crash plugin ==\n" << crashGuardTest();
+        mark ("Effetti integrati");
         log << "\n== Effetti integrati ==\n" << builtinTests();
+        mark ("Piu' core (6 tracce con DeepFilterNet + EQ)");
         log << "\n== Piu' core (6 tracce con DeepFilterNet + EQ) ==\n" << multiCoreTest();
+        mark ("Piu' core (6 tracce con 40 compressori multibanda)");
         log << "\n== Piu' core (6 tracce con 40 compressori multibanda) ==\n" << multiCoreTest (false);
+        mark ("Silenzio");
         log << "\n== Silenzio ==\n" << silenceTest();
+        mark ("Creazione");
+        log << "\n== Creazione ==\n" << nrCreationTest();
+        mark ("CPU (percentuale di un core)");
         log << "\n== CPU (percentuale di un core) ==\n" << cpuTests();
+        mark ("De-esser a riposo");
+        {
+            // de-esser: CPU con una voce senza sibilanti (a riposo) e con "s" continue (sempre in azione)
+            for (int what = 0; what < 2; ++what)
+            {
+                auto d = makeFx (7, 256);
+                AudioBuffer<float> b (2, 256); MidiBuffer m; Random rnd (4); int64 k = 0; double secs = 0;
+                AuditionFx::StereoBiquad hp; hp.c = AuditionFx::Biquad::pass2 (48000.0, 6000.0, 0.7071, true);
+                const int blocks = 48000 * 5 / 256;
+                for (int bl = 0; bl < blocks; ++bl)
+                {
+                    for (int i = 0; i < 256; ++i, ++k)
+                    {
+                        const float x = what == 0 ? 0.2f * (float) std::sin (k * 0.02) : 0.3f * hp.process (rnd.nextFloat() * 2.0f - 1.0f, 0);
+                        b.setSample (0, i, x); b.setSample (1, i, x);
+                    }
+                    const auto t0 = Time::getHighResolutionTicks();
+                    d->processBlock (b, m);
+                    secs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                }
+                log << "  De-esser " << (what == 0 ? "a riposo (voce senza sibilanti)" : "in azione (\"s\" continue)") << ", buffer 256: " << String (secs / 5.0 * 100.0, 3) << " %\n";
+            }
+        }
         return log;
     }
 }

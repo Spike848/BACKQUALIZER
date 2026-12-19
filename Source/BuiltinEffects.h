@@ -340,9 +340,20 @@ namespace AuditionFx
                     hb[(size_t) pos] = x;
                     hb[(size_t) (pos + taps)] = x;
                     const float* w = hb.data() + pos + 1;   // i "taps" campioni piu' recenti, dal piu' vecchio
-                    float s = 0.0f;
-                    for (int k = 0; k < taps; ++k) s += h[(size_t) k] * w[k];
                     const float xd = w[half];
+                    if (cut < 1.0e-5f && ! solo) { b.setSample (c, i, xd); continue; }   // nessuna riduzione: niente filtro da calcolare
+                    // FIR simmetrico: coppie di campioni sommate prima della moltiplicazione (meta' delle moltiplicazioni)
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    int k = 0;
+                    for (; k + 3 < half; k += 4)
+                    {
+                        s0 += h[(size_t) k]     * (w[k]     + w[taps - 1 - k]);
+                        s1 += h[(size_t) k + 1] * (w[k + 1] + w[taps - 2 - k]);
+                        s2 += h[(size_t) k + 2] * (w[k + 2] + w[taps - 3 - k]);
+                        s3 += h[(size_t) k + 3] * (w[k + 3] + w[taps - 4 - k]);
+                    }
+                    for (; k < half; ++k) s0 += h[(size_t) k] * (w[k] + w[taps - 1 - k]);
+                    const float s = s0 + s1 + s2 + s3 + h[(size_t) half] * xd;
                     float y;
                     if (band) y = solo ? s * cut : xd - s * cut;
                     else      y = solo ? xd * cut : xd * g;
