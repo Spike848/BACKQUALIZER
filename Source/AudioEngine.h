@@ -5,13 +5,68 @@
 
 //==============================================================================
 /** Un plugin (VST/VST3) inserito in una catena effetti. */
+/** Identificativo unico (per l'annulla: un puntatore liberato potrebbe essere riusato, un numero no). */
+inline int nextObjectUid() { static std::atomic<int> n { 0 }; return ++n; }
+
 struct PluginSlot
 {
+    const int uid = nextObjectUid();
     std::unique_ptr<juce::AudioPluginInstance> instance;
     juce::PluginDescription description;
     std::atomic<bool> bypassed { false };
     int numIns = 2, numOuts = 2, numChannels = 2;
+
+    // tempo di calcolo: frazione media del tempo disponibile per blocco (0.1 = 10%), scritto dal thread audio
+    std::atomic<float> cpuLoad { 0.0f }, cpuPeak { 0.0f };
+    // il plugin ha causato un errore grave (es. accesso non valido) ed e' stato escluso.
+    // Da quel momento non lo si chiama piu' (il suo stato interno puo' essere rovinato, anche i lock):
+    // per salvare si usa l'ultimo stato buono, e alla fine l'oggetto non viene distrutto (si spreca un po' di memoria).
+    std::atomic<bool> crashed { false };
+    bool crashReported = false;   // solo message thread
+    juce::MemoryBlock lastGoodState;
+
+    /** Stato del plugin da salvare (message thread). */
+    void getState (juce::MemoryBlock& mb)
+    {
+        if (instance == nullptr) return;
+        if (crashed.load()) { mb = lastGoodState; return; }
+        instance->getStateInformation (mb);
+        lastGoodState = mb;
+    }
+
+    /** releaseResources, ma non su un plugin andato in crash. */
+    void release()
+    {
+        if (instance != nullptr && ! crashed.load()) instance->releaseResources();
+    }
+
+    PluginSlot() = default;
+    PluginSlot (const PluginSlot&) = delete;
+    ~PluginSlot()
+    {
+        if (crashed.load()) (void) instance.release();   // distruggerlo potrebbe bloccare o mandare in crash il programma
+    }
 };
+
+//==============================================================================
+namespace PluginGuard
+{
+   #if JUCE_WINDOWS && JUCE_MSVC
+    // Funzione senza oggetti C++ (requisito di __try): se il plugin va in crash (accesso a memoria non valida,
+    // divisione per zero, ecc.) l'eccezione viene fermata qui e il programma continua; il plugin viene escluso.
+    // Limite: lo stato interno del plugin dopo il crash e' indefinito, per questo non viene piu' usato.
+    static void callProcess (juce::AudioProcessor* p, juce::AudioBuffer<float>* b, juce::MidiBuffer* m, bool* failed) noexcept
+    {
+        __try { p->processBlock (*b, *m); }
+        __except (1 /* EXCEPTION_EXECUTE_HANDLER */) { *failed = true; }
+    }
+   #else
+    static void callProcess (juce::AudioProcessor* p, juce::AudioBuffer<float>* b, juce::MidiBuffer* m, bool* failed) noexcept
+    {
+        try { p->processBlock (*b, *m); } catch (...) { *failed = true; }
+    }
+   #endif
+}
 
 //==============================================================================
 /** Un instradamento: dispositivo + canale (stereo = canale e canale+1). */
@@ -257,6 +312,7 @@ struct Track
     explicit Track (bool master = false) : isMaster (master) {}
 
     const bool isMaster;
+    const int uid = nextObjectUid();
     juce::String name;
     bool fxExpanded = false;   // solo interfaccia: elenco effetti aperto
     juce::Colour colour { 0xff2fb5a0 };
@@ -277,9 +333,19 @@ struct Track
     std::atomic<bool>  solo         { false };
 
     std::atomic<float> peakL { 0.0f }, peakR { 0.0f };
+    // energia accumulata dall'ultima lettura dell'interfaccia (per il valore RMS dei meter)
+    std::atomic<float> energyL { 0.0f }, energyR { 0.0f };
+    std::atomic<int>   energySamples { 0 };
 
     // modificato solo dal message thread sotto il lock dell'engine
     std::vector<std::unique_ptr<PluginSlot>> plugins;
+
+    // cambio di preset: la catena vecchia continua a suonare sfumando per qualche decina di ms
+    // (niente click); poi il message thread la libera (collectFinishedFades)
+    std::vector<std::unique_ptr<PluginSlot>> fadingPlugins;
+    juce::AudioBuffer<float> fadeBuffer;
+    std::atomic<int> fadeLeft { 0 };
+    int fadeLength = 1;
 
     // preset della libreria comune caricato ora su questa traccia (nome del file .bmfx, vuoto = nessuno)
     juce::String activePreset;
@@ -462,6 +528,31 @@ public:
         return false;
     }
 
+    int indexOfTrack (const Track* t) const
+    {
+        for (size_t i = 0; i < tracks.size(); ++i) if (tracks[i].get() == t) return (int) i;
+        return -1;
+    }
+
+    static int indexOfPlugin (const Track& t, const PluginSlot* s)
+    {
+        for (size_t i = 0; i < t.plugins.size(); ++i) if (t.plugins[i].get() == s) return (int) i;
+        return -1;
+    }
+
+    bool moveTrackTo (Track* track, int newIndex)
+    {
+        const juce::ScopedLock sl (lock);
+        const int i = indexOfTrack (track);
+        if (i < 0) return false;
+        newIndex = juce::jlimit (0, (int) tracks.size() - 1, newIndex);
+        if (newIndex == i) return false;
+        auto t = std::move (tracks[(size_t) i]);
+        tracks.erase (tracks.begin() + i);
+        tracks.insert (tracks.begin() + newIndex, std::move (t));
+        return true;
+    }
+
     void moveTrack (Track* track, int delta)
     {
         const juce::ScopedLock sl (lock);
@@ -513,7 +604,7 @@ public:
             master->plugins.clear();
         }
         for (auto& t : dead) releasePlugins (*t);
-        for (auto& p : deadMaster) if (p->instance) p->instance->releaseResources();
+        for (auto& p : deadMaster) p->release();
 
         master->gainDb = 0.0f;
         master->pan = 0.0f;
@@ -524,14 +615,45 @@ public:
     }
 
     /** Sostituisce in un colpo solo tutta la catena di una traccia (niente buchi nell'audio). */
-    void replacePlugins (Track& track, std::vector<std::unique_ptr<PluginSlot>> newPlugins)
+    void replacePlugins (Track& track, std::vector<std::unique_ptr<PluginSlot>> newPlugins, bool crossfade = true)
     {
+        std::vector<std::unique_ptr<PluginSlot>> dead;
         {
             const juce::ScopedLock sl (lock);
-            std::swap (track.plugins, newPlugins);
+            dead = std::move (track.fadingPlugins);   // un cambio precedente non ancora finito: si chiude subito
+            track.fadingPlugins.clear();
+            track.fadeLeft = 0;
+            std::swap (track.plugins, newPlugins);    // newPlugins ora contiene la catena vecchia
+            if (crossfade && track.fadeBuffer.getNumSamples() > 0)   // anche da/verso una catena vuota (segnale diretto)
+            {
+                track.fadingPlugins = std::move (newPlugins);
+                track.fadeLength = juce::jmax (1, (int) (sampleRate * 0.06));   // 60 ms
+                track.fadeLeft = track.fadeLength;
+            }
+            else
+                for (auto& p : newPlugins) dead.push_back (std::move (p));
         }
-        for (auto& p : newPlugins)   // ora contiene la catena vecchia
-            if (p->instance != nullptr) p->instance->releaseResources();
+        for (auto& p : dead)
+            p->release();
+    }
+
+    /** Message thread: libera le catene vecchie la cui sfumata e' finita. */
+    void collectFinishedFades()
+    {
+        auto collect = [this] (Track& t)
+        {
+            if (t.fadingPlugins.empty() || t.fadeLeft.load() > 0) return;
+            std::vector<std::unique_ptr<PluginSlot>> dead;
+            {
+                const juce::ScopedLock sl (lock);
+                dead = std::move (t.fadingPlugins);
+                t.fadingPlugins.clear();
+            }
+            for (auto& p : dead)
+                p->release();
+        };
+        for (auto& t : tracks) collect (*t);
+        collect (*master);
     }
 
     //==============================================================================
@@ -585,7 +707,7 @@ public:
             }
         }
         if (dead != nullptr && dead->instance != nullptr)
-            dead->instance->releaseResources();
+            dead->release();
     }
 
     void movePlugin (Track& track, PluginSlot* slot, int delta)
@@ -623,9 +745,10 @@ public:
         auto prepareAll = [this] (Track& t)
         {
             prepareTrack (t);
+            t.fadeLeft = 0;   // una dissolvenza in corso si chiude: la catena vecchia non e' preparata per il nuovo blocco
             for (auto& p : t.plugins)
             {
-                if (p->instance == nullptr) continue;
+                if (p->instance == nullptr || p->crashed.load()) continue;
                 p->instance->releaseResources();
                 p->instance->setRateAndBufferSizeDetails (sampleRate, blockSize);
                 p->instance->prepareToPlay (sampleRate, blockSize);
@@ -762,6 +885,7 @@ private:
             {
                 // i plugin ricevono silenzio finche' le loro code (riverberi, delay, look-ahead) non si
                 // esauriscono: togliendo il mute non riparte un pezzo di audio vecchio. Poi niente CPU.
+                t.fadeLeft = 0;   // traccia muta: la catena vecchia non serve piu'
                 if (t.flushSamplesLeft > 0)
                 {
                     processPlugins (t, n);
@@ -802,7 +926,7 @@ private:
                 }
             }
 
-            processPlugins (t, n);
+            processWithFade (t, n);
 
             // MONO anche dopo i plugin: L e R escono identici, campione per campione
             if (t.monoToStereo.load())
@@ -817,7 +941,7 @@ private:
             routeOutput (t, b, out, numOut, n);
         }
 
-        processPlugins (*master, n);
+        processWithFade (*master, n);
         applyFader (*master, n, ! master->mute.load());
 
         // click di test: identico su L e R
@@ -908,13 +1032,44 @@ private:
         return (idx >= 0 && idx < numOut) ? out[idx] : nullptr;
     }
 
-    void processPlugins (Track& t, int n)
-    {
-        auto& b = t.buffer;
+    void processPlugins (Track& t, int n) { processChain (t.plugins, t.buffer, n); }
 
-        for (auto& s : t.plugins)
+    /** Catena nuova + catena vecchia in dissolvenza incrociata (dopo un cambio di preset). */
+    void processWithFade (Track& t, int n)
+    {
+        const int left = t.fadeLeft.load();
+        if (left <= 0 || n > t.fadeBuffer.getNumSamples())
         {
-            if (s->bypassed.load() || s->instance == nullptr)
+            processChain (t.plugins, t.buffer, n);
+            return;
+        }
+        auto& b = t.buffer;
+        auto& f = t.fadeBuffer;
+        f.copyFrom (0, 0, b, 0, 0, n);
+        f.copyFrom (1, 0, b, 1, 0, n);
+        processChain (t.fadingPlugins, f, n);
+        processChain (t.plugins, b, n);
+        // curve lineari: le due catene ricevono lo stesso ingresso (segnali simili), cosi' il volume resta costante
+        const float len = (float) t.fadeLength;
+        for (int c = 0; c < 2; ++c)
+        {
+            auto* d = b.getWritePointer (c);
+            auto* o = f.getReadPointer (c);
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = juce::jlimit (0.0f, 1.0f, 1.0f - (float) (left - i) / len);   // 0 -> 1
+                d[i] = d[i] * x + o[i] * (1.0f - x);
+            }
+        }
+        t.fadeLeft = juce::jmax (0, left - n);
+    }
+
+    void processChain (std::vector<std::unique_ptr<PluginSlot>>& chain, juce::AudioBuffer<float>& b, int n)
+    {
+        const double blockSeconds = n / juce::jmax (1.0, sampleRate);
+        for (auto& s : chain)
+        {
+            if (s->bypassed.load() || s->instance == nullptr || s->crashed.load())
                 continue;
 
             const int nch = s->numChannels;
@@ -938,7 +1093,19 @@ private:
             if (proc.isSuspended())
                 continue;
 
-            proc.processBlock (view, midi);
+            const auto t0 = juce::Time::getHighResolutionTicks();
+            bool failed = false;
+            PluginGuard::callProcess (&proc, &view, &midi, &failed);
+            if (failed)
+            {
+                // il plugin si e' bloccato: lo si esclude e si toglie l'audio eventualmente sporco
+                s->crashed = true;
+                for (int c = 0; c < nch; ++c) b.clear (c, 0, n);
+                continue;
+            }
+            const float load = (float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) / blockSeconds);
+            s->cpuLoad = s->cpuLoad.load() + 0.05f * (load - s->cpuLoad.load());
+            if (load > s->cpuPeak.load()) s->cpuPeak = load;
 
             if (s->numOuts == 1)
                 b.copyFrom (1, 0, b, 0, 0, n);
@@ -963,19 +1130,25 @@ private:
         const float mR = b.getMagnitude (1, 0, n);
         if (mL > t.peakL.load()) t.peakL = mL;
         if (mR > t.peakR.load()) t.peakR = mR;
+        const float rL = b.getRMSLevel (0, 0, n), rR = b.getRMSLevel (1, 0, n);
+        t.energyL = t.energyL.load() + rL * rL * (float) n;
+        t.energyR = t.energyR.load() + rR * rR * (float) n;
+        t.energySamples = t.energySamples.load() + n;
     }
 
     void prepareTrack (Track& t) const
     {
         t.buffer.setSize (maxChannels, juce::jmax (4096, blockSize * 2), false, true, false);
         t.buffer.clear();
+        t.fadeBuffer.setSize (maxChannels, juce::jmax (4096, blockSize * 2), false, true, false);
+        t.fadeBuffer.clear();
     }
 
     static void releasePlugins (Track& t)
     {
-        for (auto& p : t.plugins)
-            if (p->instance != nullptr)
-                p->instance->releaseResources();
+        t.fadeLeft = 0;   // una sfumata in corso si chiude: la catena vecchia la libera collectFinishedFades
+        for (auto& p : t.fadingPlugins) p->release();
+        for (auto& p : t.plugins)       p->release();
     }
 
     static void configureBuses (juce::AudioPluginInstance& p)
@@ -1037,7 +1210,7 @@ private:
             if (p->instance != nullptr)
             {
                 juce::MemoryBlock mb;
-                p->instance->getStateInformation (mb);
+                p->getState (mb);
                 s->setAttribute ("state", mb.toBase64Encoding());
             }
         }

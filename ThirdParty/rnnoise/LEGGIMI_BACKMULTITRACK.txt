@@ -1,0 +1,16 @@
+RNNoise v0.2 (xiph/rnnoise, BSD-3, vedi COPYING) - tarball ufficiale rnnoise-0.2.tar.gz
+Pesi del modello inclusi in src/rnnoise_data.c (nessun file da caricare a runtime).
+
+Compilare: tutti i src/*.c (NON esistono .c in src/x86: lì ci sono solo header).
+Include: include/  e  src/
+Define richiesti (MSVC x64):  OPUS_X86_MAY_HAVE_SSE  OPUS_X86_MAY_HAVE_SSE2
+  (senza, vec.h prende il ramo generico che include "os_support.h", assente -> errore C1083)
+Opzionale: /arch:AVX2 sui soli file rnnoise -> ~15% più veloce ma richiede CPU AVX2. Non definire RNN_ENABLE_X86_RTCD.
+Warning da silenziare: /wd4305 /wd4244 (rnnoise_data.c genera migliaia di C4305).
+Se compilato come C dentro un target C++, rnnoise.h ha già extern "C".
+
+API: frame 480 campioni a 48 kHz, float in scala int16 (±32768), latenza 960 campioni (20 ms).
+DenoiseState* rnnoise_create(RNNModel* model /*NULL = modello incluso*/);
+float rnnoise_process_frame(DenoiseState* st, float* out, const float* in); // ritorna prob. voce 0..1
+void rnnoise_destroy(DenoiseState* st);
+Nessun parametro di intensità: miscelare dry (ritardato di 960 campioni) e wet.

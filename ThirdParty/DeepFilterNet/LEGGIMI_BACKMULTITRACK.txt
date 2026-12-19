@@ -1,0 +1,10 @@
+DeepFilterNet (Rikorose/DeepFilterNet, MIT OR Apache-2.0) - libDF crate "deep_filter" 0.5.7-pre, commit in SOURCE_VERSION.txt
+Libreria statica: lib/deep_filter.lib (x86_64-pc-windows-msvc, Rust 1.97.1, LTO fat, panic=abort,
+CRT statico (+crt-static -> compatibile con /MT e /MTd), modello DeepFilterNet3 incorporato).
+Build: cd libDF && cargo xwin rustc --release --target x86_64-pc-windows-msvc --no-default-features
+       --features capi --lib --crate-type staticlib  (env CARGO_PROFILE_RELEASE_LTO=fat CODEGEN_UNITS=1 PANIC=abort,
+       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static")
+Patch locale (capi-embedded-model.patch): df_create(NULL o "") usa il modello incorporato.
+Librerie di sistema da linkare: ntdll.lib bcrypt.lib advapi32.lib (+ kernel32 di default).
+Header: include/deep_filter.h. Frame 480 campioni @ 48 kHz mono, float -1..1, latenza 1440 campioni (30 ms).
+ATTENZIONE: atten_lim < 0.01 dB = bypass SENZA latenza (cambia il ritardo!). Usare minimo ~0.5 dB o un proprio bypass ritardato.

@@ -2,6 +2,22 @@
 #include "MainComponent.h"
 #include "ApoImportPanel.h"
 
+namespace
+{
+    struct HeldTrack
+    {
+        std::unique_ptr<Track> t;
+        ~HeldTrack() { if (t != nullptr) AudioEngine::disposeTrack (std::move (t)); }
+    };
+    struct HeldSlot
+    {
+        std::unique_ptr<PluginSlot> s;
+        int index = 0, owner = 0;
+        ~HeldSlot() { if (s != nullptr) s->release(); }
+    };
+}
+
+
 using namespace juce;
 
 //==============================================================================
@@ -14,7 +30,12 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     nameLabel.setFont (FontOptions (14.0f, Font::bold));
     nameLabel.setEditable (! track.isMaster, ! track.isMaster, false);
     nameLabel.setTooltip (track.isMaster ? "Bus master" : "Doppio clic per rinominare");
-    nameLabel.onTextChange = [this] { track.name = nameLabel.getText(); owner.markDirty(); };
+    nameLabel.onTextChange = [this]
+    {
+        const auto before = track.name;
+        track.name = nameLabel.getText();
+        owner.recordRename (track, before, track.name);
+    };
     nameLabel.setInterceptsMouseClicks (! track.isMaster, false);
     addAndMakeVisible (nameLabel);
 
@@ -41,7 +62,7 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     muteButton.setColour (TextButton::textColourOnId, Colours::white);
     muteButton.setToggleState (track.mute, dontSendNotification);
     muteButton.setTooltip ("Mute");
-    muteButton.onClick = [this] { track.mute = muteButton.getToggleState(); owner.markDirty(); };
+    muteButton.onClick = [this] { const bool b = track.mute; track.mute = muteButton.getToggleState(); owner.recordValue (track, 2, b, track.mute); };
     addAndMakeVisible (muteButton);
 
     if (! track.isMaster)
@@ -51,7 +72,7 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         soloButton.setColour (TextButton::textColourOnId, Colours::black);
         soloButton.setToggleState (track.solo, dontSendNotification);
         soloButton.setTooltip ("Solo");
-        soloButton.onClick = [this] { track.solo = soloButton.getToggleState(); owner.markDirty(); };
+        soloButton.onClick = [this] { const bool b = track.solo; track.solo = soloButton.getToggleState(); owner.recordValue (track, 3, b, track.solo); };
         addAndMakeVisible (soloButton);
 
         monoButton.setClickingTogglesState (true);
@@ -59,7 +80,7 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         monoButton.setColour (TextButton::textColourOnId, Colours::white);
         monoButton.setToggleState (track.monoToStereo, dontSendNotification);
         monoButton.setTooltip ("MONO: il segnale in ingresso (es. microfono che entra solo da sinistra)\narriva identico su entrambe le orecchie");
-        monoButton.onClick = [this] { track.monoToStereo = monoButton.getToggleState(); owner.markDirty(); };
+        monoButton.onClick = [this] { const bool b = track.monoToStereo; track.monoToStereo = monoButton.getToggleState(); owner.recordValue (track, 4, b, track.monoToStereo); };
         addAndMakeVisible (monoButton);
 
         Ui::style (removeButton, "ghost");
@@ -82,7 +103,7 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     fader.setValue (track.gainDb, dontSendNotification);
     fader.updateText();
     fader.setTooltip ("Volume (doppio clic = 0 dB)");
-    fader.onValueChange = [this] { track.gainDb = (float) fader.getValue(); owner.markDirty(); };
+    fader.onValueChange = [this] { const float b = track.gainDb; track.gainDb = (float) fader.getValue(); owner.recordValue (track, 0, b, track.gainDb); };
     fader.setTitle ("Volume " + track.name);
     muteButton.setTitle ("Mute " + track.name);
     soloButton.setTitle ("Solo " + track.name);
@@ -110,11 +131,11 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     panKnob.setValue (track.pan, dontSendNotification);
     panKnob.updateText();
     panKnob.setTooltip ("Pan (doppio clic = centro)");
-    panKnob.onValueChange = [this] { track.pan = (float) panKnob.getValue(); owner.markDirty(); };
+    panKnob.onValueChange = [this] { const float b = track.pan; track.pan = (float) panKnob.getValue(); owner.recordValue (track, 1, b, track.pan); };
     addAndMakeVisible (panKnob);
 
     // un solo meter, orizzontale sotto il fader (con scala e picco): quello verticale era un doppione
-    dbMeter.setTooltip ("Livello in dB (il numero e' il picco: clic per azzerarlo)");
+    dbMeter.setTooltip ("Livello in dB: barre = picco, linea bianca = livello medio (RMS).\nIl numero e' il picco degli ultimi secondi (clic per azzerarlo).");
     addAndMakeVisible (dbMeter);
 
     addFxButton.setButtonText ("Effetto");
@@ -282,8 +303,9 @@ void TrackRow::rebuildFx()
             };
             row->power.onClick = [this, slot]
             {
-                slot->bypassed = ! slot->bypassed.load();
-                owner.markDirty();
+                const bool before = slot->bypassed.load();
+                slot->bypassed = ! before;
+                owner.recordPower (track, *slot, before);
                 MessageManager::callAsync ([safe = Component::SafePointer<TrackRow> (this)] { if (safe != nullptr) safe->rebuildFx(); });
             };
             Ui::style (row->remove, "ghost");
@@ -318,6 +340,7 @@ void TrackRow::rebuildFx()
     }
     refreshPresets();
     resized();
+    applyLock();
 }
 
 void TrackRow::refreshPresets()
@@ -398,8 +421,20 @@ void TrackRow::paintOverChildren (Graphics& g)
 
 void TrackRow::mouseDown (const MouseEvent& e)
 {
-    if (e.mods.isPopupMenu() && ! track.isMaster)
+    if (e.mods.isPopupMenu() && ! track.isMaster && ! owner.isLocked())
         showTrackMenu();
+}
+
+void TrackRow::applyLock()
+{
+    // modalita' "Blocca" (live): restano attivi solo mute, solo, volume e cambio preset
+    const bool on = ! owner.isLocked();
+    for (Component* c : { (Component*) &inBox, (Component*) &outBox, (Component*) &monoButton, (Component*) &panKnob,
+                          (Component*) &removeButton, (Component*) &fxToggle, (Component*) &addFxButton, (Component*) &moreChip })
+        { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.3f); }
+    for (auto* c : chips)  { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.3f); }
+    for (auto* c : fxRows) { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.3f); }
+    nameLabel.setEditable (! track.isMaster && on, ! track.isMaster && on, false);
 }
 
 void TrackRow::showTrackMenu()
@@ -581,8 +616,11 @@ MainComponent::MainComponent()
     deviceManager.addChangeListener (this);
 
     // toolbar
-    for (auto* b : { &newButton, &openButton, &saveButton, &saveAsButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &zoomButton })
+    for (auto* b : { &newButton, &openButton, &saveButton, &saveAsButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &zoomButton, &lockButton })
         addAndMakeVisible (b);
+    Ui::style (lockButton, "ghost");
+    Ui::icon (lockButton, "lock");
+    lockButton.onClick = [this] { setLocked (! locked); };
     zoomButton.onClick = [this] { showZoomMenu(); };
     zoomButton.setTooltip ("Dimensione dell'interfaccia (anche Ctrl + / Ctrl - / Ctrl 0)");
     presetButton.onClick = [this] { showPresetMenu(); };
@@ -690,12 +728,13 @@ MainComponent::MainComponent()
     rebuildRows();
     // la sessione ripristinata puo' avere modifiche non ancora salvate nel progetto
     dirty = ! previewMode && settings->getBoolValue ("sessionDirty", false);
+    setLocked (! previewMode && settings->getBoolValue ("locked", false));
     pluginWatcher.changed = false;
     updateTitle();
     changeListenerCallback (&deviceManager);
     setSize (1280, 720);
-    startTimerHz (30);
-    showWatcher = std::make_unique<ShowWatcher> (this, [this] { if (isShowing()) startTimerHz (30); });
+    startTimerHz (60);   // meter fluidi: 60 aggiornamenti al secondo (si ridisegna solo cio' che cambia)
+    showWatcher = std::make_unique<ShowWatcher> (this, [this] { if (isShowing()) startTimerHz (60); });
 
     if (knownPlugins.getNumTypes() == 0 && ! previewMode)
         MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)]
@@ -822,6 +861,8 @@ void MainComponent::resized()
     place (audioButton); place (pluginsButton); place (presetButton);
     zoomButton.setBounds (top.removeFromRight (widthOf (zoomButton)));
     top.removeFromRight (2);
+    lockButton.setBounds (top.removeFromRight (widthOf (lockButton)));
+    top.removeFromRight (2);
     testButton.setBounds (top.removeFromRight (widthOf (testButton)));
 
     // barra di stato in basso: dispositivo a sinistra, CPU / latenza / L-R a destra
@@ -871,6 +912,26 @@ void MainComponent::resized()
 }
 
 //==============================================================================
+bool MainComponent::isLocked() const { return locked; }
+
+void MainComponent::setLocked (bool shouldLock)
+{
+    locked = shouldLock;
+    if (auto* s = appProperties.getUserSettings()) s->setValue ("locked", locked);
+    lockButton.setButtonText (locked ? "Bloccato" : "Blocca");
+    lockButton.setTooltip (locked ? "Interfaccia bloccata per il live: funzionano solo mute, solo, volume e preset.\nClic (o Ctrl+L) per sbloccare."
+                                  : "Blocca l'interfaccia per il live (Ctrl+L): restano solo mute, solo, volume e preset,\ncosi' niente si cambia per sbaglio.");
+    lockButton.setColour (TextButton::buttonColourId, locked ? Palette::solo : Colours::transparentBlack);
+    lockButton.setColour (TextButton::textColourOffId, locked ? Colours::black : Palette::text);
+    Ui::style (lockButton, locked ? "primary" : "ghost");
+    for (auto* b : { &newButton, &openButton, &saveAsButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &addRowButton, &configureAudioButton })
+        { b->setEnabled (! locked); b->setAlpha (locked ? 0.3f : 1.0f); }
+    for (auto* r : rows) r->applyLock();
+    if (masterRow != nullptr) masterRow->applyLock();
+    resized();
+    repaint();
+}
+
 void MainComponent::rebuildRows()
 {
     // ogni plugin avvisa quando cambiano i suoi parametri (progetto modificato); aggiungerlo due volte non conta
@@ -1091,11 +1152,14 @@ bool MainComponent::handleShortcut (const KeyPress& k)
     if (mods.isCommandDown())
     {
         const auto key = CharacterFunctions::toLowerCase ((juce_wchar) code);
+        if (key == 'l') { setLocked (! locked); return true; }
+        if (locked && key != 's') { showStatus ("Interfaccia bloccata: Ctrl+L per sbloccare"); return true; }
         if (key == 'n') { newProject(); return true; }
         if (key == 'o') { openProject(); return true; }
         if (key == 's') { saveProject (mods.isShiftDown()); return true; }
         if (key == 't') { addTrack(); return true; }
-        if (key == 'z') { undoLast(); return true; }
+        if (key == 'z') { if (mods.isShiftDown()) redoLast(); else undoLast(); return true; }
+        if (key == 'y') { redoLast(); return true; }
         if (key == 'e') { if (auto* row = rowFor (selectedTrack)) row->openAddFx(); return true; }
         return false;
     }
@@ -1119,7 +1183,7 @@ bool MainComponent::handleShortcut (const KeyPress& k)
     const auto ch = CharacterFunctions::toLowerCase (k.getTextCharacter());
     if (ch == 'm') { row->toggleMute(); return true; }
     if (ch == 's') { row->toggleSolo(); return true; }
-    if (code == KeyPress::deleteKey) { removeTrack (*selectedTrack); return true; }
+    if (code == KeyPress::deleteKey) { if (! locked) removeTrack (*selectedTrack); return true; }
     if (code == KeyPress::escapeKey) { selectTrack (nullptr); return true; }
     return false;
 }
@@ -1132,7 +1196,27 @@ void MainComponent::addTrack()
     rebuildRows();
     viewport.setViewPosition (0, trackList.getHeight());
     selectTrack (t);
-    markDirty();
+    auto held = std::make_shared<HeldTrack>();
+    UndoStep s;
+    s.label = "aggiunta di " + t->name;
+    s.undo = [this, h = held.get(), uid = t->uid]
+    {
+        auto* tr = trackByUid (uid);
+        if (tr == nullptr) return false;
+        rows.clear();
+        closeWindowsFor (*tr);
+        int i = 0;
+        h->t = engine.detachTrack (tr, i);
+        return true;
+    };
+    s.redo = [this, h = held.get(), index]
+    {
+        if (h->t == nullptr) return false;
+        engine.insertTrack (std::move (h->t), index);
+        return true;
+    };
+    s.keep = held;
+    pushUndo (std::move (s));
 }
 
 bool MainComponent::trackExists (const Track* t) const
@@ -1166,63 +1250,260 @@ void MainComponent::removeTrackImmediately (Track* tp)
     if (selectedTrack == tp) selectedTrack = nullptr;
     const String name = tp->name;
     int index = 0;
-    auto detached = engine.detachTrack (tp, index);
-    setUndo (std::move (detached), nullptr, nullptr, index, "Traccia \"" + name + "\" eliminata");
+    auto held = std::make_shared<HeldTrack>();
+    held->t = engine.detachTrack (tp, index);
     rebuildRows();
+    UndoStep s;
+    s.label = "eliminazione di " + name;
+    s.undo = [this, h = held.get(), index]
+    {
+        if (h->t == nullptr) return false;
+        selectedTrack = engine.insertTrack (std::move (h->t), index);
+        return true;
+    };
+    s.redo = [this, h = held.get(), uid = tp->uid]
+    {
+        auto* t = trackByUid (uid);
+        if (t == nullptr || t->isMaster) return false;
+        rows.clear();
+        closeWindowsFor (*t);
+        int i = 0;
+        h->t = engine.detachTrack (t, i);
+        return true;
+    };
+    s.keep = held;
+    pushUndo (std::move (s), "Traccia \"" + name + "\" eliminata");
+}
+
+Track* MainComponent::trackByUid (int uid)
+{
+    if (engine.getMaster().uid == uid) return &engine.getMaster();
+    for (auto& t : engine.getTracks()) if (t->uid == uid) return t.get();
+    return nullptr;
+}
+
+PluginSlot* MainComponent::slotByUid (int uid, Track** owner)
+{
+    auto find = [uid, owner] (Track& t) -> PluginSlot*
+    {
+        for (auto& s : t.plugins) if (s->uid == uid) { if (owner != nullptr) *owner = &t; return s.get(); }
+        return nullptr;
+    };
+    for (auto& t : engine.getTracks()) if (auto* s = find (*t)) return s;
+    return find (engine.getMaster());
+}
+
+void MainComponent::pushUndo (UndoStep step, const String& toastMessage)
+{
+    step.time = Time::getMillisecondCounter();
+    redoStack.clear();
+    undoStack.push_back (std::move (step));
+    while (undoStack.size() > 200) undoStack.pop_front();   // i passi piu' vecchi (e cio' che tengono) si liberano
+    if (toastMessage.isEmpty())
+        undoToast.setVisible (false);   // "Annulla" del messaggio deve annullare proprio l'azione annunciata
+    else
+    {
+        undoUntil = Time::getMillisecondCounter() + 8000;
+        undoToast.text.setText (toastMessage, dontSendNotification);
+        undoToast.setVisible (true);
+        undoToast.toFront (false);
+        resized();
+    }
     markDirty();
 }
 
-void MainComponent::setUndo (std::unique_ptr<Track> t, std::unique_ptr<PluginSlot> s, Track* ownerTrack, int index, const String& message)
+void MainComponent::setDeviceStatus (const String& text)
 {
-    clearUndo();
-    pendingUndo.track = std::move (t);
-    pendingUndo.slot = std::move (s);
-    pendingUndo.owner = ownerTrack;
-    pendingUndo.index = index;
-    undoUntil = Time::getMillisecondCounter() + 8000;
-    undoToast.text.setText (message, dontSendNotification);
-    undoToast.setVisible (true);
-    undoToast.toFront (false);
-    resized();
+    deviceStatus = text;
+    if (statusRestoreAt == 0) statusLabel.setText (text, dontSendNotification);
+}
+
+void MainComponent::showStatus (const String& message)
+{
+    statusLabel.setText (message, dontSendNotification);
+    statusLabel.setColour (Label::textColourId, Palette::text);
+    statusRestoreAt = Time::getMillisecondCounter() + 2500;
 }
 
 void MainComponent::clearUndo()
 {
-    if (pendingUndo.track != nullptr) AudioEngine::disposeTrack (std::move (pendingUndo.track));
-    if (pendingUndo.slot != nullptr && pendingUndo.slot->instance != nullptr) pendingUndo.slot->instance->releaseResources();
-    pendingUndo.slot.reset();
-    pendingUndo.owner = nullptr;
+    undoStack.clear();
+    redoStack.clear();
     undoToast.setVisible (false);
 }
 
-void MainComponent::undoLast()
+void MainComponent::afterUndoRedo()
 {
-    if (pendingUndo.track != nullptr)
-    {
-        auto* t = engine.insertTrack (std::move (pendingUndo.track), pendingUndo.index);
-        selectedTrack = t;
-    }
-    else if (pendingUndo.slot != nullptr && trackExists (pendingUndo.owner))
-    {
-        engine.insertPlugin (*pendingUndo.owner, std::move (pendingUndo.slot), pendingUndo.index);
-    }
-    else return;
-    clearUndo();
+    undoToast.setVisible (false);
+    if (selectedTrack != nullptr && ! trackExists (selectedTrack)) selectedTrack = nullptr;
     resolveRouting (false);
     rebuildRows();
     markDirty();
 }
 
+void MainComponent::undoLast()
+{
+    if (undoStack.empty()) { showStatus ("Niente da annullare"); return; }
+    auto step = std::move (undoStack.back());
+    undoStack.pop_back();
+    // un passo che non si puo' piu' applicare (es. l'effetto e' stato sostituito da un preset) si scarta,
+    // senza passare in silenzio a un'azione piu' vecchia
+    if (! step.undo()) { showStatus ("Non piu' annullabile: " + step.label); return; }
+    showStatus ("Annullato: " + step.label);
+    redoStack.push_back (std::move (step));
+    afterUndoRedo();
+}
+
+void MainComponent::redoLast()
+{
+    if (redoStack.empty()) { showStatus ("Niente da ripetere"); return; }
+    auto step = std::move (redoStack.back());
+    redoStack.pop_back();
+    if (! step.redo()) { showStatus ("Non piu' ripetibile: " + step.label); return; }
+    showStatus ("Ripetuto: " + step.label);
+    step.coalesceKey = 0;   // non si fonde con i cambi successivi
+    undoStack.push_back (std::move (step));
+    afterUndoRedo();
+}
+
+void MainComponent::recordValue (Track& t, int what, float before, float after)
+{
+    markDirty();
+    if (before == after) return;
+    struct Change { int uid, what; float before, after; };
+    const int key = t.uid * 8 + what + 1;
+    // fader e pan: i valori di un trascinamento (o della rotella) diventano un solo passo
+    if (what <= 1 && ! undoStack.empty() && undoStack.back().coalesceKey == key
+        && Time::getMillisecondCounter() - undoStack.back().time < 1500)
+    {
+        static_cast<Change*> (undoStack.back().keep.get())->after = after;
+        undoStack.back().time = Time::getMillisecondCounter();
+        redoStack.clear();
+        return;
+    }
+    auto c = std::make_shared<Change> (Change { t.uid, what, before, after });
+    auto apply = [this, raw = c.get()] (bool undo)
+    {
+        auto* tr = trackByUid (raw->uid);
+        if (tr == nullptr) return false;
+        const float v = undo ? raw->before : raw->after;
+        switch (raw->what)
+        {
+            case 0: tr->gainDb = v; break;
+            case 1: tr->pan = v; break;
+            case 2: tr->mute = v > 0.5f; break;
+            case 3: tr->solo = v > 0.5f; break;
+            default: tr->monoToStereo = v > 0.5f; break;
+        }
+        return true;
+    };
+    const char* names[] = { "volume", "pan", "mute", "solo", "mono" };
+    UndoStep s;
+    s.label = String (names[jlimit (0, 4, what)]) + " di " + t.name;
+    s.undo = [apply] { return apply (true); };
+    s.redo = [apply] { return apply (false); };
+    s.keep = c;
+    s.coalesceKey = what <= 1 ? key : 0;
+    redoStack.clear();
+    pushUndo (std::move (s));
+}
+
+void MainComponent::recordRename (Track& t, const String& before, const String& after)
+{
+    if (before == after) return;
+    UndoStep s;
+    s.label = "nome di " + after;
+    s.undo = [this, uid = t.uid, before] { auto* tr = trackByUid (uid); if (tr == nullptr) return false; tr->name = before; return true; };
+    s.redo = [this, uid = t.uid, after]  { auto* tr = trackByUid (uid); if (tr == nullptr) return false; tr->name = after;  return true; };
+    pushUndo (std::move (s));
+}
+
+void MainComponent::recordPower (Track& t, PluginSlot& slot, bool before)
+{
+    UndoStep s;
+    s.label = "accensione di " + slot.description.name + " (" + t.name + ")";
+    s.undo = [this, uid = slot.uid, before] { auto* p = slotByUid (uid); if (p == nullptr) return false; p->bypassed = before;   return true; };
+    s.redo = [this, uid = slot.uid, before] { auto* p = slotByUid (uid); if (p == nullptr) return false; p->bypassed = ! before; return true; };
+    pushUndo (std::move (s));
+}
+
+std::unique_ptr<XmlElement> MainComponent::chainSnapshot (Track& t)
+{
+    return PresetIO::chainToXml (t);
+}
+
+bool MainComponent::applyChainXml (Track& t, const XmlElement& xml)
+{
+    Track tmp;
+    const auto warnings = PresetIO::loadChainXml (engine, tmp, xml, [this] (const PluginDescription& d) { return resolveDescription (d); });
+    closeWindowsFor (t);
+    engine.replacePlugins (t, std::move (tmp.plugins));   // con dissolvenza incrociata
+    return warnings.isEmpty();
+}
+
+void MainComponent::pushChainChange (Track& t, std::unique_ptr<XmlElement> before, const String& presetBefore, bool incompleteBefore, const String& label)
+{
+    struct Chains { std::unique_ptr<XmlElement> before, after; String presetBefore, presetAfter; bool incompleteBefore = false, incompleteAfter = false; };
+    auto c = std::make_shared<Chains>();
+    c->incompleteBefore = incompleteBefore;
+    c->before = std::move (before);
+    c->after = chainSnapshot (t);
+    c->presetBefore = presetBefore;
+    c->presetAfter = t.activePreset;
+    c->incompleteAfter = t.presetIncomplete;
+    auto apply = [this, uid = t.uid, raw = c.get()] (bool undo)
+    {
+        auto* tr = trackByUid (uid);
+        if (tr == nullptr) return false;
+        // prima di tornare indietro si fotografa la catena attuale: le regolazioni fatte nel frattempo si rifanno con Ripeti
+        auto current = chainSnapshot (*tr);
+        const bool currentIncomplete = tr->presetIncomplete;
+        const auto& target = undo ? raw->before : raw->after;
+        const bool complete = target == nullptr || applyChainXml (*tr, *target);
+        (undo ? raw->after : raw->before) = std::move (current);
+        (undo ? raw->incompleteAfter : raw->incompleteBefore) = currentIncomplete;
+        tr->activePreset = undo ? raw->presetBefore : raw->presetAfter;
+        // un preset caricato a meta' (plugin mancanti) non deve essere sovrascritto dalla catena ridotta
+        tr->presetIncomplete = (undo ? raw->incompleteBefore : raw->incompleteAfter) || ! complete;
+        return true;
+    };
+    UndoStep s;
+    s.label = label;
+    s.undo = [apply] { return apply (true); };
+    s.redo = [apply] { return apply (false); };
+    s.keep = c;
+    pushUndo (std::move (s));
+}
+
 void MainComponent::movePluginTo (Track& t, PluginSlot* slot, int newIndex)
 {
     if (! trackExists (&t)) return;
+    const int from = AudioEngine::indexOfPlugin (t, slot);
     if (! engine.movePluginTo (t, slot, newIndex)) { rebuildRows(); return; }   // stessa posizione: niente da salvare
+    recordPluginMove (t, *slot, from);
     rebuildRows();
-    markDirty();
+}
+
+void MainComponent::recordPluginMove (Track& t, PluginSlot& slot, int from)
+{
+    const int to = AudioEngine::indexOfPlugin (t, &slot);
+    if (from < 0 || to < 0 || from == to) return;
+    auto move = [this, uid = slot.uid] (int index)
+    {
+        Track* tr = nullptr;
+        auto* p = slotByUid (uid, &tr);
+        return p != nullptr && engine.movePluginTo (*tr, p, index);
+    };
+    UndoStep s;
+    s.label = "spostamento di " + slot.description.name;
+    s.undo = [move, from] { return move (from); };
+    s.redo = [move, to]   { return move (to); };
+    pushUndo (std::move (s));
 }
 
 void MainComponent::markDirty()
 {
+    sessionChanged = true;
     if (dirty) return;
     dirty = true;
     updateTitle();
@@ -1282,8 +1563,17 @@ TrackRow* MainComponent::rowFor (const Track* t) const
 
 void MainComponent::moveTrack (Track& t, int delta)
 {
+    const int from = engine.indexOfTrack (&t);
     engine.moveTrack (&t, delta);
-    markDirty();
+    const int to = engine.indexOfTrack (&t);
+    if (from != to)
+    {
+        UndoStep s;
+        s.label = "spostamento di " + t.name;
+        s.undo = [this, uid = t.uid, from] { auto* tr = trackByUid (uid); return tr != nullptr && engine.moveTrackTo (tr, from); };
+        s.redo = [this, uid = t.uid, to]   { auto* tr = trackByUid (uid); return tr != nullptr && engine.moveTrackTo (tr, to); };
+        pushUndo (std::move (s));
+    }
     MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)]
     {
         if (safe != nullptr) safe->rebuildRows();
@@ -1298,20 +1588,20 @@ void MainComponent::showAddPluginMenu (Track& track, Component& target)
 
     PopupMenu m;
     const auto internalFx = AuditionFx::allDescriptions();
-    {
-        PopupMenu sub;
-        for (int i = 0; i < internalFx.size(); ++i)
-            sub.addItem (1 + i, internalFx.getReference (i).name);
-        m.addSubMenu ("Effetti Audition (integrati)", sub);
-        m.addSeparator();
-    }
+    // effetti integrati in primo piano: funzionano subito, anche senza nessun plugin installato
+    m.addSectionHeader ("Effetti integrati");
+    for (int i = 0; i < internalFx.size(); ++i)
+        m.addItem (1 + i, internalFx.getReference (i).name);
+    m.addSeparator();
     if (types.isEmpty())
     {
-        m.addItem (-1, "Nessun plugin trovato: apri Gestione plugin e premi \"Scansiona\"", true);
+        m.addItem (-1, "Plugin VST/VST3: nessuno trovato (Gestione plugin -> Scansiona)", true);
     }
     else
     {
-        KnownPluginList::addToMenu (m, types, KnownPluginList::sortByManufacturer);
+        PopupMenu vst;
+        KnownPluginList::addToMenu (vst, types, KnownPluginList::sortByManufacturer);
+        m.addSubMenu ("Plugin VST/VST3", vst);
         m.addSeparator();
         m.addItem (-1, "Gestione plugin...");
     }
@@ -1341,7 +1631,33 @@ void MainComponent::showAddPluginMenu (Track& track, Component& target)
             return;
         }
         rebuildRows();
-        markDirty();
+        {
+            auto held = std::make_shared<HeldSlot>();
+            UndoStep s;
+            s.label = "aggiunta di " + chosen.name;
+            s.undo = [this, h = held.get(), uid = slot->uid]
+            {
+                Track* t = nullptr;
+                auto* p = slotByUid (uid, &t);
+                if (p == nullptr) return false;
+                closeWindowFor (*p);
+                rows.clear();
+                int i = 0;
+                h->s = engine.detachPlugin (*t, p, i);
+                h->index = i;
+                h->owner = t->uid;
+                return h->s != nullptr;
+            };
+            s.redo = [this, h = held.get()]
+            {
+                auto* t = trackByUid (h->owner);
+                if (t == nullptr || h->s == nullptr) return false;
+                engine.insertPlugin (*t, std::move (h->s), h->index);
+                return true;
+            };
+            s.keep = held;
+            pushUndo (std::move (s));
+        }
         openPluginWindow (*slot, trackPtr->name);
     });
 }
@@ -1367,10 +1683,15 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
         if (r == 0 || ! trackExists (trackPtr)) return;
         if (r == 1) { openPluginWindow (*slotPtr, trackPtr->name); return; }
         if (r == 5) { removeSlot (*trackPtr, slotPtr); return; }
+        if (slotPtr->crashed.load() && r != 3 && r != 4) { openPluginWindow (*slotPtr, trackPtr->name); return; }   // solo l'avviso
         markDirty();
-        if (r == 2) slotPtr->bypassed = ! slotPtr->bypassed.load();
-        if (r == 3) engine.movePlugin (*trackPtr, slotPtr, -1);
-        if (r == 4) engine.movePlugin (*trackPtr, slotPtr, 1);
+        if (r == 2) { const bool b = slotPtr->bypassed.load(); slotPtr->bypassed = ! b; recordPower (*trackPtr, *slotPtr, b); }
+        if (r == 3 || r == 4)
+        {
+            const int from = AudioEngine::indexOfPlugin (*trackPtr, slotPtr);
+            engine.movePlugin (*trackPtr, slotPtr, r == 3 ? -1 : 1);
+            recordPluginMove (*trackPtr, *slotPtr, from);
+        }
         if (r == 6)
         {
             launchChooser ("Importa preset plugin", "*.fxp;*.fxb;*.vstpreset;*.bmpreset;*.txt", false, {}, [this, trackPtr, slotPtr] (const File& f)
@@ -1407,6 +1728,30 @@ void MainComponent::mouseUp (const MouseEvent& e)
         showLatencyPanel();
 }
 
+void MainComponent::checkCrashedPlugins()
+{
+    StringArray names;
+    auto scan = [&names] (Track& t)
+    {
+        for (auto& s : t.plugins)
+            if (s->crashed.load() && ! s->crashReported)
+            {
+                s->crashReported = true;
+                s->bypassed = true;   // spento anche nell'interfaccia
+                names.add (s->description.name + " (" + t.name + ")");
+            }
+    };
+    for (auto& t : engine.getTracks()) scan (*t);
+    scan (engine.getMaster());
+    if (names.isEmpty()) return;
+
+    for (auto* r : rows) r->rebuildFx();
+    AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Plugin bloccato",
+        "Il plugin " + names.joinIntoString (", ") + " si e' bloccato ed e' stato disattivato.\n\n"
+        "L'audio continua senza quell'effetto. Per riusarlo rimuovilo e aggiungilo di nuovo "
+        "(oppure riapri la sessione); se succede spesso, aggiorna o sostituisci il plugin.");
+}
+
 void MainComponent::showLatencyPanel()
 {
     auto* dev = deviceManager.getCurrentAudioDevice();
@@ -1434,13 +1779,19 @@ void MainComponent::showLatencyPanel()
         for (auto& s : t.plugins)
         {
             if (s->instance == nullptr) continue;
-            const bool byp = s->bypassed.load();
+            const bool byp = s->bypassed.load(), crashed = s->crashed.load();
             const int lat = byp ? 0 : s->instance->getLatencySamples();
             total += lat;
             targets.push_back ({ s.get(), t.name });
-            PopupMenu::Item it (s->instance->getName() + (byp ? "  (spento)" : String()) + ":  " + ms (lat));
+            // CPU: quota del tempo di ogni blocco audio usata dal plugin (media e punta massima)
+            const float cpu = s->cpuLoad.load() * 100.0f, cpuMax = s->cpuPeak.exchange (0.0f) * 100.0f;
+            const String cpuText = crashed ? String ("  BLOCCATO, escluso")
+                                 : byp || silent ? String()
+                                 : "   CPU " + String (cpu, cpu < 10.0f ? 1 : 0) + "% (max " + String (cpuMax, 0) + "%)";
+            PopupMenu::Item it (s->instance->getName() + (byp && ! crashed ? "  (spento)" : String()) + ":  " + ms (lat) + cpuText);
             it.itemID = (int) targets.size();
             if (lat > 0) it.colour = lat * 1000.0 / sr >= 5.0 ? Palette::fireOrange : Palette::fireYellow;
+            if (crashed || cpuMax >= 50.0f) it.colour = Palette::fireRed;
             m.addItem (it);
         }
         if (! t.plugins.empty())
@@ -1450,8 +1801,9 @@ void MainComponent::showLatencyPanel()
     addTrack (engine.getMaster());
     m.addSeparator();
     m.addItem (-1, "Clic su un plugin per aprirlo. In arancione quelli che ritardano di 5 ms o piu'.", false);
+    m.addItem (-1, "CPU = parte del tempo di ogni blocco audio usata dal plugin; in rosso se supera il 50%.", false);
 
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cpuLabel).withMinimumWidth (360),
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cpuLabel).withMinimumWidth (440),
                      [this, targets] (int r)
     {
         if (r <= 0 || r > (int) targets.size()) return;
@@ -1464,6 +1816,12 @@ void MainComponent::showLatencyPanel()
 
 void MainComponent::openPluginWindow (PluginSlot& slot, const String& trackName)
 {
+    if (slot.crashed.load())
+    {
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Plugin bloccato",
+            slot.description.name + " si e' bloccato ed e' stato disattivato: non si puo' aprire. Rimuovilo e aggiungilo di nuovo.");
+        return;
+    }
     for (auto* w : pluginWindows)
     {
         if (&w->slot == &slot)
@@ -1564,17 +1922,16 @@ void MainComponent::changeListenerCallback (ChangeBroadcaster* source)
             auto setup = deviceManager.getAudioDeviceSetup();
             String in = setup.inputDeviceName.isNotEmpty() ? setup.inputDeviceName : String ("-");
             String out = setup.outputDeviceName.isNotEmpty() ? setup.outputDeviceName : String ("-");
-            statusLabel.setText (d->getTypeName() + "  |  In: " + in + "  |  Out: " + out + "  |  "
+            setDeviceStatus (d->getTypeName() + "  |  In: " + in + "  |  Out: " + out + "  |  "
                                  + String (d->getCurrentSampleRate() / 1000.0, 1) + " kHz  "
                                  + String (d->getCurrentBufferSizeSamples()) + " smp  ("
                                  + String (1000.0 * (d->getInputLatencyInSamples() + d->getOutputLatencyInSamples()
                                                      + d->getCurrentBufferSizeSamples())
-                                           / jmax (1.0, d->getCurrentSampleRate()), 1) + " ms)",
-                                 dontSendNotification);
+                                           / jmax (1.0, d->getCurrentSampleRate()), 1) + " ms)");
         }
         else
         {
-            statusLabel.setText ("Nessun dispositivo audio - clicca \"Audio...\"", dontSendNotification);
+            setDeviceStatus ("Nessun dispositivo audio - clicca \"Audio...\"");
         }
 
         auto* d = deviceManager.getCurrentAudioDevice();
@@ -1601,18 +1958,29 @@ void MainComponent::updateWatermark (float px)
 
 void MainComponent::timerCallback()
 {
+    // salvataggio automatico della sessione: se cambia qualcosa, al massimo ogni 90 secondi
+    // (protegge il lavoro se il PC o un plugin si bloccano durante un live)
+    if (sessionChanged && ! previewMode && Time::getMillisecondCounter() - lastAutosave > 90000u)
+    {
+        lastAutosave = Time::getMillisecondCounter();
+        sessionChanged = false;
+        saveSessionOnExit();
+    }
+
     // finestra nascosta nella tray o ridotta a icona: niente meter, il timer rallenta
     if (! isShowing() && ! previewMode)
     {
         if (getTimerInterval() != 500) startTimer (500);
-        for (auto& t : engine.getTracks()) { t->peakL = 0.0f; t->peakR = 0.0f; }
-        engine.getMaster().peakL = 0.0f;
-        engine.getMaster().peakR = 0.0f;
+        auto resetMeters = [] (Track& t) { t.peakL = 0.0f; t.peakR = 0.0f; t.energyL = 0.0f; t.energyR = 0.0f; t.energySamples = 0; };
+        for (auto& t : engine.getTracks()) resetMeters (*t);
+        resetMeters (engine.getMaster());
+        checkCrashedPlugins();          // anche con la finestra nella tray
+        engine.collectFinishedFades();
         engine.lrMaxDiff = 0.0f;
         engine.lrPeak = 0.0f;
         return;
     }
-    if (getTimerInterval() != 33) startTimerHz (30);
+    if (getTimerInterval() != 16) startTimerHz (60);
 
     {
         bool anySolo = false;
@@ -1625,10 +1993,18 @@ void MainComponent::timerCallback()
     if (masterRow) masterRow->updateMeter();
 
     if (pluginWatcher.changed.exchange (false)) markDirty();
-    if (undoToast.isVisible() && Time::getMillisecondCounter() > undoUntil) clearUndo();   // scaduto: ora si libera davvero
-
-    if (statusCounter++ % 15 == 0)   // il primo giro aggiorna subito la barra di stato
+    if (undoToast.isVisible() && Time::getMillisecondCounter() > undoUntil) undoToast.setVisible (false);   // resta Ctrl+Z
+    if (statusRestoreAt != 0 && Time::getMillisecondCounter() > statusRestoreAt)
     {
+        statusRestoreAt = 0;
+        statusLabel.setColour (Label::textColourId, Palette::textDim);
+        statusLabel.setText (deviceStatus, dontSendNotification);
+    }
+
+    if (statusCounter++ % 30 == 0)   // due volte al secondo; il primo giro aggiorna subito la barra di stato
+    {
+        checkCrashedPlugins();
+        engine.collectFinishedFades();
         if (const bool noDev = deviceManager.getCurrentAudioDevice() == nullptr; noDev != showNoDeviceBanner)
         {
             showNoDeviceBanner = noDev;
@@ -1882,12 +2258,15 @@ void MainComponent::showChainPresetMenu (Track& track, Component& target)
         if (r == 5) importApoInto (*tp);
         if (r == 4)
         {
+            auto before = chainSnapshot (*tp);
+            const auto presetBefore = tp->activePreset;
+            const bool incompleteBefore = tp->presetIncomplete;
             closeWindowsFor (*tp);
             std::vector<PluginSlot*> slots;
             for (auto& s : tp->plugins) slots.push_back (s.get());
             for (auto* s : slots) engine.removePlugin (*tp, s);
             rebuildRows();
-            markDirty();
+            pushChainChange (*tp, std::move (before), presetBefore, incompleteBefore, "svuota catena di " + tp->name);
         }
     });
 }
@@ -1915,7 +2294,7 @@ std::unique_ptr<XmlElement> MainComponent::buildChain (const std::function<Strin
     if (tmp.plugins.empty()) return nullptr;
     auto xml = PresetIO::chainToXml (tmp);
     for (auto& s : tmp.plugins)
-        if (s->instance != nullptr) s->instance->releaseResources();
+        s->release();
     return xml;
 }
 
@@ -1995,6 +2374,9 @@ void MainComponent::switchTrackPreset (Track& track, const File& f)
     else if (! track.plugins.empty())
         storePreset (track.name + " (precedente)", *PresetIO::chainToXml (track));   // catena non salvata: la conservo
 
+    auto chainBefore = chainSnapshot (track);
+    const auto presetBefore = track.activePreset;
+    const bool incompleteBefore = track.presetIncomplete;
     // la nuova catena si prepara a parte e poi si scambia in un colpo solo: nessun buco nell'audio
     Track tmp;
     auto warnings = PresetIO::loadChainXml (engine, tmp, *xml, [this] (const PluginDescription& d) { return resolveDescription (d); });
@@ -2002,6 +2384,7 @@ void MainComponent::switchTrackPreset (Track& track, const File& f)
     engine.replacePlugins (track, std::move (tmp.plugins));
     track.activePreset = name;
     track.presetIncomplete = ! warnings.isEmpty();
+    pushChainChange (track, std::move (chainBefore), presetBefore, incompleteBefore, "preset " + name + " su " + track.name);
     rebuildRows();
     saveSessionOnExit();   // salvato subito, non solo alla chiusura
     showWarnings ("Preset \"" + name + "\" (avvisi)", warnings);
@@ -2254,12 +2637,34 @@ void MainComponent::removeSlot (Track& track, PluginSlot* slot)
 {
     if (! trackExists (&track)) return;
     int index = 0;
-    auto detached = engine.detachPlugin (track, slot, index);   // prima si verifica che l'effetto ci sia ancora
-    if (detached == nullptr) return;
-    closeWindowFor (*detached);
-    setUndo (nullptr, std::move (detached), &track, index, "Effetto \"" + slot->description.name + "\" rimosso da " + track.name);
+    auto held = std::make_shared<HeldSlot>();
+    held->s = engine.detachPlugin (track, slot, index);   // prima si verifica che l'effetto ci sia ancora
+    if (held->s == nullptr) return;
+    closeWindowFor (*held->s);
+    const String fxName = held->s->description.name;
     rebuildRows();
-    markDirty();
+    UndoStep s;
+    s.label = "rimozione di " + fxName;
+    s.undo = [this, h = held.get(), index, owner = track.uid]
+    {
+        auto* t = trackByUid (owner);
+        if (t == nullptr || h->s == nullptr) return false;
+        engine.insertPlugin (*t, std::move (h->s), index);
+        return true;
+    };
+    s.redo = [this, h = held.get(), uid = slot->uid]
+    {
+        Track* t = nullptr;
+        auto* p = slotByUid (uid, &t);
+        if (p == nullptr) return false;
+        closeWindowFor (*p);
+        int i = 0;
+        rows.clear();
+        h->s = engine.detachPlugin (*t, p, i);
+        return h->s != nullptr;
+    };
+    s.keep = held;
+    pushUndo (std::move (s), "Effetto \"" + fxName + "\" rimosso da " + track.name);
 }
 
 void MainComponent::importApoInto (Track& track)
@@ -2301,6 +2706,7 @@ void MainComponent::showApoPanel()
 
 bool MainComponent::isInterestedInFileDrag (const StringArray& files)
 {
+    if (locked) return false;
     for (auto& f : files)
         if (f.endsWithIgnoreCase (".txt") || f.endsWithIgnoreCase (".sesx") || f.endsWithIgnoreCase (".bmlive")) return true;
     return false;

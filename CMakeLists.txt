@@ -55,10 +55,38 @@ target_compile_definitions(Backqualizer PRIVATE
     JUCE_DISABLE_CAUTIOUS_PARAMETER_ID_CHECKING=1
     JUCE_VST3_HOST_CROSS_PLATFORM_UID=1)
 
+# Build di sviluppo: -DBQ_DEV=ON salta la LTO (link molto piu' veloce, exe un po' piu' lento).
+# Usare una cartella di build separata, es.:  cmake -B build-dev -DBQ_DEV=ON
+option(BQ_DEV "Build di sviluppo senza LTO (compilazione incrementale piu' rapida)" OFF)
+
 target_link_libraries(Backqualizer PRIVATE
     BackqualizerData
     juce::juce_audio_utils
     juce::juce_dsp
     juce::juce_recommended_config_flags
-    juce::juce_recommended_lto_flags
     juce::juce_recommended_warning_flags)
+if (NOT BQ_DEV)
+    target_link_libraries(Backqualizer PRIVATE juce::juce_recommended_lto_flags)
+endif()
+
+# Riduzione rumore: RNNoise (BSD-3, sorgenti C con il modello incluso)
+set(BQ_RNNOISE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/rnnoise")
+if (EXISTS "${BQ_RNNOISE_DIR}/src/denoise.c")
+    file(GLOB BQ_RNNOISE_SOURCES "${BQ_RNNOISE_DIR}/src/*.c")
+    add_library(bq_rnnoise STATIC ${BQ_RNNOISE_SOURCES})
+    target_include_directories(bq_rnnoise PUBLIC "${BQ_RNNOISE_DIR}/include" PRIVATE "${BQ_RNNOISE_DIR}/src")
+    target_compile_definitions(bq_rnnoise PRIVATE OPUS_X86_MAY_HAVE_SSE OPUS_X86_MAY_HAVE_SSE2)
+    if (MSVC)
+        target_compile_options(bq_rnnoise PRIVATE /O2 /W0)
+    endif()
+    target_link_libraries(Backqualizer PRIVATE bq_rnnoise)
+    target_compile_definitions(Backqualizer PRIVATE BQ_HAVE_RNNOISE=1)
+endif()
+
+# Riduzione rumore: DeepFilterNet3 (MIT/Apache, libreria statica Rust con il modello incorporato)
+set(BQ_DF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/DeepFilterNet")
+if (WIN32 AND EXISTS "${BQ_DF_DIR}/lib/deep_filter.lib")
+    target_include_directories(Backqualizer PRIVATE "${BQ_DF_DIR}/include")
+    target_link_libraries(Backqualizer PRIVATE "${BQ_DF_DIR}/lib/deep_filter.lib" ntdll bcrypt advapi32)
+    target_compile_definitions(Backqualizer PRIVATE BQ_HAVE_DEEPFILTER=1 BQ_DEEPFILTER_DELAY=1440)
+endif()

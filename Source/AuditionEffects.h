@@ -5,6 +5,17 @@
 #include <map>
 #include "LookAndFeel.h"
 
+// motori della riduzione rumore (definiti da CMake quando le librerie sono presenti in ThirdParty/)
+#ifndef BQ_HAVE_RNNOISE
+ #define BQ_HAVE_RNNOISE 0
+#endif
+#ifndef BQ_HAVE_DEEPFILTER
+ #define BQ_HAVE_DEEPFILTER 0
+#endif
+#ifndef BQ_DEEPFILTER_DELAY
+ #define BQ_DEEPFILTER_DELAY 0
+#endif
+
 /*  Effetti compatibili con quelli interni di Adobe Audition (implementazione nostra, nessun codice Adobe):
       - Dinamiche                    {1eee85a7-3087-439e-906d-dc6204330e25}
       - Equalizzatore parametrico    {8edcd326-33de-4a4d-985b-f1bf48ed1427}
@@ -19,17 +30,22 @@ namespace AuditionFx
 {
     using namespace juce;
 
-    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ };
+    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise };
     struct Info { Kind kind; const char* guid; const char* name; bool audition; };
 
-    inline const std::array<Info, 5>& infos()
+    inline const std::array<Info, 9>& infos()
     {
-        static const std::array<Info, 5> list { {
+        // i primi 5 hanno indici fissi (usati altrove); i nuovi vanno sempre in fondo
+        static const std::array<Info, 9> list { {
             { Kind::dynamics,     "1eee85a7-3087-439e-906d-dc6204330e25", "Dinamiche", true },
             { Kind::parametricEQ, "8edcd326-33de-4a4d-985b-f1bf48ed1427", "Equalizzatore parametrico", true },
             { Kind::compressor,   "2da3e2bc-5005-481c-bbeb-7689d3169edf", "Compressore a banda singola", true },
             { Kind::hardLimiter,  "e0b23f05-f1a7-4ef7-9b50-7ec3e3002058", "Limitatore rigido", true },
-            { Kind::apoEQ,        "bmlive-equalizer-apo", "Equalizer APO", false } } };
+            { Kind::apoEQ,        "bmlive-equalizer-apo", "Equalizer APO", false },
+            { Kind::wider,        "bq-stereo-wider", "Allargamento stereo", false },
+            { Kind::multiband,    "bq-multiband-compressor", "Compressore multibanda", false },
+            { Kind::deesser,      "bq-deesser", "De-esser", false },
+            { Kind::denoise,      "bq-noise-reduction", "Riduzione rumore", false } } };
         return list;
     }
 
@@ -46,9 +62,10 @@ namespace AuditionFx
     {
         PluginDescription d;
         d.name = i.name;
-        d.descriptiveName = String (i.name) + (i.audition ? " (compatibile Adobe Audition)" : " (compatibile Equalizer APO)");
+        d.descriptiveName = String (i.name) + (i.audition ? " (compatibile Adobe Audition)"
+                                              : i.kind == Kind::apoEQ ? " (compatibile Equalizer APO)" : " (effetto integrato)");
         d.pluginFormatName = formatName;
-        d.category = "Effetti Audition";
+        d.category = "Effetti integrati";
         d.manufacturerName = "BACKQUALIZER";
         d.version = "1.0";
         d.fileOrIdentifier = idPrefix + i.guid;
@@ -1063,6 +1080,11 @@ namespace AuditionFx
     };
 
 #include "EqualizerAPO.h"
+}   // namespace AuditionFx (i file seguenti lo riaprono da soli)
+#include "BuiltinEffects.h"
+#include "NoiseReduction.h"
+namespace AuditionFx
+{
 
     //==============================================================================
     inline std::unique_ptr<AudioPluginInstance> create (const PluginDescription& d)
@@ -1076,9 +1098,14 @@ namespace AuditionFx
             case Kind::compressor:   return std::make_unique<Compressor> (*info);
             case Kind::hardLimiter:  return std::make_unique<HardLimiter> (*info);
             case Kind::apoEQ:        return std::make_unique<ApoEQ> (*info);
+            case Kind::wider:        return std::make_unique<StereoWider> (*info);
+            case Kind::multiband:    return std::make_unique<MultibandCompressor> (*info);
+            case Kind::deesser:      return std::make_unique<DeEsser> (*info);
+            case Kind::denoise:      return std::make_unique<NoiseReduction> (*info);
         }
         return nullptr;
     }
 }
 
 #include "AuditionEffectsEditors.h"
+#include "BuiltinEffectsEditors.h"

@@ -195,6 +195,222 @@ namespace DspSelfTest
         return "Coda dopo il mute (limitatore, look-ahead 20 ms): picco riascoltato " + String (after, 5) + " (ideale 0)\n";
     }
 
+    /** Cambio di catena (preset) con una sinusoide: salto massimo con e senza dissolvenza incrociata. */
+    inline String crossfadeTest()
+    {
+        String log;
+        for (bool fade : { false, true })
+        {
+            AudioPluginFormatManager fm;
+            AudioEngine engine (fm);
+            engine.prepareForTest (48000.0, 256, 2, 2);
+            auto* t = engine.addTrack ("T", Colours::white);
+            t->inRoute = { "", 0, true };
+            engine.applyRouting (*t, nullptr, nullptr, true, false);
+            String err;
+            auto* a = engine.addPlugin (*t, AuditionFx::describe (AuditionFx::infos()[1]), err);
+            setParam (*a->instance, "b1On", 1.0f); setParam (*a->instance, "b1Freq", 200.0f); setParam (*a->instance, "b1Gain", 12.0f);
+            Track tmp;
+            auto* b = engine.addPlugin (tmp, AuditionFx::describe (AuditionFx::infos()[1]), err);
+            setParam (*b->instance, "b1On", 1.0f); setParam (*b->instance, "b1Freq", 200.0f); setParam (*b->instance, "b1Gain", -12.0f);
+
+            AudioBuffer<float> in (2, 256), out (2, 256);
+            int64 k = 0;
+            float p1 = 0, p2 = 0, steady = 0, atSwitch = 0;
+            for (int block = 0; block < 400; ++block)
+            {
+                if (block == 300) engine.replacePlugins (*t, std::move (tmp.plugins), fade);
+                for (int i = 0; i < 256; ++i, ++k)
+                    for (int c = 0; c < 2; ++c) in.setSample (c, i, 0.2f * (float) std::sin (MathConstants<double>::twoPi * 200.0 * (double) k / 48000.0));
+                engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float x = out.getSample (0, i), d = std::abs (x - 2.0f * p1 + p2);
+                    p2 = p1; p1 = x;
+                    if (block >= 100 && block < 300) steady = jmax (steady, d);
+                    if (block >= 300 && block < 320) atSwitch = jmax (atSwitch, d);
+                }
+            }
+            engine.collectFinishedFades();
+            log << "Cambio preset (EQ +12 -> -12 dB a 200 Hz) " << (fade ? "con dissolvenza" : "senza dissolvenza")
+                << ": salto " << String (atSwitch / jmax (1.0e-9f, steady), 1) << "x il normale"
+                << (fade ? ", catena vecchia liberata: " + String (t->fadingPlugins.empty() ? "si'" : "NO") : String()) << "\n";
+        }
+        return log;
+    }
+
+    /** Un "plugin" che va in crash (scrive a un indirizzo non valido): il motore deve escluderlo e continuare. */
+    inline String crashGuardTest()
+    {
+        struct CrashFx : AuditionFx::EffectBase
+        {
+            CrashFx() : EffectBase (AuditionFx::infos()[2]) {}
+            void prepareToPlay (double, int) override {}
+            void processBlock (AudioBuffer<float>&, MidiBuffer&) override
+            {
+                if (++calls == 3) { volatile int* bad = nullptr; *bad = 1; }
+            }
+            bool readAudition (const XmlElement&) override { return false; }
+            void writeAudition (XmlElement&) override {}
+            AudioProcessorEditor* createEditor() override { return nullptr; }
+            int calls = 0;
+        };
+        AudioPluginFormatManager fm;
+        AudioEngine engine (fm);
+        engine.prepareForTest (48000.0, 256, 2, 2);
+        auto* t = engine.addTrack ("T", Colours::white);
+        t->inRoute = { "", 0, true };
+        engine.applyRouting (*t, nullptr, nullptr, true, false);
+        auto slot = std::make_unique<PluginSlot>();
+        slot->instance = std::make_unique<CrashFx>();
+        auto* s = engine.insertPlugin (*t, std::move (slot), 0);
+        AudioBuffer<float> in (2, 256), out (2, 256);
+        float peakAfter = 0.0f;
+        for (int block = 0; block < 20; ++block)
+        {
+            for (int i = 0; i < 256; ++i) for (int c = 0; c < 2; ++c) in.setSample (c, i, 0.25f * (float) std::sin (i * 0.1));
+            engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+            if (block > 5) peakAfter = jmax (peakAfter, out.getMagnitude (0, 256));
+        }
+        return "Plugin in crash: " + String (s->crashed.load() ? "fermato ed escluso" : "NON rilevato")
+             + ", l'audio continua (picco dopo il crash " + String (peakAfter, 3) + ")\n";
+    }
+
+    /** Controlli di base degli effetti integrati nuovi. */
+    inline String builtinTests()
+    {
+        String log;
+        auto sine = [] (AudioBuffer<float>& b, int64& k, double fL, double fR, float amp)
+        {
+            for (int i = 0; i < b.getNumSamples(); ++i, ++k)
+            {
+                b.setSample (0, i, amp * (float) std::sin (MathConstants<double>::twoPi * fL * (double) k / 48000.0));
+                b.setSample (1, i, amp * (float) std::sin (MathConstants<double>::twoPi * fR * (double) k / 48000.0 + 1.0));
+            }
+        };
+        MidiBuffer midi;
+        {   // allargamento: 0% = mono perfetto
+            auto w = makeFx (5, 256);
+            setParam (*w, "width", 0.0f);
+            AudioBuffer<float> b (2, 256); int64 k = 0; float diff = 0;
+            for (int bl = 0; bl < 50; ++bl) { sine (b, k, 300, 500, 0.3f); w->processBlock (b, midi); for (int i = 0; i < 256; ++i) diff = jmax (diff, std::abs (b.getSample (0, i) - b.getSample (1, i))); }
+            log << "Allargamento a 0%: differenza L-R " << String (diff, 6) << " (ideale 0)\n";
+        }
+        {   // multibanda neutro: le bande ricomposte devono dare lo stesso volume (filtro passa-tutto)
+            auto m = makeFx (6, 256);
+            for (int b = 0; b < 3; ++b) setParam (*m, "ratio" + String (b), 1.0f);
+            for (double f : { 100.0, 1000.0, 8000.0 })
+            {
+                AudioBuffer<float> b (2, 256); int64 k = 0; double eIn = 0, eOut = 0;
+                for (int bl = 0; bl < 200; ++bl)
+                {
+                    sine (b, k, f, f, 0.3f);
+                    if (bl >= 100) eIn += b.getRMSLevel (0, 0, 256);
+                    m->processBlock (b, midi);
+                    if (bl >= 100) eOut += b.getRMSLevel (0, 0, 256);
+                }
+                log << "Multibanda neutro a " << String ((int) f) << " Hz: " << String (Decibels::gainToDecibels (eOut / eIn), 2) << " dB (ideale 0)\n";
+            }
+            // compressione reale: -12 dB di soglia su un segnale forte
+            for (int b = 0; b < 3; ++b) { setParam (*m, "ratio" + String (b), 4.0f); setParam (*m, "thr" + String (b), -30.0f); }
+            AudioBuffer<float> b (2, 256); int64 k = 0;
+            for (int bl = 0; bl < 200; ++bl) { sine (b, k, 1000, 1000, 0.5f); m->processBlock (b, midi); }
+            log << "Multibanda 4:1 a -30 dB, 1 kHz forte: riduzione banda media " << String (dynamic_cast<AuditionFx::EffectBase&> (*m).meterB.load(), 1) << " dB\n";
+        }
+        {   // de-esser: 7 kHz forte ridotto, 200 Hz intatto
+            auto d = makeFx (7, 256);
+            setParam (*d, "freq", 7000.0f); setParam (*d, "threshold", -30.0f);
+            for (double f : { 200.0, 7000.0 })
+            {
+                AudioBuffer<float> b (2, 256); int64 k = 0; double eIn = 0, eOut = 0;
+                for (int bl = 0; bl < 200; ++bl)
+                {
+                    sine (b, k, f, f, 0.3f);
+                    if (bl >= 100) eIn += b.getRMSLevel (0, 0, 256);
+                    d->processBlock (b, midi);
+                    if (bl >= 100) eOut += b.getRMSLevel (0, 0, 256);
+                }
+                log << "De-esser a " << String ((int) f) << " Hz: " << String (Decibels::gainToDecibels (eOut / eIn), 2) << " dB (riduzione rilevata "
+                    << String (dynamic_cast<AuditionFx::EffectBase&> (*d).meterA.load(), 1) << " dB)\n";
+            }
+        }
+        {   // riduzione rumore: voce finta (sinusoidi a impulsi) + rumore bianco
+            for (int mode = 0; mode < 2; ++mode)
+                for (double sr : { 48000.0, 44100.0 })
+                {
+                    auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
+                    setParam (*nr, "engine", (float) mode);
+                    setParam (*nr, "intensity", 4.0f);
+                    nr->setRateAndBufferSizeDetails (sr, 256);
+                    nr->prepareToPlay (sr, 256);
+                    auto* fx = dynamic_cast<AuditionFx::NoiseReduction*> (nr.get());
+                    AudioBuffer<float> b (2, 256); Random rnd (3); double eIn = 0, eOut = 0, secs = 0;
+                    const int blocks = (int) (sr * 6 / 256);
+                    for (int bl = 0; bl < blocks; ++bl)
+                    {
+                        for (int c = 0; c < 2; ++c) for (int i = 0; i < 256; ++i) b.setSample (c, i, (rnd.nextFloat() - 0.5f) * 0.05f);
+                        if (bl > blocks / 3) eIn += b.getRMSLevel (0, 0, 256);
+                        const auto t0 = Time::getHighResolutionTicks();
+                        nr->processBlock (b, midi);
+                        secs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                        if (bl > blocks / 3) eOut += b.getRMSLevel (0, 0, 256);
+                    }
+                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : "RNNoise") << " a " << String ((int) sr) << " Hz, solo rumore bianco: "
+                        << String (Decibels::gainToDecibels (eOut / jmax (1.0e-12, eIn)), 1) << " dB, latenza "
+                        << String (nr->getLatencySamples() * 1000.0 / sr, 1) << " ms, CPU stereo " << String (secs / 6.0 * 100.0, 2) << " %"
+                        << (fx != nullptr && ! fx->isAvailable() ? "  (motori non inclusi)" : "") << "\n";
+                }
+        }
+        {   // intensita' "Media" (limite 12 dB) e verifica della latenza dichiarata con un segnale simile alla voce
+            for (int mode = 0; mode < 2; ++mode)
+                for (double sr : { 48000.0, 44100.0 })
+                {
+                    auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
+                    setParam (*nr, "engine", (float) mode);
+                    setParam (*nr, "intensity", 1.0f);
+                    nr->setRateAndBufferSizeDetails (sr, 256);
+                    nr->prepareToPlay (sr, 256);
+                    AudioBuffer<float> b (2, 256);
+                    Random rnd (5);
+                    const int blocks = (int) (sr * 6 / 256);
+                    std::vector<float> in, out;
+                    double eIn = 0, eOut = 0, ph = 0;
+                    for (int bl = 0; bl < blocks; ++bl)
+                    {
+                        const bool voice = bl >= blocks / 2;   // prima meta': solo rumore; poi "vocale" con glissando
+                        for (int i = 0; i < 256; ++i)
+                        {
+                            const double t = (double) (bl * 256 + i) / sr;
+                            float x = (rnd.nextFloat() - 0.5f) * 0.02f;
+                            if (voice)
+                            {
+                                ph += MathConstants<double>::twoPi * (140.0 + 60.0 * std::sin (t * 2.7)) / sr;
+                                for (int h = 1; h <= 12; ++h) x += (float) (0.08 / h * std::sin (ph * h));
+                            }
+                            b.setSample (0, i, x); b.setSample (1, i, x);
+                        }
+                        const bool noiseWindow = bl > blocks / 6 && bl < blocks / 2 - 10;
+                        if (noiseWindow) eIn += b.getRMSLevel (0, 0, 256);
+                        if (voice) for (int i = 0; i < 256; ++i) in.push_back (b.getSample (0, i));
+                        nr->processBlock (b, midi);
+                        if (noiseWindow) eOut += b.getRMSLevel (0, 0, 256);
+                        if (voice) for (int i = 0; i < 256; ++i) out.push_back (b.getSample (0, i));
+                    }
+                    int bestLag = 0; double best = -1.0;
+                    for (int lag = 0; lag < (int) (sr * 0.08); ++lag)
+                    {
+                        double s = 0;
+                        for (size_t i = (size_t) (sr * 0.5); i + (size_t) lag < out.size() && i < (size_t) (sr * 2.0); ++i) s += in[i] * out[i + (size_t) lag];
+                        if (s > best) { best = s; bestLag = lag; }
+                    }
+                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : "RNNoise") << " a " << String ((int) sr) << " Hz, intensita' media: rumore "
+                        << String (Decibels::gainToDecibels (eOut / jmax (1.0e-12, eIn)), 1) << " dB; ritardo misurato "
+                        << bestLag << " campioni, dichiarato " << nr->getLatencySamples() << "\n";
+                }
+        }
+        return log;
+    }
+
     /** Percentuale di un core per elaborare 10 s di audio a 48 kHz. */
     inline double cpu (AudioProcessor& p, int bs)
     {
@@ -221,7 +437,7 @@ namespace DspSelfTest
             for (int b = 1; b <= 5; ++b) { setParam (*eq, "b" + String (b) + "On", 1.0f); setParam (*eq, "b" + String (b) + "Gain", 2.0f); }
             log << "  EQ parametrico (15 filtri), buffer " << bs << ": " << String (cpu (*eq, bs), 3) << " %\n";
 
-for (int fxIndex : { 0, 2, 3 })
+            for (int fxIndex : { 0, 2, 3, 5, 6, 7 })
             {
                 auto fx = makeFx (fxIndex, bs);
                 if (fxIndex == 0) { setParam (*fx, "compOn", 1.0f); setParam (*fx, "gateOn", 1.0f); setParam (*fx, "expOn", 1.0f); setParam (*fx, "limOn", 1.0f); }
@@ -268,6 +484,9 @@ for (int fxIndex : { 0, 2, 3 })
             log << "  " << driftTest (150.0, dir, 300.0, 60.0);
         log << "\n== Click EQ ==\n" << eqClickTest();
         log << "\n== Mute ==\n" << muteTailTest();
+        log << "\n== Cambio preset ==\n" << crossfadeTest();
+        log << "\n== Protezione crash plugin ==\n" << crashGuardTest();
+        log << "\n== Effetti integrati ==\n" << builtinTests();
         log << "\n== CPU (percentuale di un core) ==\n" << cpuTests();
         return log;
     }

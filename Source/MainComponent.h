@@ -1,4 +1,5 @@
 #pragma once
+#include <deque>
 
 #include <JuceHeader.h>
 #include "AudioEngine.h"
@@ -79,18 +80,23 @@ private:
 class DbMeter : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    void setLevels (float l, float r)
+    /** Chiamata 60 volte al secondo. meanSqL/R: energia media dall'ultima chiamata (-1 = nessun dato nuovo). */
+    void setLevels (float l, float r, float meanSqL = -1.0f, float meanSqR = -1.0f)
     {
-        levelL = juce::jmax (l, levelL * 0.85f);
-        levelR = juce::jmax (r, levelR * 0.85f);
+        // picco: sale subito, scende di circa 40 dB al secondo
+        levelL = juce::jmax (l, levelL * 0.922f);
+        levelR = juce::jmax (r, levelR * 0.922f);
+        // RMS: media di circa 300 ms (come un VU veloce)
+        if (meanSqL >= 0.0f) { energyL += 0.054f * (meanSqL - energyL); energyR += 0.054f * (meanSqR - energyR); }
         const float pk = juce::jmax (l, r);
-        if (pk >= hold) { hold = pk; holdFrames = 45; }
-        else if (--holdFrames <= 0) hold *= 0.92f;
+        if (pk >= hold) { hold = pk; holdFrames = 90; }
+        else if (--holdFrames <= 0) hold *= 0.959f;
         // ridisegna solo se cambia cio' che si vede: segmenti accesi e numero del picco (0,1 dB)
         const auto bar = barArea();
         const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
         const int holdKey = holdDb <= -60.0f ? 0 : juce::roundToInt (holdDb * 10.0f) + 1001;   // 0 = "-inf", come in paint
         const juce::int64 key = ((juce::int64) litCount (levelL, bar) << 40) | ((juce::int64) litCount (levelR, bar) << 24)
+                              ^ ((juce::int64) rmsX (std::sqrt (energyL), bar) << 50) ^ ((juce::int64) rmsX (std::sqrt (energyR), bar) << 32)
                               | ((juce::int64) (holdDb >= 0.0f) << 20) | (juce::int64) holdKey;
         if (key != lastKey) { lastKey = key; repaint(); }
     }
@@ -144,8 +150,13 @@ public:
         auto bars = r.removeFromTop (barsHeight());
         g.setColour (juce::Colour (0xff050304));
         g.fillRect (bars);
-        drawBar (g, bars.removeFromTop (bars.getHeight() * 0.5f).reduced (0.0f, 0.5f), levelL);
-        drawBar (g, bars.reduced (0.0f, 0.5f), levelR);
+        auto barL = bars.removeFromTop (bars.getHeight() * 0.5f).reduced (0.0f, 0.5f), barR = bars.reduced (0.0f, 0.5f);
+        drawBar (g, barL, levelL);
+        drawBar (g, barR, levelR);
+        // linea bianca sottile: livello medio (RMS), cioe' il volume percepito
+        g.setColour (juce::Colours::white);
+        for (auto [bar, e] : { std::pair { barL, energyL }, std::pair { barR, energyR } })
+            if (e > 1.0e-7f) g.fillRect (juce::Rectangle<float> ((float) rmsX (std::sqrt (e), bar) - 1.0f, bar.getY(), 2.0f, bar.getHeight()));
 
         // scala dB (precalcolata in resized): tacche per tutti i valori, numeri solo dove c'è spazio
         for (auto& t : ticks)
@@ -180,6 +191,8 @@ private:
         return k;
     }
 
+    static int rmsX (float rms, juce::Rectangle<float> r) { return juce::roundToInt (xFor (juce::Decibels::gainToDecibels (rms, -60.0f), r)); }
+
     struct Tick  { int x; juce::Colour colour; };
     struct Label { juce::String text; juce::Rectangle<float> area; juce::Colour colour; };
     std::vector<Tick> ticks;
@@ -200,7 +213,7 @@ private:
         }
     }
 
-    float levelL = 0.0f, levelR = 0.0f, hold = 0.0f;
+    float levelL = 0.0f, levelR = 0.0f, hold = 0.0f, energyL = 0.0f, energyR = 0.0f;
     int holdFrames = 0;
     juce::int64 lastKey = -1;
 };
@@ -345,6 +358,7 @@ public:
 
     void refreshRouting();
     void rebuildFx();
+    void applyLock();
     int getPreferredHeight() const
     {
         const int base = rowHeight();
@@ -355,7 +369,9 @@ public:
     {
         const float l = track.peakL.exchange (0.0f);
         const float r = track.peakR.exchange (0.0f);
-        dbMeter.setLevels (l, r);
+        const int ns = track.energySamples.exchange (0);
+        const float eL = track.energyL.exchange (0.0f), eR = track.energyR.exchange (0.0f);
+        dbMeter.setLevels (l, r, ns > 0 ? eL / (float) ns : -1.0f, ns > 0 ? eR / (float) ns : -1.0f);
     }
 
     Track& track;
@@ -640,6 +656,7 @@ public:
     void filesDropped (const juce::StringArray&, int x, int y) override;
     void openPluginWindow (PluginSlot&, const juce::String& trackName);
     void showLatencyPanel();
+    void checkCrashedPlugins();
     void mouseUp (const juce::MouseEvent&) override;
     void removeTrack (Track&);
     void removeTrackNow (Track&);
@@ -701,7 +718,6 @@ private:
     void confirmDiscard (std::function<void()> proceed);
     void setClean();
     TrackRow* rowFor (const Track*) const;
-    void setUndo (std::unique_ptr<Track>, std::unique_ptr<PluginSlot>, Track* owner, int index, const juce::String& message);
     void clearUndo();
     bool loadFromFile (const juce::File&, bool showErrors);
     bool saveToFile (const juce::File&);
@@ -742,7 +758,8 @@ private:
 
     juce::TextButton newButton { "Nuovo" }, openButton { "Apri" }, saveButton { "Salva" }, saveAsButton { "Salva come" },
                      addTrackButton { "Traccia" }, audioButton { "Audio" }, pluginsButton { "Plugin" },
-                     presetButton { "Preset" }, testButton { "Test L/R" }, zoomButton { "100%" };
+                     presetButton { "Preset" }, testButton { "Test L/R" }, zoomButton { "100%" }, lockButton { "Blocca" };
+    bool locked = false;
     int statusCounter = 0;
     static constexpr int toolbarHeight = 38;
     std::vector<int> toolbarSeparators;   // x dei separatori tra i gruppi della barra (calcolate in resized)
@@ -771,17 +788,47 @@ private:
     juce::File currentFile;
     int trackCounter = 0;
     bool dirty = false;                 // modifiche non salvate nel file del progetto
+    bool sessionChanged = false;        // da salvare nel salvataggio automatico della sessione
+    juce::uint32 lastAutosave = juce::Time::getMillisecondCounter();
     juce::Label projectLabel;           // nome del progetto nella barra di stato
     Track* selectedTrack = nullptr;
 
     // "Annulla" dopo l'eliminazione di una traccia o di un effetto: l'oggetto resta vivo per qualche secondo
-    struct PendingUndo
+    // Annulla / Ripeti a piu' livelli. Ogni passo sa annullarsi e rifarsi; gli oggetti tolti dal
+    // progetto (tracce, effetti) restano in "keep" finche' il passo esiste, poi vengono liberati.
+    // Tracce ed effetti si ritrovano per uid: se nel frattempo sono spariti, il passo non fa nulla.
+    struct UndoStep
     {
-        std::unique_ptr<Track> track;
-        std::unique_ptr<PluginSlot> slot;
-        Track* owner = nullptr;
-        int index = 0;
-    } pendingUndo;
+        juce::String label;
+        std::function<bool()> undo, redo;
+        std::shared_ptr<void> keep;
+        int coalesceKey = 0;           // modifiche continue (fader, pan) dello stesso controllo: un solo passo
+        juce::uint32 time = 0;
+    };
+    std::deque<UndoStep> undoStack, redoStack;
+    void pushUndo (UndoStep step, const juce::String& toastMessage = {});
+    Track* trackByUid (int uid);
+    PluginSlot* slotByUid (int uid, Track** owner = nullptr);
+    void afterUndoRedo();
+    std::unique_ptr<juce::XmlElement> chainSnapshot (Track&);
+    void pushChainChange (Track&, std::unique_ptr<juce::XmlElement> before, const juce::String& presetBefore, bool incompleteBefore, const juce::String& label);
+    bool applyChainXml (Track&, const juce::XmlElement&);   // false = alcuni plugin non caricati
+public:
+    /** Fader, pan, mute, solo, mono (what 0..4): registra il cambio per l'annulla. */
+    void recordValue (Track&, int what, float before, float after);
+    void recordRename (Track&, const juce::String& before, const juce::String& after);
+    void recordPower (Track&, PluginSlot&, bool before);
+    void recordPluginMove (Track&, PluginSlot&, int from);
+    void showStatus (const juce::String& message);   // messaggio breve nella barra di stato
+    bool isLocked() const;
+    void setLocked (bool);
+    void redoLast();
+private:
+    void setDeviceStatus (const juce::String&);
+    juce::String deviceStatus;
+    juce::uint32 statusRestoreAt = 0;
+public:
+private:
     juce::uint32 undoUntil = 0;
     struct UndoToast : juce::Component
     {

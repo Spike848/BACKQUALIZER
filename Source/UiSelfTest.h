@@ -72,6 +72,40 @@ namespace UiSelfTest
         mc->undoLast();
         pump();
         save (sc, dir.getChildFile ("main_annullato.png"));
+
+        // annulla / ripeti a piu' livelli
+        {
+            String log;
+            auto& t = *tracks.front();
+            const float g0 = t.gainDb;
+            const size_t n0 = tracks.size();
+            t.gainDb = -6.0f; mc->recordValue (t, 0, g0, -6.0f);
+            t.gainDb = -9.0f; mc->recordValue (t, 0, -6.0f, -9.0f);   // stesso trascinamento: un solo passo
+            t.mute = true;    mc->recordValue (t, 2, 0.0f, 1.0f);
+            mc->removeTrackImmediately (tracks.back().get());
+            log << "dopo 3 azioni: tracce " << (int) tracks.size() << " (prima " << (int) n0 << "), volume " << t.gainDb << ", mute " << (int) t.mute.load() << "\n";
+            mc->undoLast();
+            log << "annulla 1 (eliminazione): tracce " << (int) tracks.size() << "\n";
+            mc->undoLast();
+            log << "annulla 2 (mute): mute " << (int) tracks.front()->mute.load() << "\n";
+            mc->undoLast();
+            log << "annulla 3 (volume, trascinamento unico): volume " << tracks.front()->gainDb.load() << " (iniziale " << g0 << ")\n";
+            mc->redoLast();
+            log << "ripeti 1: volume " << tracks.front()->gainDb.load() << "\n";
+            mc->redoLast();
+            log << "ripeti 2: mute " << (int) tracks.front()->mute.load() << "\n";
+            mc->redoLast();
+            log << "ripeti 3: tracce " << (int) tracks.size() << "\n";
+            mc->undoLast();
+            log << "annulla di nuovo: tracce " << (int) tracks.size() << "\n";
+            dir.getChildFile ("annulla.txt").replaceWithText (log);
+        }
+
+        // modalita' "Blocca"
+        mc->setLocked (true);
+        pump();
+        save (sc, dir.getChildFile ("main_bloccato.png"));
+        mc->setLocked (false);
     }
 
     inline String run (const File& dir, const File& ref)

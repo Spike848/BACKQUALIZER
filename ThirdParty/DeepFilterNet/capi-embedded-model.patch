@@ -1,0 +1,30 @@
+diff --git a/libDF/src/capi.rs b/libDF/src/capi.rs
+index 37f9afd..412c7fb 100644
+--- a/libDF/src/capi.rs
++++ b/libDF/src/capi.rs
+@@ -32,8 +32,12 @@ impl DFState {
+         );
+         r_params = r_params.with_post_filter(0.0f32);  //post_filter_beta
+         r_params = r_params.with_mask_reduce(ReduceMask::MAX);  //reduce_mask
+-        let df_params =
+-            DfParams::new(PathBuf::from(model_path)).expect("Could not load model from path");
++        // BackMultitrack patch: empty path -> embedded DeepFilterNet3 model (feature default-model)
++        let df_params = if model_path.is_empty() {
++            DfParams::default()
++        } else {
++            DfParams::new(PathBuf::from(model_path)).expect("Could not load model from path")
++        };
+         let m =
+             DfTract::new(df_params, &r_params).expect("Could not initialize DeepFilter runtime.");
+         DFState { m, logger }
+@@ -86,8 +90,8 @@ pub unsafe extern "C" fn df_create(
+     atten_lim: f32,
+     log_level: *const c_char,
+ ) -> *mut DFState {
+-    let c_str = CStr::from_ptr(path);
+-    let path = c_str.to_str().unwrap();
++    // BackMultitrack patch: NULL path -> embedded model
++    let path = if path.is_null() { "" } else { CStr::from_ptr(path).to_str().unwrap_or("") };
+     let log_level = if log_level.is_null() {
+         None
+     } else {

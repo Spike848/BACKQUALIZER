@@ -66,6 +66,12 @@ namespace Ui
             line (0.27f, 0.27f, 0.32f, 0.86f); line (0.32f, 0.86f, 0.68f, 0.86f); line (0.68f, 0.86f, 0.73f, 0.27f);
             line (0.43f, 0.42f, 0.44f, 0.72f); line (0.57f, 0.42f, 0.56f, 0.72f);
         }
+        else if (name == "lock")
+        {
+            p.addRectangle (P (0.22f, 0.46f).x, P (0.22f, 0.46f).y, 0.56f * s, 0.40f * s);
+            line (0.34f, 0.46f, 0.34f, 0.30f); line (0.34f, 0.30f, 0.42f, 0.18f); line (0.42f, 0.18f, 0.58f, 0.18f);
+            line (0.58f, 0.18f, 0.66f, 0.30f); line (0.66f, 0.30f, 0.66f, 0.46f);
+        }
         else if (name == "plus")        { line (0.5f, 0.15f, 0.5f, 0.85f); line (0.15f, 0.5f, 0.85f, 0.5f); }
         else if (name == "close")  { line (0.22f, 0.22f, 0.78f, 0.78f); line (0.78f, 0.22f, 0.22f, 0.78f); }
         else if (name == "new")

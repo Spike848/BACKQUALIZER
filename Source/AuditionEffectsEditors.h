@@ -22,7 +22,8 @@ namespace AuditionFx
             g.setColour (Palette::textDim);
             g.setFont (FontOptions (13.0f));
             g.drawText (fx.info.audition ? "Compatibile con Adobe Audition: \"" + String (fx.info.name) + "\""
-                                          : String ("Compatibile con i file di Equalizer APO (.txt)"), getLocalBounds().removeFromBottom (22).reduced (10, 0),
+                                          : fx.info.kind == Kind::apoEQ ? String ("Compatibile con i file di Equalizer APO (.txt)")
+                                                                         : String ("Effetto integrato di BACKQUALIZER"), getLocalBounds().removeFromBottom (22).reduced (10, 0),
                         Justification::centredLeft);
             paintExtra (g);
         }

@@ -314,6 +314,7 @@ namespace PresetIO
         for (auto& s : t.plugins)
         {
             if (s->instance == nullptr) continue;
+            if (s->crashed.load()) { warnings.add (s->description.name + ": si e' bloccato, non esportato"); continue; }
             if (auto* fx = dynamic_cast<AuditionFx::EffectBase*> (s->instance.get()); fx != nullptr && ! fx->info.audition)
             {
                 warnings.add (s->description.name + ": non esiste in Audition, non esportato");
@@ -386,7 +387,7 @@ namespace PresetIO
             e->setAttribute ("bypass", s->bypassed.load());
             e->addChildElement (s->description.createXml().release());
             MemoryBlock mb;
-            s->instance->getStateInformation (mb);
+            s->getState (mb);   // plugin andato in crash: ultimo stato buono
             e->setAttribute ("state", mb.toBase64Encoding());
         }
         return root;
