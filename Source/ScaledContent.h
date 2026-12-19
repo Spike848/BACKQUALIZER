@@ -16,9 +16,12 @@ public:
         : content (contentToOwn), dw (juce::jmax (1, designW)), dh (juce::jmax (1, designH)), mode (m)
     {
         addAndMakeVisible (*content);
-        addChildComponent (hbar);
-        hbar.addListener (this);
-        hbar.setAutoHide (false);
+        for (auto* b : { &hbar, &vbar })
+        {
+            addChildComponent (b);
+            b->addListener (this);
+            b->setAutoHide (false);
+        }
         setWantsKeyboardFocus (false);
         setSize (dw, dh);
     }
@@ -48,24 +51,37 @@ public:
         else
         {
             // sotto il minimo di progetto rimpicciolisce, ma non oltre l'85% dello zoom: i testi restano leggibili.
-            // Se ancora non ci sta, compare una barra di scorrimento orizzontale.
+            // Se ancora non ci sta, compaiono le barre di scorrimento (orizzontale e/o verticale).
             float s = zoom;
             s = juce::jmin (s, w / (float) dw, h / (float) dh);
             s = juce::jmax (s, zoom * minScaleOfZoom, 0.3f);
-            const bool scroll = w / s < (float) dw - 0.5f;
-            hbar.setVisible (scroll);
-            const float barH = scroll ? (float) scrollBarHeight : 0.0f;
-            const int cw = scroll ? dw : juce::roundToInt (w / s);
-            const int ch = juce::roundToInt ((h - barH) / s);
-            const double visible = (double) w / s;
-            if (scroll)
+            const float bar = (float) scrollBarHeight;
+            bool hs = w / s < (float) dw - 0.5f;
+            bool vs = (h - (hs ? bar : 0.0f)) / s < (float) dh - 0.5f;
+            if (vs && ! hs) hs = (w - bar) / s < (float) dw - 0.5f;   // la barra verticale toglie spazio in larghezza
+            const float viewW = w - (vs ? bar : 0.0f), viewH = h - (hs ? bar : 0.0f);
+            hbar.setVisible (hs);
+            vbar.setVisible (vs);
+            const int cw = hs ? dw : juce::roundToInt (viewW / s);
+            const int ch = vs ? dh : juce::roundToInt (viewH / s);
+            if (hs)
             {
-                hbar.setBounds (0, getHeight() - scrollBarHeight, getWidth(), scrollBarHeight);
+                const double visible = (double) viewW / s;
+                hbar.setBounds (0, getHeight() - scrollBarHeight, juce::roundToInt (viewW), scrollBarHeight);
                 hbar.setRangeLimits (0.0, (double) dw, juce::dontSendNotification);
                 hbar.setCurrentRange (juce::jlimit (0.0, juce::jmax (0.0, (double) dw - visible), offset), visible, juce::dontSendNotification);
                 offset = hbar.getCurrentRangeStart();
             }
             else offset = 0.0;
+            if (vs)
+            {
+                const double visible = (double) viewH / s;
+                vbar.setBounds (getWidth() - scrollBarHeight, 0, scrollBarHeight, juce::roundToInt (viewH));
+                vbar.setRangeLimits (0.0, (double) dh, juce::dontSendNotification);
+                vbar.setCurrentRange (juce::jlimit (0.0, juce::jmax (0.0, (double) dh - visible), offsetY), visible, juce::dontSendNotification);
+                offsetY = vbar.getCurrentRangeStart();
+            }
+            else offsetY = 0.0;
             scale = s;
             content->setBounds (0, 0, cw, ch);
             applyTransform();
@@ -77,6 +93,8 @@ public:
         // Maiusc + rotella (o rotella orizzontale) scorre di lato quando la finestra e' stretta
         if (hbar.isVisible() && (d.deltaX != 0.0f || e.mods.isShiftDown()))
             hbar.setCurrentRangeStart (hbar.getCurrentRangeStart() - (d.deltaX != 0.0f ? d.deltaX : d.deltaY) * 300.0);
+        else if (vbar.isVisible() && d.deltaY != 0.0f)   // rotella: scorre in verticale quando la finestra e' bassa
+            vbar.setCurrentRangeStart (vbar.getCurrentRangeStart() - d.deltaY * 300.0);
         else
             juce::Component::mouseWheelMove (e, d);
     }
@@ -94,17 +112,21 @@ public:
     }
 
 private:
-    void scrollBarMoved (juce::ScrollBar*, double start) override { offset = start; applyTransform(); }
+    void scrollBarMoved (juce::ScrollBar* b, double start) override
+    {
+        if (b == &vbar) offsetY = start; else offset = start;
+        applyTransform();
+    }
     void applyTransform()
     {
-        auto t = juce::AffineTransform::translation ((float) -offset, 0.0f).scaled (scale);
+        auto t = juce::AffineTransform::translation ((float) -offset, (float) -offsetY).scaled (scale);
         content->setTransform (t.isIdentity() ? juce::AffineTransform() : t);
     }
 
     static constexpr float minScaleOfZoom = 0.85f;
     static constexpr int scrollBarHeight = 12;
-    juce::ScrollBar hbar { false };
-    double offset = 0.0;
+    juce::ScrollBar hbar { false }, vbar { true };
+    double offset = 0.0, offsetY = 0.0;
     float scale = 1.0f;
     std::unique_ptr<juce::Component> content;
     int dw, dh;

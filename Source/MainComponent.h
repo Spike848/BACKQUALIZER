@@ -84,6 +84,10 @@ public:
     /** Chiamata 60 volte al secondo. meanSqL/R: energia media dall'ultima chiamata (-1 = nessun dato nuovo). */
     void setLevels (float l, float r, float meanSqL = -1.0f, float meanSqR = -1.0f)
     {
+        // valori non finiti (plugin difettoso): scartati, altrimenti resterebbero nel meter per sempre
+        if (! std::isfinite (l)) l = 0.0f;
+        if (! std::isfinite (r)) r = 0.0f;
+        if (! std::isfinite (meanSqL) || ! std::isfinite (meanSqR)) meanSqL = meanSqR = -1.0f;
         // picco: sale subito, scende di circa 40 dB al secondo
         levelL = juce::jmax (l, levelL * 0.922f);
         levelR = juce::jmax (r, levelR * 0.922f);
@@ -98,10 +102,8 @@ public:
         const int holdKey = holdDb <= -60.0f ? 0 : juce::roundToInt (holdDb * 10.0f) + 1001;   // 0 = "-inf", come in paint
         auto lit = [&] (float lv) { return vertical ? litCountV (lv, bar) : litCount (lv, bar); };
         auto rp  = [&] (float e)  { return vertical ? rmsY (e, bar) : rmsX (e, bar); };
-        const juce::int64 key = ((juce::int64) lit (levelL) << 40) | ((juce::int64) lit (levelR) << 24)
-                              ^ ((juce::int64) rp (std::sqrt (energyL)) << 50) ^ ((juce::int64) rp (std::sqrt (energyR)) << 32)
-                              | ((juce::int64) (holdDb >= 0.0f) << 20) | (juce::int64) holdKey;
-        if (key != lastKey) { lastKey = key; repaint(); }
+        const MeterKey key { lit (levelL), lit (levelR), rp (std::sqrt (energyL)), rp (std::sqrt (energyR)), holdKey, holdDb >= 0.0f };
+        if (! keyValid || ! (key == lastKey)) { lastKey = key; keyValid = true; repaint(); }
     }
 
     DbMeter() { setOpaque (true); }
@@ -109,19 +111,20 @@ public:
     /** Verticale: picco in alto, due barre che salgono e scala a destra (per le colonne del mixer). */
     void setVertical (bool v) { vertical = v; resized(); repaint(); }
 
-    void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; lastKey = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; keyValid = false; repaint(); }
 
     void resized() override
     {
         // la scala non cambia mai: tacche e numeri si calcolano qui, non a ogni disegno
         ticks.clear();
         labels.clear();
-        lastKey = -1;
+        keyValid = false;
         scaleCache = {};
         segColours.clear();
         if (vertical)
         {
             const auto b = vBars();
+            if (b.getHeight() < 12.0f) return;   // troppo piccolo (o dimensione 0): niente scala
             const float sx = b.getRight() + 2.0f;
             for (int db : { -48, -36, -24, -18, -12, -6, -3, 0, 6 })
                 ticks.push_back ({ (int) yFor ((float) db, b), db == 0 ? Palette::fireRed : Palette::textDim.withAlpha (0.6f) });
@@ -140,6 +143,7 @@ public:
             return;
         }
         const auto r = barArea().withTrimmedTop (barsHeight());   // sotto le due barre, come in paint
+        if (r.getWidth() < 40.0f || r.getHeight() <= 0.0f) return;   // troppo piccolo (o dimensione 0): niente scala
         for (int db : { -48, -36, -24, -18, -12, -6, -3, 0, 6 })
             ticks.push_back ({ (int) xFor ((float) db, r), db == 0 ? Palette::fireRed : Palette::textDim.withAlpha (0.6f) });
         const juce::Font font (juce::FontOptions (10.0f));
@@ -156,8 +160,6 @@ public:
             used.push_back (span);
             labels.push_back ({ label, juce::Rectangle<float> (x, r.getY() + 1.0f, w, 11.0f), db == 0 ? Palette::fireOrange : Palette::textDim });
         }
-        lastKey = -1;
-        scaleCache = {};
     }
 
     void paint (juce::Graphics& g) override
@@ -375,7 +377,15 @@ private:
 
     float levelL = 0.0f, levelR = 0.0f, hold = 0.0f, energyL = 0.0f, energyR = 0.0f;
     int holdFrames = 0;
-    juce::int64 lastKey = -1;
+    // ultimo stato disegnato: campi separati (una chiave unica combinata poteva collidere)
+    struct MeterKey
+    {
+        int litL = 0, litR = 0, rmsL = 0, rmsR = 0, hold = 0;
+        bool clip = false;
+        bool operator== (const MeterKey& o) const { return litL == o.litL && litR == o.litR && rmsL == o.rmsL && rmsR == o.rmsR && hold == o.hold && clip == o.clip; }
+    };
+    MeterKey lastKey;
+    bool keyValid = false;
 };
 
 //==============================================================================
@@ -515,6 +525,8 @@ public:
     void toggleMute()  { muteButton.triggerClick(); }
     void toggleSolo()  { if (! track.isMaster) soloButton.triggerClick(); }
     void openAddFx();
+    /** Rilegge volume, pan, mute, solo, mono e nome dalla traccia (dopo Annulla/Ripeti), senza ricostruire la riga. */
+    void refreshControls();
 
     void refreshRouting();
     void rebuildFx();
@@ -537,6 +549,7 @@ public:
 private:
     void showTrackMenu();
     void refreshPresets();
+    void updateTitles();   // titoli di accessibilita' dei controlli (contengono il nome della traccia)
 
     MainComponent& owner;
     juce::ComboBox presetBox;
@@ -831,6 +844,8 @@ public:
     void movePluginTo (Track&, PluginSlot*, int newIndex);
     void markDirty();
     void undoLast();
+    /** Elenco dei preset per le righe: durante una ricostruzione di tutte le righe la cartella si legge una volta sola. */
+    juce::Array<juce::File> presetsForRows() const { return presetCacheActive ? presetCache : getLibraryPresets(); }
     void selectTrack (Track*);
     bool isSelected (const Track* t) const { return t != nullptr && t == selectedTrack; }
     bool handleShortcut (const juce::KeyPress&);
@@ -873,6 +888,11 @@ private:
     void updateTitle();
     void importAuditionSession (const juce::File&);
     void importChainInto (Track&, const juce::File&);
+    void importApoFiles (Track* target, const juce::StringArray& paths);   // .txt / .cfg trascinati
+    juce::Array<juce::File> presetCache;
+    bool presetCacheActive = false;
+    void beginPresetCache()  { presetCache = getLibraryPresets(); presetCacheActive = true; }
+    void endPresetCache()    { presetCacheActive = false; presetCache.clear(); }
     std::unique_ptr<juce::XmlElement> buildChain (const std::function<juce::StringArray (Track&)>& load, juce::StringArray& warnings);
     void snapshotActivePreset (Track&);
     void exportChain (Track&, const juce::File&);
@@ -986,13 +1006,14 @@ private:
         std::function<bool()> undo, redo;
         std::shared_ptr<void> keep;
         int coalesceKey = 0;           // modifiche continue (fader, pan) dello stesso controllo: un solo passo
+        bool valuesOnly = false;       // volume, pan, mute, solo, mono, nome: basta aggiornare i controlli delle righe
         juce::uint32 time = 0;
     };
     std::deque<UndoStep> undoStack, redoStack;
     void pushUndo (UndoStep step, const juce::String& toastMessage = {});
     Track* trackByUid (int uid);
     PluginSlot* slotByUid (int uid, Track** owner = nullptr);
-    void afterUndoRedo();
+    void afterUndoRedo (bool valuesOnly);
     std::unique_ptr<juce::XmlElement> chainSnapshot (Track&);
     void pushChainChange (Track&, std::unique_ptr<juce::XmlElement> before, const juce::String& presetBefore, bool incompleteBefore, const juce::String& label);
     bool applyChainXml (Track&, const juce::XmlElement&);   // false = alcuni plugin non caricati

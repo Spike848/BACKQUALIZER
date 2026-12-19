@@ -4,7 +4,7 @@
 #include "AudioEngine.h"
 
 /*  Import/export di preset.
-    - Preset del singolo plugin: .fxp (VST2), .vstpreset (VST3), .bmpreset (qualsiasi)
+    - Preset del singolo plugin: .fxp (VST2), .vstpreset (VST3), .bmpreset (qualsiasi, con intestazione)
     - Preset di catena effetti (rack): .bmfx
     - Compatibilita' Adobe Audition: lettura/scrittura delle sessioni .sesx
       (tracce, volume, pan, mute, solo e rack effetti VST/VST3 con i loro preset).
@@ -59,13 +59,21 @@ namespace PresetIO
         {
             if (data.getSize() < 16) return false;
             MemoryInputStream is (data, false);
-            const auto compSize = (size_t) is.readInt64();
-            const auto ctrlSize = (size_t) is.readInt64();
-            if (16 + compSize + ctrlSize > data.getSize()) return false;
+            const int64 comp64 = is.readInt64();
+            const int64 ctrl64 = is.readInt64();
+            const int64 avail = (int64) data.getSize() - 16;
+            // controlli separati: la somma di due valori enormi non deve poter traboccare
+            if (comp64 < 0 || ctrl64 < 0 || comp64 > avail || ctrl64 > avail - comp64) return false;
+            if (comp64 == 0 && ctrl64 == 0) return false;   // nessuno stato: non applicato
+            const auto compSize = (size_t) comp64;
+            const auto ctrlSize = (size_t) ctrl64;
 
             XmlElement state ("VST3PluginState");
-            MemoryBlock comp (static_cast<const char*> (data.getData()) + 16, compSize);
-            state.createNewChildElement ("IComponent")->addTextElement (comp.toBase64Encoding());
+            if (compSize > 0)
+            {
+                MemoryBlock comp (static_cast<const char*> (data.getData()) + 16, compSize);
+                state.createNewChildElement ("IComponent")->addTextElement (comp.toBase64Encoding());
+            }
             if (ctrlSize > 0)
             {
                 MemoryBlock ctrl (static_cast<const char*> (data.getData()) + 16 + compSize, ctrlSize);
@@ -419,6 +427,50 @@ namespace PresetIO
         return ".bmpreset";
     }
 
+    //==============================================================================
+    // .bmpreset: intestazione "BMPRESET" + versione + identita' del plugin, poi lo stato.
+    // I .bmpreset vecchi (solo stato grezzo) si leggono ancora se lo stato e' del plugin giusto.
+    static constexpr const char* bmpresetMagic = "BMPRESET";
+    static constexpr int bmpresetVersion = 1;
+
+    /** Identita' del plugin scritta nell'intestazione: guid per gli effetti interni, formato + ID per gli altri. */
+    inline String presetIdentity (AudioPluginInstance& p)
+    {
+        if (auto* fx = dynamic_cast<AuditionFx::EffectBase*> (&p))
+            return "fx:" + String (fx->info.guid);
+        const auto d = p.getPluginDescription();
+        return d.pluginFormatName + ":" + String (d.uniqueId);
+    }
+
+    inline bool hasBmpresetHeader (const MemoryBlock& data)
+    {
+        return data.getSize() >= 8 && std::memcmp (data.getData(), bmpresetMagic, 8) == 0;
+    }
+
+    /** .bmpreset vecchio senza intestazione: true se lo stato grezzo appartiene a questo plugin. */
+    inline bool legacyStateMatches (AudioPluginInstance& p, const MemoryBlock& data)
+    {
+        if (auto* fx = dynamic_cast<AuditionFx::EffectBase*> (&p))
+        {
+            auto x = AudioProcessor::getXmlFromBinary (data.getData(), (int) data.getSize());
+            return x != nullptr && x->hasTagName ("BMLIVE_AUDITIONFX") && x->getStringAttribute ("guid") == fx->info.guid;
+        }
+        if (isVST3 (p))
+        {
+            auto x = AudioProcessor::getXmlFromBinary (data.getData(), (int) data.getSize());
+            return x != nullptr && x->hasTagName ("VST3PluginState");   // il class ID non e' nello stato: si controlla il formato
+        }
+        if (isVST2 (p))
+        {
+            // stato JUCE VST2 = banco fxb: 'CcnK', byteSize, fxMagic, version, fxID (big endian) all'offset 16
+            if (data.getSize() < 20) return false;
+            auto* b = static_cast<const uint8*> (data.getData());
+            if (ByteOrder::bigEndianInt (b) != (uint32) ByteOrder::bigEndianInt ("CcnK")) return false;
+            return (int) ByteOrder::bigEndianInt (b + 16) == p.getPluginDescription().uniqueId;
+        }
+        return false;
+    }
+
     inline bool savePluginPreset (AudioPluginInstance& p, const File& f)
     {
         MemoryBlock data;
@@ -434,28 +486,69 @@ namespace PresetIO
             auto* v2 = p.getVSTClient();
             if (v2 == nullptr || ! v2->saveToFXBFile (data, ext == ".fxb")) return false;
         }
+        else if (ext == ".bmpreset" || ext.isEmpty())
+        {
+            MemoryBlock state;
+            p.getStateInformation (state);
+            if (state.getSize() == 0) return false;
+            MemoryOutputStream os (data, false);
+            os.write (bmpresetMagic, 8);
+            os.writeInt (bmpresetVersion);
+            os.writeString (presetIdentity (p));
+            os.writeString (p.getPluginDescription().name);
+            os.writeInt64 ((int64) state.getSize());
+            os.write (state.getData(), state.getSize());
+        }
         else
         {
-            p.getStateInformation (data);
+            return false;   // estensione non da preset
         }
-        return data.getSize() > 0 && f.replaceWithData (data.getData(), data.getSize());
+        const auto target = ext.isEmpty() ? f.withFileExtension ("bmpreset") : f;
+        return data.getSize() > 0 && target.replaceWithData (data.getData(), data.getSize());
     }
 
-    inline bool loadPluginPreset (AudioPluginInstance& p, const File& f)
+    /** Carica un preset (.vstpreset, .fxp/.fxb, .bmpreset). In caso di errore, se error non e' nullo, spiega il motivo. */
+    inline bool loadPluginPreset (AudioPluginInstance& p, const File& f, String* error = nullptr)
     {
+        auto fail = [error] (const String& why) { if (error != nullptr) *error = why; return false; };
         MemoryBlock data;
-        if (! f.loadFileAsData (data) || data.getSize() == 0) return false;
+        if (! f.loadFileAsData (data) || data.getSize() == 0) return fail ("file vuoto o non leggibile");
         const auto ext = f.getFileExtension().toLowerCase();
         if (ext == ".vstpreset")
         {
             auto* v3 = p.getVST3Client();
-            return v3 != nullptr && v3->setPreset (data);
+            if (v3 == nullptr) return fail ("i .vstpreset valgono solo per i plugin VST3");
+            return v3->setPreset (data) || fail ("preset non accettato dal plugin");
         }
         if (ext == ".fxp" || ext == ".fxb")
         {
             auto* v2 = p.getVSTClient();
-            return v2 != nullptr && v2->loadFromFXBFile ({ static_cast<const std::byte*> (data.getData()), data.getSize() });
+            if (v2 == nullptr) return fail ("i .fxp/.fxb valgono solo per i plugin VST2");
+            return v2->loadFromFXBFile ({ static_cast<const std::byte*> (data.getData()), data.getSize() }) || fail ("preset non accettato dal plugin");
         }
+        if (ext != ".bmpreset")
+            return fail ("formato non riconosciuto (usa .bmpreset, .vstpreset o .fxp)");
+
+        if (hasBmpresetHeader (data))
+        {
+            MemoryInputStream is (data, false);
+            is.skipNextBytes (8);
+            const int version = is.readInt();
+            if (version < 1 || version > bmpresetVersion) return fail ("preset creato da una versione piu' recente");
+            const auto id = is.readString();
+            const auto name = is.readString();
+            const int64 size = is.readInt64();
+            if (id != presetIdentity (p))
+                return fail ("il preset e' di un altro plugin (" + name + ")");
+            if (size <= 0 || size > is.getNumBytesRemaining() || size > (int64) std::numeric_limits<int>::max()) return fail ("preset danneggiato");
+            const auto offset = (size_t) is.getPosition();
+            p.setStateInformation (static_cast<const char*> (data.getData()) + offset, (int) size);
+            return true;
+        }
+
+        // .bmpreset vecchio (solo stato): caricato solo se appartiene a questo plugin
+        if (! legacyStateMatches (p, data))
+            return fail ("preset vecchio non compatibile con questo plugin");
         p.setStateInformation (data.getData(), (int) data.getSize());
         return true;
     }

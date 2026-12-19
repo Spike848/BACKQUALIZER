@@ -402,9 +402,12 @@ public:
             g.drawRect (track, 1.0f);
             g.setColour (Palette::textDim);
             g.fillRect (track.withTop (sliderPos));
-            const auto zeroY = (float) s.getPositionOfValue (0.0);
-            g.setColour (Palette::textDim.withAlpha (0.6f));
-            g.drawHorizontalLine ((int) zeroY, track.getX() - 6.0f, track.getRight() + 6.0f);
+            if (s.getMinimum() < 0.0 && s.getMaximum() > 0.0)   // marker 0 dB solo se lo 0 e' nel range
+            {
+                const auto zeroY = (float) s.getPositionOfValue (0.0);
+                g.setColour (Palette::textDim.withAlpha (0.6f));
+                g.drawHorizontalLine ((int) zeroY, track.getX() - 6.0f, track.getRight() + 6.0f);
+            }
             auto thumb = juce::Rectangle<float> (22.0f, 8.0f).withCentre ({ track.getCentreX(), sliderPos });
             g.setColour (Palette::text);
             g.fillRect (thumb);
@@ -432,10 +435,13 @@ public:
         g.setColour (Palette::textDim);
         g.fillRect (filled);
 
-        // 0 dB marker
-        auto zeroX = (float) s.getPositionOfValue (0.0);
-        g.setColour (Palette::textDim.withAlpha (0.6f));
-        g.drawVerticalLine ((int) zeroX, track.getY() - 4.0f, track.getBottom() + 4.0f);
+        // marker 0 dB, solo se lo 0 e' dentro il range
+        if (s.getMinimum() < 0.0 && s.getMaximum() > 0.0)
+        {
+            auto zeroX = (float) s.getPositionOfValue (0.0);
+            g.setColour (Palette::textDim.withAlpha (0.6f));
+            g.drawVerticalLine ((int) zeroX, track.getY() - 4.0f, track.getBottom() + 4.0f);
+        }
 
         auto thumb = juce::Rectangle<float> (8.0f, 16.0f).withCentre ({ sliderPos, track.getCentreY() });
         g.setColour (Palette::text);

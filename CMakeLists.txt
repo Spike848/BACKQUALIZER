@@ -22,7 +22,7 @@ endif()
 juce_add_gui_app(Backqualizer
     PRODUCT_NAME "BACKQUALIZER"
     COMPANY_NAME "BACKQUALIZER"
-    VERSION 1.0.1
+    VERSION ${PROJECT_VERSION}
     ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon.png"
     NEEDS_WEB_BROWSER FALSE
     NEEDS_CURL FALSE)
@@ -83,6 +83,8 @@ if (EXISTS "${BQ_RNNOISE_DIR}/src/denoise.c")
     endif()
     target_link_libraries(Backqualizer PRIVATE bq_rnnoise)
     target_compile_definitions(Backqualizer PRIVATE BQ_HAVE_RNNOISE=1)
+else()
+    message(WARNING "RNNoise non trovato (${BQ_RNNOISE_DIR}/src/denoise.c): la riduzione rumore avra' solo DeepFilterNet e il motore spettrale.")
 endif()
 
 # Riduzione rumore: DeepFilterNet3 (MIT/Apache, libreria statica Rust con il modello incorporato)
@@ -91,4 +93,6 @@ if (WIN32 AND EXISTS "${BQ_DF_DIR}/lib/deep_filter.lib")
     target_include_directories(Backqualizer PRIVATE "${BQ_DF_DIR}/include")
     target_link_libraries(Backqualizer PRIVATE "${BQ_DF_DIR}/lib/deep_filter.lib" ntdll bcrypt advapi32)
     target_compile_definitions(Backqualizer PRIVATE BQ_HAVE_DEEPFILTER=1 BQ_DEEPFILTER_DELAY=1440)
+else()
+    message(WARNING "DeepFilterNet non trovato (${BQ_DF_DIR}/lib/deep_filter.lib): la riduzione rumore avra' solo RNNoise e il motore spettrale.")
 endif()

@@ -12,6 +12,7 @@
         Channel ch[2];
         StringArray warnings;
         int numFilters = 0;
+        double sampleRate = 48000.0;   // frequenza usata per progettare i filtri (l'editor la usa per disegnare la curva)
 
         static double interpGraphic (const std::vector<std::pair<double, double>>& pts, double f)
         {
@@ -32,10 +33,15 @@
         }
     };
 
-    /** Interpreta il testo di configurazione di Equalizer APO. */
-    inline std::shared_ptr<ApoProgram> parseApo (const String& text, double sr, const File& baseDir, int depth = 0)
+    /** Interpreta il testo di configurazione di Equalizer APO.
+        storedIncludes: copie dei file "Include:" salvate nel progetto (percorso completo -> testo), usate se il file
+        non esiste piu'; usedIncludes (se non nullo) riceve il testo di ogni file incluso letto. */
+    inline std::shared_ptr<ApoProgram> parseApo (const String& text, double sr, const File& baseDir, int depth = 0,
+                                                 const std::map<String, String>* storedIncludes = nullptr,
+                                                 std::map<String, String>* usedIncludes = nullptr)
     {
         auto prog = std::make_shared<ApoProgram>();
+        prog->sampleRate = sr;
         bool active[2] = { true, true };
 
         auto num = [] (const String& s) { return s.replaceCharacter (',', '.').getDoubleValue(); };
@@ -63,8 +69,13 @@
             {
                 if (depth > 8) continue;
                 auto f = baseDir.getChildFile (val.unquoted());
-                if (! f.existsAsFile()) { prog->warnings.add ("Include non trovato: " + val); continue; }
-                auto sub = parseApo (f.loadFileAsString(), sr, f.getParentDirectory(), depth + 1);
+                const auto incKey = f.getFullPathName();
+                String subText;
+                if (f.existsAsFile()) subText = f.loadFileAsString();
+                else if (storedIncludes != nullptr && storedIncludes->count (incKey) > 0) subText = storedIncludes->at (incKey);   // copia salvata nel progetto
+                else { prog->warnings.add ("Include non trovato: " + val); continue; }
+                if (usedIncludes != nullptr) (*usedIncludes)[incKey] = subText;
+                auto sub = parseApo (subText, sr, f.getParentDirectory(), depth + 1, storedIncludes, usedIncludes);
                 for (int c = 0; c < 2; ++c)
                 {
                     if (! active[c]) continue;
@@ -224,10 +235,14 @@
 
         void prepareToPlay (double sr, int bs) override
         {
-            sampleRate = sr;
-            dsp::ProcessSpec spec { sr, (uint32) jmax (1, bs), 1 };
-            for (auto& c : conv) { c.reset(); c.prepare (spec); }
-            rebuild();
+            {
+                const ScopedLock rl (rebuildLock);   // rebuild puo' essere in corso sul thread dei messaggi
+                sampleRate = sr;
+                fadeBuf.setSize (2, jmax (4096, bs));
+                dsp::ProcessSpec spec { sr, (uint32) jmax (1, bs), 1 };
+                for (auto& c : conv) { c.reset(); c.prepare (spec); }
+            }
+            rebuild (false);
         }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
@@ -237,24 +252,25 @@
             const SpinLock::ScopedLockType sl (progLock);
             if (program == nullptr) return;
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
+            // configurazione appena cambiata: per un blocco suonano la catena vecchia (col suo stato) e la nuova
+            // in dissolvenza, come nell'EQ parametrico (niente click). La FIR sfuma da sola (dsp::Convolution).
+            const bool fade = fadePending && prevProgram != nullptr && n <= fadeBuf.getNumSamples();
+            fadePending = false;
+            const double out = outGain->get();
             for (int c = 0; c < nc; ++c)
             {
-                auto& ch = program->ch[c];
                 auto* d = b.getWritePointer (c);
-                auto& st = states[c];
-                const size_t nf = jmin (ch.filters.size(), st.size() / 2);
-                for (int i = 0; i < n; ++i)
+                if (fade) fadeBuf.copyFrom (c, 0, d, n);
+                // guadagno prima della FIR: tutto lineare, stesso risultato, e la dissolvenza include il preamp
+                runFilters (d, n, program->ch[c].filters, states[c]);
+                FloatVectorOperations::multiply (d, (float) fromDb (program->ch[c].gainDb + out), n);
+                if (fade)
                 {
-                    double x = d[i];
-                    for (size_t k = 0; k < nf; ++k)
-                    {
-                        const auto& q = ch.filters[k];
-                        const double y = q.b0 * x + st[2 * k];
-                        st[2 * k]     = q.b1 * x - q.a1 * y + st[2 * k + 1];
-                        st[2 * k + 1] = q.b2 * x - q.a2 * y;
-                        x = y;
-                    }
-                    d[i] = (float) x;
+                    auto* o = fadeBuf.getWritePointer (c);
+                    runFilters (o, n, prevProgram->ch[c].filters, prevStates[c]);
+                    FloatVectorOperations::multiply (o, (float) fromDb (prevProgram->ch[c].gainDb + out), n);
+                    const float step = 1.0f / (float) jmax (1, n);
+                    for (int i = 0; i < n; ++i) d[i] = o[i] + (float) (i + 1) * step * (d[i] - o[i]);
                 }
                 if (firOn[c])
                 {
@@ -262,7 +278,8 @@
                     dsp::AudioBlock<float> blk (chans, 1, (size_t) n);
                     conv[c].process (dsp::ProcessContextReplacing<float> (blk));
                 }
-                b.applyGain (c, 0, n, (float) fromDb (ch.gainDb + outGain->get()));
+                // protezione: uno stato non finito (NaN/inf) bloccherebbe i filtri per sempre
+                if (! allFinite (states[c].data(), (int) states[c].size())) std::fill (states[c].begin(), states[c].end(), 0.0);
             }
         }
 
@@ -272,9 +289,23 @@
             x.setAttribute ("apoName", sourceName);
             x.setAttribute ("apoDir", dir.getFullPathName());
             x.createNewChildElement ("APO")->addTextElement (config);
+            // copia dei file "Include:": il progetto suona uguale anche se i file vengono spostati o cancellati
+            for (auto& [path, text] : includeTexts)
+            {
+                auto* e = x.createNewChildElement ("APO_INCLUDE");
+                e->setAttribute ("path", path);
+                e->addTextElement (text);
+            }
         }
         void loadExtra (const XmlElement& x) override
         {
+            {
+                std::map<String, String> inc;
+                for (auto* e : x.getChildWithTagNameIterator ("APO_INCLUDE"))
+                    inc[e->getStringAttribute ("path")] = e->getAllSubText();
+                const ScopedLock sl (configLock);
+                includeTexts = std::move (inc);
+            }
             if (auto* e = x.getChildByName ("APO"))
                 setConfig (e->getAllSubText(), File (x.getStringAttribute ("apoDir")), x.getStringAttribute ("apoName"));
         }
@@ -287,11 +318,37 @@
         StringArray lastWarnings;
 
     private:
-        StringArray rebuild()
+        /** Filtri biquad (DF2T) di un canale; lo stato ha 2 valori per filtro. */
+        static void runFilters (float* d, int n, const std::vector<Biquad>& f, std::vector<double>& st)
         {
+            const size_t nf = jmin (f.size(), st.size() / 2);
+            if (nf == 0) return;
+            for (int i = 0; i < n; ++i)
+            {
+                double x = d[i];
+                for (size_t k = 0; k < nf; ++k)
+                {
+                    const auto& q = f[k];
+                    const double y = q.b0 * x + st[2 * k];
+                    st[2 * k]     = q.b1 * x - q.a1 * y + st[2 * k + 1];
+                    st[2 * k + 1] = q.b2 * x - q.a2 * y;
+                    x = y;
+                }
+                d[i] = (float) x;
+            }
+        }
+
+        /** Ricostruisce filtri e FIR. Chiamata da prepareToPlay e dal thread dei messaggi (setConfig/loadExtra):
+            rebuildLock la serializza; il thread audio non lo prende mai (scambio dei puntatori sotto progLock). */
+        StringArray rebuild (bool fade = true)
+        {
+            const ScopedLock rl (rebuildLock);
+            const double sr = sampleRate.load();
             String text; File base;
-            { const ScopedLock sl (configLock); text = config; base = dir; }
-            auto prog = parseApo (text, sampleRate, base);
+            std::map<String, String> stored, used;
+            { const ScopedLock sl (configLock); text = config; base = dir; stored = includeTexts; }
+            auto prog = parseApo (text, sr, base, 0, &stored, &used);
+            { const ScopedLock sl (configLock); includeTexts = std::move (used); }
 
             for (int c = 0; c < 2; ++c)
             {
@@ -299,8 +356,8 @@
                 if (fir)
                 {
                     auto* p = prog.get();
-                    conv[c].loadImpulseResponse (makeMinPhaseFir ([p, c] (double f) { return p->graphicDb (c, f); }, sampleRate),
-                                                 sampleRate, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no,
+                    conv[c].loadImpulseResponse (makeMinPhaseFir ([p, c] (double f) { return p->graphicDb (c, f); }, sr),
+                                                 sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no,
                                                  dsp::Convolution::Normalise::no);
                 }
                 firOn[c] = fir;
@@ -312,18 +369,30 @@
                 const SpinLock::ScopedLockType sl (progLock);
                 std::swap (program, prog);
                 for (int c = 0; c < 2; ++c) std::swap (states[c], newStates[c]);
+                // la catena vecchia (con il suo stato) resta per la dissolvenza del prossimo blocco
+                if (fade && prog != nullptr)
+                {
+                    std::swap (prevProgram, prog);
+                    for (int c = 0; c < 2; ++c) std::swap (prevStates[c], newStates[c]);
+                    fadePending = true;
+                }
+                else fadePending = false;
             }
             lastWarnings = program->warnings;
-            return lastWarnings;   // il programma vecchio viene liberato qui, fuori dal thread audio
+            return lastWarnings;   // i programmi e gli stati scartati vengono liberati qui, fuori dal thread audio
         }
 
-        double sampleRate = 48000.0;
+        std::atomic<double> sampleRate { 48000.0 };
+        CriticalSection rebuildLock;              // serializza rebuild (thread dei messaggi / prepareToPlay)
         CriticalSection configLock;
         String config, sourceName;
         File dir;
+        std::map<String, String> includeTexts;   // copie dei file inclusi (percorso completo -> testo), salvate nel progetto
         mutable SpinLock progLock;
-        std::shared_ptr<ApoProgram> program;
-        std::vector<double> states[2];
+        std::shared_ptr<ApoProgram> program, prevProgram;
+        std::vector<double> states[2], prevStates[2];
+        bool fadePending = false;                 // protetto da progLock
+        AudioBuffer<float> fadeBuf;
         dsp::Convolution conv[2];   // partizioni uniformi: misurato piu' veloce di NonUniform con questa IR
         std::atomic<bool> firOn[2] { false, false };
     };

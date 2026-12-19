@@ -124,6 +124,13 @@ namespace AuditionFx
         p->setAttribute ("parameterValue", v);
     }
 
+    /** Controllo economico degli stati ricorsivi (una volta per blocco): false se c'e' un NaN o un infinito. */
+    inline bool allFinite (const double* s, int count)
+    {
+        for (int k = 0; k < count; ++k) if (! std::isfinite (s[k])) return false;
+        return true;
+    }
+
     inline double coef (double ms, double sr) { return ms <= 0.0 ? 0.0 : std::exp (-1.0 / (ms * 0.001 * sr)); }
     // versioni veloci (float) usate per campione: precisione ampiamente sufficiente per dinamiche
     inline double dB (double g)               { return g > 1.0e-6 ? 6.0205999 * (double) std::log2 ((float) g) : -120.0; }
@@ -213,9 +220,15 @@ namespace AuditionFx
             auto attrs = AudioParameterFloatAttributes().withLabel (unit)
                 .withStringFromValueFunction ([decimals, unit] (float v, int)
                 {
-                    return (decimals == 0 ? String (roundToInt (v)) : String (v, decimals)) + (unit.isNotEmpty() ? " " + unit : String());
+                    // i rapporti (":1") vanno attaccati al numero: "4.0:1"
+                    return (decimals == 0 ? String (roundToInt (v)) : String (v, decimals))
+                         + (unit.isEmpty() ? String() : unit.startsWithChar (':') ? unit : " " + unit);
                 })
-                .withValueFromStringFunction ([] (const String& s) { return s.retainCharacters ("-0123456789.,").replaceCharacter (',', '.').getFloatValue(); });
+                .withValueFromStringFunction ([] (const String& s)
+                {
+                    // "4:1" -> 4 (senza togliere ":" l'1 del rapporto finirebbe nel numero)
+                    return s.upToFirstOccurrenceOf (":", false, false).retainCharacters ("-0123456789.,").replaceCharacter (',', '.').getFloatValue();
+                });
             auto p = std::make_unique<AudioParameterFloat> (ParameterID { id, 1 }, name, r, def, attrs);
             auto* raw = p.get();
             addHostedParameter (std::move (p));
@@ -254,6 +267,48 @@ namespace AuditionFx
             return cur;
         }
         void rememberNorm (const std::map<int, double>& m) { importedNorm = m; }
+
+        /** Latenza dichiarata aggiornata solo fuori dal thread audio. Segue i parametri indicati con watch():
+            al cambio ricalcola (subito se si e' sul thread dei messaggi, altrimenti con un AsyncUpdater) e chiama
+            setLatencySamples. Il thread audio legge get() e, se i parametri chiedono un valore diverso, chiama
+            soltanto requestUpdate() (nessun lock, nessuna allocazione). */
+        class LatencyFollower : private AudioProcessorParameter::Listener, private AsyncUpdater
+        {
+        public:
+            LatencyFollower (AudioProcessor& p, std::function<int()> computeFn, int latencyOffset)
+                : owner (p), compute (std::move (computeFn)), offset (latencyOffset) {}
+            ~LatencyFollower() override
+            {
+                cancelPendingUpdate();
+                for (auto* q : watched) q->removeListener (this);
+            }
+            void watch (AudioProcessorParameter* q) { watched.push_back (q); q->addListener (this); }
+            /** Ricalcola e dichiara la latenza (prepareToPlay o thread dei messaggi, mai il thread audio). */
+            int update()
+            {
+                const int v = compute();
+                value.store (v);
+                owner.setLatencySamples (jmax (0, v + offset));
+                return v;
+            }
+            int get() const noexcept { return value.load(); }
+            void requestUpdate() { triggerAsyncUpdate(); }
+
+        private:
+            void parameterValueChanged (int, float) override
+            {
+                if (MessageManager::existsAndIsCurrentThread()) { cancelPendingUpdate(); update(); }
+                else triggerAsyncUpdate();
+            }
+            void parameterGestureChanged (int, bool) override {}
+            void handleAsyncUpdate() override { update(); }
+
+            AudioProcessor& owner;
+            std::function<int()> compute;
+            const int offset;
+            std::atomic<int> value { 0 };
+            std::vector<AudioProcessorParameter*> watched;
+        };
         void writeP (XmlElement& comp, int index, const String& name, double v) const
         {
             auto it = importedNorm.find (index);
@@ -271,7 +326,7 @@ namespace AuditionFx
         explicit Compressor (const Info& i) : EffectBase (i)
         {
             threshold = addFloat ("threshold", "Soglia", -60.0f, 0.0f, -20.0f, "dB", 1);
-            ratio     = addFloat ("ratio", "Rapporto", 1.0f, 30.0f, 4.0f, "x:1", 1, 6.0f);
+            ratio     = addFloat ("ratio", "Rapporto", 1.0f, 30.0f, 4.0f, ":1", 1, 6.0f);
             attack    = addFloat ("attack", "Attacco", 0.0f, 500.0f, 10.0f, "ms", 1, 50.0f);
             release   = addFloat ("release", "Rilascio", 0.0f, 5000.0f, 100.0f, "ms", 1, 500.0f);
             outGain   = addFloat ("gain", "Guadagno di output", -30.0f, 30.0f, 0.0f, "dB", 1);
@@ -309,13 +364,18 @@ namespace AuditionFx
             MemoryInputStream in (mb, false);
             char hdr[8]; in.read (hdr, 8);
             const int count = in.readInt();
-            if (count < 5 || mb.getSize() < (size_t) (12 + count * 4)) return false;
-            float v[16] {};
-            for (int k = 0; k < jmin (count, 16); ++k) v[k] = in.readFloat();
+            if (count < 5 || mb.getSize() < (size_t) 12 + (size_t) count * 4) return false;
+            float v[5] {};
+            for (auto& x : v) x = in.readFloat();
             importRaw (outGain, v[0]); importRaw (threshold, v[1]); importRaw (ratio, v[2]);
             importRaw (attack, v[3]);  importRaw (release, v[4]);
             extras.set ("header", String::toHexString (hdr, 8, 0));
-            extras.set ("reserved", String::toHexString ((int) (count > 5 ? *reinterpret_cast<const uint32*> (&v[5]) : 0u)));
+            // valori oltre i cinque usati (riservati): conservati byte per byte, tutti, per riesportarli identici
+            const auto* bytes = static_cast<const uint8*> (mb.getData()) + 32;
+            extras.set ("tail", String::toHexString (bytes, (count - 5) * 4, 0));
+            uint32 reserved = 0;
+            if (count > 5) std::memcpy (&reserved, bytes, sizeof (reserved));
+            extras.set ("reserved", String::toHexString ((int) reserved));   // vecchio formato dei progetti
             return true;
         }
 
@@ -323,12 +383,22 @@ namespace AuditionFx
         {
             MemoryBlock mb;
             MemoryOutputStream o (mb, false);
-            const uint8 hdr[8] = { 0x01, 0x20, 0x6e, 0x61, 0x66, 0x65, 0x74, 0x53 };
-            o.write (hdr, 8);
-            o.writeInt (6);
+            // intestazione: quella importata se c'e', altrimenti quella standard
+            const uint8 defHdr[8] = { 0x01, 0x20, 0x6e, 0x61, 0x66, 0x65, 0x74, 0x53 };
+            MemoryBlock hdr;
+            if (extras.containsKey ("header")) hdr.loadFromHexString (extras["header"]);
+            if (hdr.getSize() == 8) o.write (hdr.getData(), 8);
+            else o.write (defHdr, 8);
+            // valori riservati importati (tutti); senza importazione un solo valore riservato
+            MemoryBlock tail;
+            const bool hasTail = extras.containsKey ("tail");
+            if (hasTail) tail.loadFromHexString (extras["tail"]);
+            const int extra = hasTail ? (int) tail.getSize() / 4 : 1;
+            o.writeInt (5 + extra);
             for (float v : { raw (outGain), raw (threshold), raw (ratio), raw (attack), raw (release) })
                 o.writeFloat (v);
-            o.writeInt ((int) (uint32) extras["reserved"].getHexValue64());   // valore riservato, riscritto identico
+            if (hasTail) o.write (tail.getData(), (size_t) extra * 4);
+            else o.writeInt ((int) (uint32) extras["reserved"].getHexValue64());   // valore riservato, riscritto identico
             o.flush();
             writeChunk (comp, mb);
         }
@@ -357,14 +427,14 @@ namespace AuditionFx
 
             compOn     = addBool  ("compOn", "Compressore", false);
             compThr    = addFloat ("compThr", "Compressore - Soglia", -60.0f, 0.0f, -20.0f, "dB", 1);
-            compRatio  = addFloat ("compRatio", "Compressore - Rapporto", 1.0f, 30.0f, 4.0f, "", 1, 6.0f);
+            compRatio  = addFloat ("compRatio", "Compressore - Rapporto", 1.0f, 30.0f, 4.0f, ":1", 1, 6.0f);
             compAtk    = addFloat ("compAtk", "Compressore - Attacco", 0.0f, 500.0f, 1.0f, "ms", 1, 20.0f);
             compRel    = addFloat ("compRel", "Compressore - Rilascio", 0.0f, 5000.0f, 50.0f, "ms", 0, 300.0f);
             compMakeup = addFloat ("compMakeup", "Compressore - Make-up", -30.0f, 30.0f, 0.0f, "dB", 1);
 
             expOn    = addBool  ("expOn", "Espansore", true);
             expThr   = addFloat ("expThr", "Espansore - Soglia", -80.0f, 0.0f, -47.0f, "dB", 1);
-            expRatio = addFloat ("expRatio", "Espansore - Rapporto", 1.0f, 30.0f, 2.0f, "", 1, 6.0f);
+            expRatio = addFloat ("expRatio", "Espansore - Rapporto", 1.0f, 30.0f, 2.0f, ":1", 1, 6.0f);
 
             limOn  = addBool  ("limOn", "Limitatore", false);
             limThr = addFloat ("limThr", "Limitatore - Soglia", -60.0f, 0.0f, -1.0f, "dB", 1);
@@ -516,6 +586,8 @@ namespace AuditionFx
             relToCeil = addBool  ("relToCeiling", "Decadimento rispetto al valore ceiling", true);
             truePeak  = addBool  ("truePeak", "Limita picco effettivo", false);
             zeroLat   = addBool  ("zeroLatency", "Latenza zero", false);   // solo BACKQUALIZER (non esiste in Audition)
+            latency.watch (lookahead);
+            latency.watch (zeroLat);
         }
 
         void prepareToPlay (double sr, int) override
@@ -527,13 +599,15 @@ namespace AuditionFx
             for (auto& h : hist) std::fill (std::begin (h), std::end (h), 0.0f);
             writePos = 0;
             currentL = -1;
-            updateLatency();
+            latency.update();
         }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
-            const int L = updateLatency();
+            // la latenza la dichiara il thread dei messaggi (LatencyFollower): qui si legge soltanto
+            if (lookaheadFromParams() != latency.get()) latency.requestUpdate();
+            const int L = jlimit (1, jmax (1, capacity - 2), latency.get());
             if (L != currentL) { for (auto& s : st) s.reset(); currentL = L; }
 
             const float in = (float) fromDb (boost->get());
@@ -609,17 +683,21 @@ namespace AuditionFx
         AudioProcessorEditor* createEditor() override;
 
         AudioParameterFloat *ceiling, *boost, *lookahead, *release;
-        AudioParameterBool *link, *relToCeil, *truePeak, *zeroLat;
+        AudioParameterBool *link, *truePeak, *zeroLat;
+        // relToCeil: solo per compatibilita' con Audition (letto e riscritto nei .sesx), il DSP non lo usa:
+        // il rilascio e' sempre verso guadagno 1
+        AudioParameterBool* relToCeil;
 
     private:
-        int updateLatency()
+        /** Look-ahead in campioni chiesto dai parametri (la latenza dichiarata e' questo valore - 1). */
+        int lookaheadFromParams() const
         {
             // latenza zero: niente look-ahead, il guadagno scende all'istante sul campione stesso
             // (il picco resta sempre sotto il ceiling; sui transitori molto forti suona un po' piu' duro)
-            const int L = zeroLat->get() ? 1 : jlimit (1, capacity - 2, (int) std::round (lookahead->get() * 0.001 * sampleRate));
-            if (getLatencySamples() != L - 1) setLatencySamples (L - 1);
-            return L;
+            return zeroLat->get() ? 1 : jlimit (1, jmax (1, capacity - 2), (int) std::round (lookahead->get() * 0.001 * sampleRate));
         }
+
+        LatencyFollower latency { *this, [this] { return lookaheadFromParams(); }, -1 };
 
         /** Minimo scorrevole sul look-ahead + rilascio + media mobile: il guadagno arriva al valore
             necessario esattamente quando il picco esce, senza superare mai il ceiling. */
@@ -805,6 +883,8 @@ namespace AuditionFx
 
             masterGain = addFloat ("gain", "Guadagno", -80.0f, 40.0f, 0.0f, "dB", 1);
             constQ     = addBool  ("constQ", "Costante: Q (altrimenti larghezza)", true);
+            // ultraQuiet: solo per compatibilita' con Audition (letto e riscritto nei .sesx), il DSP non lo usa:
+            // i filtri sono gia' calcolati in doppia precisione
             ultraQuiet = addBool  ("ultraQuiet", "Ultrasilenzioso", true);
             range30    = addBool  ("range30", "Intervallo grafico 30 dB", true);
         }
@@ -900,6 +980,9 @@ namespace AuditionFx
                     }
                 }
             }
+            // protezione: uno stato non finito (NaN/inf) bloccherebbe il filtro per sempre
+            for (int c = 0; c < nc; ++c)
+                if (! allFinite (state[c], 2 * maxFilters)) std::fill (std::begin (state[c]), std::end (state[c]), 0.0);
         }
 
         // Audition: frequenze lineari 20..22050 Hz, guadagni ±48 dB, Q e larghezza = valore*10000,

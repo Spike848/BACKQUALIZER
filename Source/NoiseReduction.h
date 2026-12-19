@@ -1,6 +1,6 @@
 #pragma once
-// Riduzione del rumore con reti neurali: RNNoise (xiph, BSD) e DeepFilterNet (Rikorose, MIT/Apache).
-// Entrambi lavorano a 48 kHz in blocchi da 480 campioni (10 ms): qui si converte da/verso la frequenza
+// Riduzione del rumore: reti neurali RNNoise (xiph, BSD) e DeepFilterNet (Rikorose, MIT/Apache), piu' un motore
+// spettrale classico (MMSE-LSA, sempre incluso). Tutti lavorano a 48 kHz in blocchi da 480 campioni (10 ms): qui si converte da/verso la frequenza
 // della scheda audio e si riportano i blocchi della scheda (di qualsiasi lunghezza) a blocchi fissi.
 // Incluso da AuditionEffects.h.
 
@@ -27,6 +27,8 @@ namespace AuditionFx
         virtual int delay() const = 0;
         /** Post-filtro (solo DeepFilterNet): toglie ancora un po' di rumore residuo. */
         virtual void setPostFilter (bool) {}
+        /** Svuota l'audio trattenuto dentro il motore (senza allocare). false = non possibile con questa libreria. */
+        virtual bool reset() { return false; }
     };
 
    #if BQ_HAVE_RNNOISE
@@ -50,6 +52,13 @@ namespace AuditionFx
         }
         void setAttenuationLimit (float dB) override { mixDry = dB >= 99.0f ? 0.0f : std::pow (10.0f, -dB / 20.0f); }
         int delay() const override { return 960; }
+        bool reset() override
+        {
+            // rnnoise_init azzera lo stato e ricollega il modello incluso: nessuna allocazione
+            if (st == nullptr || rnnoise_init (st, nullptr) != 0) return false;
+            std::fill (dry.begin(), dry.end(), 0.0f);
+            return true;
+        }
 
         DenoiseState* st = nullptr;
         std::vector<float> dry;
@@ -98,7 +107,7 @@ namespace AuditionFx
             inBuf.assign (frame, 0.0f);
             ola.assign (frame, 0.0f);
             buf.assign ((size_t) fftSize * 2, 0.0f);
-            for (auto* v : { &smooth, &noise, &prevGainPow, &gainPrev, &subMin, &curMin, &raw, &pw, &scratch, &med })
+            for (auto* v : { &smooth, &noise, &prevGainPow, &gainPrev, &curMin, &raw, &pw, &scratch, &med })
                 v->assign (bins, 0.0f);
             hist.assign ((size_t) (numSub * bins), 1.0e10f);
             std::fill (curMin.begin(), curMin.end(), 1.0e10f);
@@ -112,6 +121,13 @@ namespace AuditionFx
         }
         void setAttenuationLimit (float dB) override { gMin = dB >= 99.0f ? 0.01f : std::pow (10.0f, -dB / 20.0f); }
         int delay() const override { return frame - hop; }
+        bool reset() override
+        {
+            // via l'audio in memoria; la stima del rumore (solo statistiche) resta, cosi' non deve reimparare
+            std::fill (inBuf.begin(), inBuf.end(), 0.0f);
+            std::fill (ola.begin(), ola.end(), 0.0f);
+            return true;
+        }
 
     private:
         static float expint (float x)   // E1(x), approssimazione con errore < 1e-4 relativo
@@ -199,7 +215,7 @@ namespace AuditionFx
         }
 
         juce::dsp::FFT fft;
-        std::vector<float> win, inBuf, ola, buf, smooth, noise, prevGainPow, gainPrev, subMin, curMin, hist, raw, pw, scratch, med;
+        std::vector<float> win, inBuf, ola, buf, smooth, noise, prevGainPow, gainPrev, curMin, hist, raw, pw, scratch, med;
         float bias = 3.0f;   // il minimo sottostima la media del rumore: correzione
         int frames = 0, subIndex = 0;
         float gMin = 0.25f;
@@ -222,6 +238,8 @@ namespace AuditionFx
             if (e == 1) return 960;
             return SpectralEngine::frame - SpectralEngine::hop;
         }
+        /** Motore presente in questa versione (lo spettrale c'e' sempre). */
+        static bool canCreate (int e) { return e == 2 || (e == 0 && BQ_HAVE_DEEPFILTER != 0) || (e == 1 && BQ_HAVE_RNNOISE != 0); }
         // ritardo aggiunto al motore piu' veloce: cambiando motore la latenza (e l'allineamento con le altre tracce) non cambia
         std::vector<float> pad[3];
         std::vector<float> hostIn, in48, out48, hostOut, tmp;
@@ -230,14 +248,16 @@ namespace AuditionFx
         /** offset48: campioni (a 48 kHz) di sfasamento del blocco da 480. Canali e tracce diversi completano il
             loro blocco in momenti diversi, cosi' il calcolo pesante non cade tutto nello stesso blocco audio.
             Il ritardo totale non cambia: il margine iniziale si accorcia della stessa quantita'. */
-        void prepare (double sr, int primeSamples, int commonDelay, int offset48 = 0)
+        void prepare (double sr, int primeSamples, int offset48 = 0)
         {
             for (int e = 0; e < 3; ++e)
             {
-                const auto padSize = (size_t) juce::jmax (0, commonDelay - delayOf (e));
-                pad[e].reserve (padSize + 1440 + 960);   // niente allocazioni nel thread audio (anche col ritardo di riserva)
-                pad[e].assign (padSize, 0.0f);
+                pad[e].reserve (1440 + 960);   // niente allocazioni nel thread audio (anche col ritardo di riserva)
+                pad[e].clear();
+                if (auto* p = engines[e].load()) p->reset();   // thread dei messaggi, audio fermo: si riparte puliti
             }
+            cur = oldIdx = -1;
+            holdLeft = 0;
             for (auto* v : { &hostIn, &in48, &out48, &hostOut, &tmp }) { v->clear(); v->reserve (32768); }
             const int offsetHost = (int) std::lround (offset48 * sr / 48000.0);
             hostOut.assign ((size_t) juce::jmax (0, primeSamples - offsetHost), 0.0f);
@@ -258,6 +278,19 @@ namespace AuditionFx
             out48.assign (o.out48.begin(), o.out48.end());
             hostOut.assign (o.hostOut.begin(), o.hostOut.end());
             for (int e = 0; e < 3; ++e) pad[e].assign (o.pad[e].begin(), o.pad[e].end());
+            cur = o.cur; oldIdx = o.oldIdx; holdLeft = o.holdLeft;
+        }
+
+        /** Un blocco da 480 attraverso un motore, ritardato col suo "pad" fino al ritardo obiettivo. */
+        void runPath (int e, DenoiseEngine* eng, const float* in, float* out)
+        {
+            if (eng != nullptr) eng->process (in, out);
+            else std::copy (in, in + 480, out);
+            auto& p = pad[e];
+            if (p.empty()) return;
+            p.insert (p.end(), out, out + 480);   // entro la capacita' riservata
+            std::copy (p.begin(), p.begin() + 480, out);
+            take (p, 480);
         }
 
         void process (float* io, int n, int mode)
@@ -278,7 +311,8 @@ namespace AuditionFx
                 }
             }
 
-            const int target = jlimit (0, 2, mode);
+            // stessa regola di updateLatency: la latenza dichiarata e' sempre quella vera
+            const int target = canCreate (jlimit (0, 2, mode)) ? jlimit (0, 2, mode) : 2;
             int e = target;
             auto* eng = engines[e].load (std::memory_order_acquire);
             for (int tries = 0; tries < 2 && eng == nullptr; ++tries)   // motore non ancora pronto: un altro gia' creato
@@ -287,25 +321,44 @@ namespace AuditionFx
                 if (auto* a = engines[alt].load (std::memory_order_acquire)) { eng = a; e = alt; }
             }
             // il motore di riserva e' piu' veloce: si ritarda della differenza, cosi' la latenza resta quella dichiarata
+            const size_t want = (size_t) juce::jmax (0, delayOf (target) - delayOf (e));
+            if (e != cur)
+            {
+                if (cur >= 0 && holdLeft > 0 && e == oldIdx) { holdLeft = 0; oldIdx = -1; }   // si torna al motore ancora in ascolto
+                else if (cur >= 0)
+                {
+                    // motore cambiato: il nuovo riparte pulito (se la libreria lo permette) e senza ritardo vecchio;
+                    // finche' non ha visto abbastanza audio nuovo si sente il vecchio, poi sfumatura di 10 ms
+                    if (holdLeft <= 0) oldIdx = cur;   // durante un'attesa resta in ascolto il vecchio di prima
+                    const bool clean = eng != nullptr && eng->reset();
+                    pad[e].assign (want, 0.0f);   // entro la capacita' riservata
+                    const int pathDelay = delayOf (e) + (int) want;
+                    holdLeft = (pathDelay + 479) / 480 + 1 + (clean ? 0 : 2);   // stato interno non azzerabile: un po' di rodaggio
+                }
+                cur = e;
+            }
             {
                 auto& p = pad[e];
-                const size_t want = (size_t) juce::jmax (0, delayOf (target) - delayOf (e));
                 if (p.size() < want) p.insert (p.begin(), want - p.size(), 0.0f);          // entro la capacita' riservata
                 else if (p.size() > want) p.erase (p.begin(), p.begin() + (long) (p.size() - want));
             }
-            float frame[480];
+            float frame[480], oldFrame[480];
             while (in48.size() >= 480)
             {
-                if (eng != nullptr) eng->process (in48.data(), frame);
-                else std::copy (in48.begin(), in48.begin() + 480, frame);
-                auto& p = pad[e];
-                if (p.empty()) out48.insert (out48.end(), frame, frame + 480);
-                else
+                runPath (e, eng, in48.data(), frame);
+                if (holdLeft > 0)
                 {
-                    p.insert (p.end(), frame, frame + 480);
-                    out48.insert (out48.end(), p.begin(), p.begin() + 480);
-                    take (p, 480);
+                    // il vecchio motore continua col suo ritardo; il nuovo entra solo quando la sua uscita e' tutta audio nuovo
+                    runPath (oldIdx, engines[oldIdx].load (std::memory_order_acquire), in48.data(), oldFrame);
+                    if (--holdLeft > 0) std::copy (oldFrame, oldFrame + 480, frame);
+                    else
+                    {
+                        for (int i = 0; i < 480; ++i)
+                            frame[i] = oldFrame[i] + (frame[i] - oldFrame[i]) * ((float) i + 0.5f) * (1.0f / 480.0f);
+                        oldIdx = -1;
+                    }
                 }
+                out48.insert (out48.end(), frame, frame + 480);
                 take (in48, 480);
             }
 
@@ -330,10 +383,12 @@ namespace AuditionFx
         }
 
         double rate = 48000.0;
+        // cambio di motore: cur = motore usato finora, oldIdx = quello che si sente ancora per holdLeft blocchi da 480
+        int cur = -1, oldIdx = -1, holdLeft = 0;
     };
 
     //==============================================================================
-    // Riduzione rumore (DeepFilterNet / RNNoise)
+    // Riduzione rumore (DeepFilterNet / RNNoise / spettrale)
     //==============================================================================
     class NoiseReduction : public EffectBase, private AsyncUpdater
     {
@@ -359,18 +414,17 @@ namespace AuditionFx
         static bool hasDeepFilter() { return BQ_HAVE_DEEPFILTER != 0; }
         static bool hasRNNoise()    { return BQ_HAVE_RNNOISE != 0; }
 
-        bool isAvailable() const { return true; }   // il motore spettrale c'e' sempre
+        bool isAvailable() const { return true; }   // il motore spettrale c'e' sempre (resta solo per DspSelfTest)
 
         String statusText() const
         {
-            if (! isAvailable()) return "Motori di riduzione del rumore non inclusi in questa versione: l'audio passa invariato.";
             String s;
             const int m = mode->getIndex();
             if (m == 0 && ! hasDeepFilter()) s << "DeepFilterNet non disponibile: uso un altro motore. ";
             if (m == 1 && ! hasRNNoise())    s << "RNNoise non disponibile: uso un altro motore. ";
             if (m == 2) s << "Il rumore viene misurato da solo nelle pause (servono 1-2 secondi). ";
             if (autoLinked.load()) s << "L e R identici: elaborati una volta sola (meta' CPU). ";
-            s << "Latenza " << String (getLatencySamples() * 1000.0 / jmax (1.0, sampleRate), 1) << " ms. "
+            s << "Latenza " << String (getLatencySamples() * 1000.0 / jmax (1.0, uiSampleRate.load()), 1) << " ms. "
               << "Funziona a 48 kHz: a frequenze diverse l'audio viene convertito.";
             return s;
         }
@@ -378,9 +432,10 @@ namespace AuditionFx
         void prepareToPlay (double sr, int) override
         {
             sampleRate = sr;
+            uiSampleRate = sr;
             quietSamples = 0;
             frozen = false;
-            gateEnv = 0.0f; gateDb = 0.0f; floorDb = -90.0f; subMinDb = 200.0f; floorCount = floorIndex = 0;
+            gateEnv = 0.0f; gateDb = 0.0f; gateGain = 1.0f; floorDb = -90.0f; subMinDb = 200.0f; floorCount = floorIndex = 0;
             std::fill (std::begin (floorHist), std::end (floorHist), -90.0f);
             lastPost = ! postFilter->get();   // riapplica al primo blocco
             // si crea solo il motore scelto, e il secondo canale solo in stereo (thread dei messaggi, mai nel thread audio):
@@ -398,7 +453,7 @@ namespace AuditionFx
             static std::atomic<int> instanceCounter { 0 };
             const int base = instanceCounter++;
             for (int c = 0; c < 2; ++c)
-                ch[c].prepare (sr, prime, 0, exact ? ((base * 2 + c) % 3) * 160 : 0);
+                ch[c].prepare (sr, prime, exact ? ((base * 2 + c) % 3) * 160 : 0);
             primeSamples = prime;
             linked = false; fadeLeft = fadeTotal = 0; monoRun = 0;
             updateLatency();
@@ -409,7 +464,11 @@ namespace AuditionFx
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
-            if (! isAvailable() || n == 0) return;
+            if (n == 0) return;
+            // NaN/Inf in ingresso (plugin o driver difettosi) rovinerebbero per sempre lo stato dei motori: a zero
+            for (int c = 0; c < nc; ++c)
+                for (auto* x = b.getWritePointer (c), *end = x + n; x != end; ++x)
+                    if (! std::isfinite (*x)) *x = 0.0f;
             const float lim = limitFor (intensity->getIndex());
             if (lim != lastLimit)
             {
@@ -418,14 +477,13 @@ namespace AuditionFx
             }
             const int m = mode->getIndex();
             const bool mono = channels->getIndex() == 1 || nc < 2;
-            // stereo con L e R identici (microfono duplicato): l'editor suggerisce "Mono" (meta' CPU e memoria)
+            // stereo con L e R identici (microfono duplicato): dopo 1 s si elabora una volta sola (vedi wantLinked)
             if (! mono && nc == 2)
             {
                 const bool same = std::memcmp (b.getReadPointer (0), b.getReadPointer (1), sizeof (float) * (size_t) n) == 0;
                 monoRun = same ? jmin (monoRun + n, 1 << 30) : 0;
-                looksMono = monoRun > (int) (2.0 * sampleRate);
             }
-            else { monoRun = 0; looksMono = false; }
+            else monoRun = 0;
             // motore cambiato (o passaggio a stereo) e non ancora creato: lo crea il thread dei messaggi
             wantStereo = ! mono;   // la stessa decisione usata qui sotto per elaborare L e R separati
             if (needsEngine (m, ! mono) || m != latencyMode.load()) triggerAsyncUpdate();
@@ -531,7 +589,7 @@ namespace AuditionFx
         void flushPendingForTest() { handleUpdateNowIfNeeded(); }
         ~NoiseReduction() override { cancelPendingUpdate(); }
 
-        static bool canCreate (int e) { return e == 2 || (e == 0 && hasDeepFilter()) || (e == 1 && hasRNNoise()); }
+        static bool canCreate (int e) { return DenoiseChannel::canCreate (e); }
 
         /** Quanti motori esistono (per i test). */
         int numEnginesCreated() const
@@ -615,29 +673,37 @@ namespace AuditionFx
         std::atomic<bool> autoLinked { false };
 
         int quietSamples = 0, monoRun = 0;
-        std::atomic<bool> looksMono { false }, wantStereo { true };
+        std::atomic<bool> wantStereo { true };
         bool frozen = false, lastPost = false;
         // "silenzio tra le parole": espansore sul segnale gia' pulito, rispetto al suo fondo di rumore residuo
-        float gateEnv = 0.0f, gateDb = 0.0f, floorDb = -90.0f, subMinDb = 200.0f;
+        float gateEnv = 0.0f, gateDb = 0.0f, gateGain = 1.0f, floorDb = -90.0f, subMinDb = 200.0f;
         float floorHist[6] { -90.0f, -90.0f, -90.0f, -90.0f, -90.0f, -90.0f };
         int floorCount = 0, floorIndex = 0;
 
         void applyGate (AudioBuffer<float>& b, int nc, int n)
         {
             const float depth = gate->get() * 0.3f;   // 100% = fino a -30 dB
-            if (depth < 0.1f) { gateDb = 0.0f; return; }
+            if (depth < 0.1f) { gateDb = 0.0f; gateGain = 1.0f; return; }
             const float atk = (float) coef (1.0, sampleRate), rel = (float) coef (60.0, sampleRate);
             const float open = (float) coef (2.0, sampleRate), close = (float) coef (120.0, sampleRate);
             const int sub = (int) (0.5 * sampleRate);
-            for (int i = 0; i < n; ++i)
+            // inviluppo campione per campione; dB e guadagno ogni 16 campioni, guadagno interpolato in mezzo
+            for (int i = 0; i < n;)
             {
-                float lvl = 0.0f;
-                for (int c = 0; c < nc; ++c) lvl = jmax (lvl, std::abs (b.getSample (c, i)));
-                gateEnv = lvl + (lvl > gateEnv ? atk : rel) * (gateEnv - lvl);
+                const int len = jmin (16, n - i, jmax (1, sub - floorCount));   // si spezza al cambio di finestra del fondo
+                float envMin = 1.0e30f;
+                for (int k = i; k < i + len; ++k)
+                {
+                    float lvl = 0.0f;
+                    for (int c = 0; c < nc; ++c) lvl = jmax (lvl, std::abs (b.getSample (c, k)));
+                    gateEnv = lvl + (lvl > gateEnv ? atk : rel) * (gateEnv - lvl);
+                    envMin = jmin (envMin, gateEnv);
+                }
                 const float envDb = 20.0f * std::log10 (gateEnv + 1.0e-9f);
                 // fondo = minimo degli ultimi 3 secondi (6 finestre da 0,5 s)
-                subMinDb = jmin (subMinDb, envDb);
-                if (++floorCount >= sub)
+                subMinDb = jmin (subMinDb, 20.0f * std::log10 (envMin + 1.0e-9f));
+                floorCount += len;
+                if (floorCount >= sub)
                 {
                     floorCount = 0;
                     floorHist[floorIndex] = subMinDb;
@@ -648,13 +714,20 @@ namespace AuditionFx
                 const float fl = jmin (floorDb, subMinDb);
                 const float openAmt = jlimit (0.0f, 1.0f, (envDb - (fl + 8.0f)) / 10.0f);   // voce: almeno 8-18 dB sopra il fondo
                 const float target = -(1.0f - openAmt) * depth;
-                gateDb = target + (target > gateDb ? open : close) * (gateDb - target);
-                const float g = (float) fromDb (gateDb);
-                for (int c = 0; c < nc; ++c) b.setSample (c, i, b.getSample (c, i) * g);
+                gateDb = target + std::pow (target > gateDb ? open : close, (float) len) * (gateDb - target);   // len passi in uno
+                const float g1 = (float) fromDb (gateDb), dg = (g1 - gateGain) / (float) len;
+                for (int c = 0; c < nc; ++c)
+                {
+                    auto* x = b.getWritePointer (c, i);
+                    for (int k = 0; k < len; ++k) x[k] *= gateGain + dg * (float) (k + 1);
+                }
+                gateGain = g1;
+                i += len;
             }
         }
         DenoiseChannel ch[2];
         double sampleRate = 48000.0;
+        std::atomic<double> uiSampleRate { 48000.0 };   // copia letta da statusText() (thread dei messaggi)
         float lastLimit = -1.0f, reduction = 0.0f;
     };
 }

@@ -11,6 +11,8 @@ namespace AuditionFx
         Biquad c;
         double s1[2] {}, s2[2] {};
         void reset() { s1[0] = s1[1] = s2[0] = s2[1] = 0.0; }
+        /** Da chiamare una volta per blocco: se uno stato non e' finito (NaN/inf) lo azzera. */
+        void sanitize() { if (! std::isfinite (s1[0]) || ! std::isfinite (s1[1]) || ! std::isfinite (s2[0]) || ! std::isfinite (s2[1])) reset(); }
         inline float process (float x, int ch)
         {
             const double y = c.b0 * x + s1[ch];
@@ -31,6 +33,7 @@ namespace AuditionFx
             for (auto& b : hp) b.c = Biquad::pass2 (sr, f, q, true);
         }
         void reset() { for (auto& b : lp) b.reset(); for (auto& b : hp) b.reset(); }
+        void sanitize() { for (auto& b : lp) b.sanitize(); for (auto& b : hp) b.sanitize(); }
         inline void split (float x, int ch, float& low, float& high)
         {
             low  = lp[1].process (lp[0].process (x, ch), ch);
@@ -44,6 +47,7 @@ namespace AuditionFx
         LR4 x;
         void set (double sr, double f) { x.set (sr, f); }
         void reset() { x.reset(); }
+        void sanitize() { x.sanitize(); }
         inline float process (float in, int ch) { float l, h; x.split (in, ch, l, h); return l + h; }
     };
 
@@ -61,19 +65,31 @@ namespace AuditionFx
             outGain  = addFloat ("gain", "Guadagno di output", -12.0f, 12.0f, 0.0f, "dB", 1);
         }
 
-        void prepareToPlay (double sr, int) override { sampleRate = sr; hp.reset(); lastFreq = -1.0f; corr = 0.0; }
+        void prepareToPlay (double sr, int) override
+        {
+            sampleRate = sr; hp.reset(); lastFreq = -1.0f; corr = 0.0;
+            curW = width->get() * 0.01f; curG = (float) fromDb (outGain->get());
+        }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
-            if (b.getNumChannels() < 2) return;
             const int n = b.getNumSamples();
+            const float w = width->get() * 0.01f, g = (float) fromDb (outGain->get());
+            if (b.getNumChannels() < 2)
+            {
+                // mono: niente da allargare, ma il guadagno di output vale comunque
+                if (b.getNumChannels() == 1) b.applyGainRamp (0, 0, n, curG, g);
+                curW = w; curG = g;
+                return;
+            }
             if (bassFreq->get() != lastFreq)
             {
                 lastFreq = bassFreq->get();
                 hp.c = Biquad::pass2 (sampleRate, lastFreq, 0.7071, true);
             }
-            const float w = width->get() * 0.01f, g = (float) fromDb (outGain->get());
             const bool mono = bassMono->get();
+            // larghezza e guadagno sfumati lungo il blocco: niente scalini quando si muovono i controlli
+            const float dw = n > 0 ? (w - curW) / (float) n : 0.0f, dg = n > 0 ? (g - curG) / (float) n : 0.0f;
             auto* L = b.getWritePointer (0);
             auto* R = b.getWritePointer (1);
             double sLR = 0.0, sLL = 0.0, sRR = 0.0;
@@ -82,15 +98,18 @@ namespace AuditionFx
                 const float m = 0.5f * (L[i] + R[i]);
                 float s = 0.5f * (L[i] - R[i]);
                 if (mono) s = hp.process (s, 0);   // sotto la frequenza scelta resta solo il centro
-                s *= w;
-                L[i] = (m + s) * g;
-                R[i] = (m - s) * g;
+                const float wi = curW + dw * (float) (i + 1), gi = curG + dg * (float) (i + 1);
+                s *= wi;
+                L[i] = (m + s) * gi;
+                R[i] = (m - s) * gi;
                 sLR += (double) L[i] * R[i]; sLL += (double) L[i] * L[i]; sRR += (double) R[i] * R[i];
             }
             // correlazione L/R per il misuratore (+1 mono, 0 molto largo, <0 fase invertita)
             const double den = std::sqrt (sLL * sRR);
             if (den > 1.0e-9) corr = 0.8 * corr + 0.2 * (sLR / den);
             meterA = (float) corr;
+            curW = w; curG = g;
+            hp.sanitize();
         }
 
         bool readAudition (const XmlElement&) override { return false; }
@@ -103,7 +122,7 @@ namespace AuditionFx
     private:
         double sampleRate = 48000.0, corr = 0.0;
         StereoBiquad hp;
-        float lastFreq = -1.0f;
+        float lastFreq = -1.0f, curW = 1.3f, curG = 1.0f;
     };
 
     //==============================================================================
@@ -124,7 +143,7 @@ namespace AuditionFx
             {
                 const String id (k), nm (names[k]);
                 band[k].threshold = addFloat ("thr" + id, nm + " soglia", -60.0f, 0.0f, thrDef[k], "dB", 1);
-                band[k].ratio     = addFloat ("ratio" + id, nm + " rapporto", 1.0f, 20.0f, 3.0f, "x:1", 1, 4.0f);
+                band[k].ratio     = addFloat ("ratio" + id, nm + " rapporto", 1.0f, 20.0f, 3.0f, ":1", 1, 4.0f);
                 band[k].attack    = addFloat ("att" + id, nm + " attacco", 0.1f, 200.0f, k == 0 ? 20.0f : 5.0f, "ms", 1, 20.0f);
                 band[k].release   = addFloat ("rel" + id, nm + " rilascio", 10.0f, 2000.0f, k == 0 ? 250.0f : 120.0f, "ms", 0, 200.0f);
                 band[k].gain      = addFloat ("gain" + id, nm + " guadagno", -18.0f, 18.0f, 0.0f, "dB", 1);
@@ -133,6 +152,7 @@ namespace AuditionFx
             outGain = addFloat ("out", "Guadagno di output", -18.0f, 18.0f, 0.0f, "dB", 1);
             knee = addFloat ("knee", "Ginocchio (knee)", 0.0f, 24.0f, 6.0f, "dB", 1);
             lookahead = addFloat ("lookahead", "Look-ahead", 0.0f, 10.0f, 0.0f, "ms", 1);
+            latency.watch (lookahead);
         }
 
         /** Curva del compressore con ginocchio morbido: riduzione (dB, <= 0) per un livello "over" dB sopra la soglia. */
@@ -157,6 +177,7 @@ namespace AuditionFx
             x1.reset(); x2.reset(); ap.reset();
             lastLow = lastHigh = -1.0f;
             for (auto& b : band) b.gr = 0.0;
+            latency.update();   // latenza corretta gia' prima del primo blocco
         }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
@@ -185,8 +206,16 @@ namespace AuditionFx
             const float out = (float) fromDb (outGain->get());
             const double kneeDb = knee->get();
             // look-ahead: le bande escono in ritardo di L campioni, il rilevatore guarda il segnale "in anticipo"
-            const int L = jlimit (0, delaySize - 1, (int) std::round (lookahead->get() * 0.001 * sampleRate));
-            if (L != lastLookahead) { lastLookahead = L; setLatencySamples (L); }
+            // la latenza la dichiara il thread dei messaggi (LatencyFollower): qui si legge soltanto
+            if (lookaheadFromParams() != latency.get()) latency.requestUpdate();
+            const int L = jlimit (0, delaySize - 1, latency.get());
+            if (L != lastLookahead)
+            {
+                // look-ahead cambiato: le linee di ritardo ripartono vuote (niente audio vecchio)
+                lastLookahead = L;
+                for (auto& line : delayLine) std::fill (line.begin(), line.end(), 0.0f);
+                delayPos = 0;
+            }
             float minGr[numBands] = { 0, 0, 0 };
             float* ch[2] = { b.getWritePointer (0), b.getWritePointer (nc > 1 ? 1 : 0) };
 
@@ -230,6 +259,9 @@ namespace AuditionFx
                     ch[c][i] = (s[0][c] * g[0] + s[1][c] * g[1] + s[2][c] * g[2]) * out;
             }
             meterA = minGr[0]; meterB = minGr[1]; meterC = minGr[2];
+            // protezione: stati non finiti (NaN/inf) azzerati una volta per blocco
+            x1.sanitize(); x2.sanitize(); ap.sanitize();
+            for (auto& bd : band) if (! std::isfinite (bd.gr)) bd.gr = 0.0;
         }
 
         bool readAudition (const XmlElement&) override { return false; }
@@ -251,6 +283,12 @@ namespace AuditionFx
         LR4 x1, x2;
         LR4AllPass ap;
         float lastLow = -1.0f, lastHigh = -1.0f;
+
+        int lookaheadFromParams() const
+        {
+            return jlimit (0, jmax (0, delaySize - 1), (int) std::round (lookahead->get() * 0.001 * sampleRate));
+        }
+        LatencyFollower latency { *this, [this] { return lookaheadFromParams(); }, 0 };
     };
 
     //==============================================================================
@@ -364,6 +402,9 @@ namespace AuditionFx
             }
             meterA = minGr;
             meterB = act;   // quanto si e' sopra la soglia (dB), per l'indicatore dell'editor
+            // protezione: stati non finiti (NaN/inf) azzerati una volta per blocco
+            detBand.sanitize(); detBand2.sanitize(); detLow.sanitize(); detLow2.sanitize();
+            if (! std::isfinite (eBand) || ! std::isfinite (eRest) || ! std::isfinite (gr)) eBand = eRest = gr = 0.0;
         }
 
         bool readAudition (const XmlElement&) override { return false; }

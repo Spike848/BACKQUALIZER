@@ -10,7 +10,9 @@ void bqSetDarkTitleBar (void* handle)
     auto hwnd = (HWND) handle;
     if (hwnd == nullptr) return;
     const BOOL dark = TRUE;
-    DwmSetWindowAttribute (hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof (dark));
+    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 2004+ / 11); su Windows 10 1809-1909 lo stesso attributo era il 19
+    if (FAILED (DwmSetWindowAttribute (hwnd, 20, &dark, sizeof (dark))))
+        DwmSetWindowAttribute (hwnd, 19, &dark, sizeof (dark));
     // Windows 11: colori esatti (sulle versioni vecchie queste due chiamate falliscono e resta il tema scuro)
     const COLORREF caption = RGB (0, 0, 0), text = RGB (255, 255, 255), border = RGB (40, 40, 40);
     DwmSetWindowAttribute (hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof (caption));

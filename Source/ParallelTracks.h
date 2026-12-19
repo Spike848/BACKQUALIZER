@@ -1,6 +1,8 @@
 #pragma once
 #include <JuceHeader.h>
+#include <array>
 #include <atomic>
+#include <thread>
 #include <immintrin.h>
 
 /** Elaborazione delle tracce su piu' core.
@@ -10,14 +12,20 @@
     il risultato e' identico, bit per bit, all'elaborazione su un solo core).
 
     Biglietto (64 bit): parte alta = numero di lavori del blocco, parte bassa = prossimo indice.
-    Un thread in ritardo dal blocco precedente legge numero e indice nello stesso istante, quindi
-    non puo' mai prendere un lavoro che non esiste o che e' gia' stato fatto. */
+    Ogni lavoro ha poi un "posto" (claims) che si prenota con un confronto-e-scambio legato al numero
+    del blocco (generation): un thread in ritardo dal blocco precedente non puo' prendere un lavoro
+    del blocco nuovo per sbaglio, e il thread audio puo' eseguire lui un lavoro assegnato a un thread
+    di supporto che non e' ancora partito (es. sospeso dal sistema). */
 class ParallelTracks
 {
 public:
     using JobFn = void (*) (void* context, int jobIndex);
+    static constexpr int maxJobs = 512;   // oltre: tutto sul thread audio
 
-    ParallelTracks() = default;
+    ParallelTracks()
+    {
+        for (auto& c : claims) c.store (1, std::memory_order_relaxed);   // "preso nel blocco 0": mai libero
+    }
     ~ParallelTracks() { stop(); }
 
     /** Message thread. numWorkers = thread di supporto (0 = tutto sul thread audio). */
@@ -42,22 +50,50 @@ public:
 
     int numWorkers() const { return (int) workers.size(); }
 
-    /** Thread audio: esegue fn (context, 0..count-1) usando anche i thread di supporto; ritorna a lavoro finito. */
-    void run (int count, JobFn fn, void* context)
+    /** Thread audio: esegue fn (context, 0..count-1) usando anche i thread di supporto; ritorna a lavoro finito.
+        Se dopo maxWaitTicks il lavoro non e' finito, il thread audio esegue lui i lavori non ancora iniziati
+        e ritorna false (il chiamante torna per qualche blocco su un solo core). Un lavoro gia' iniziato
+        da un thread di supporto va comunque atteso: sta scrivendo nella sua traccia. */
+    bool run (int count, JobFn fn, void* context, juce::int64 maxWaitTicks)
     {
-        jobFn = fn;
-        jobContext = context;
+        if (count <= 0) return true;
+        if (count > maxJobs)
+        {
+            for (int i = 0; i < count; ++i) fn (context, i);
+            return true;
+        }
+
+        const auto start = juce::Time::getHighResolutionTicks();
+        juce::uint32 g = (generation.load (std::memory_order_relaxed) + 1) & 0x7fffffffu;
+        if (g == 0) g = 1;
+
+        // tutto cio' che serve ai lavori va scritto prima di pubblicare il numero del blocco
+        jobFn.store (fn, std::memory_order_relaxed);
+        jobContext.store (context, std::memory_order_relaxed);
         done.store (0, std::memory_order_relaxed);
+        for (int i = 0; i < count; ++i) claims[(size_t) i].store (g * 2, std::memory_order_relaxed);
+        generation.store (g, std::memory_order_release);
         ticket.store ((juce::uint64) count << 32, std::memory_order_release);
+
         const int toWake = juce::jmin ((int) workers.size(), count - 1);
         for (int i = 0; i < toWake; ++i) workers[(size_t) i]->wake.signal();
         work();
+
         // attesa breve: gli altri finiscono le loro tracce (al massimo la durata di una traccia)
+        bool onTime = true, waited = false;
         for (int spins = 0; done.load (std::memory_order_acquire) < count; ++spins)
         {
-            if (spins < 2000) _mm_pause();
-            else std::this_thread::yield();
+            if (spins < 2000) { _mm_pause(); continue; }
+            if (! waited && juce::Time::getHighResolutionTicks() - start > maxWaitTicks)
+            {
+                // lavori presi da un thread di supporto ma non ancora iniziati: li fa il thread audio.
+                // Solo se ne trova almeno uno il supporto era davvero fermo (un semplice sovraccarico non conta).
+                for (int i = 0; i < count; ++i) if (runIfFree (g, i)) onTime = false;
+                waited = true;
+            }
+            std::this_thread::yield();
         }
+        return onTime;
     }
 
 private:
@@ -68,9 +104,21 @@ private:
             const auto v = ticket.fetch_add (1, std::memory_order_acq_rel);
             const int index = (int) (v & 0xffffffffu), count = (int) (v >> 32);
             if (index >= count) return;
-            jobFn (jobContext, index);
-            done.fetch_add (1, std::memory_order_release);
+            // letto dopo il biglietto: un biglietto vecchio con un blocco nuovo trova il posto gia' occupato o fuori dal blocco
+            runIfFree (generation.load (std::memory_order_acquire), index);
         }
+    }
+
+    /** Esegue il lavoro se e' ancora libero nel blocco g (al massimo una volta per blocco). */
+    bool runIfFree (juce::uint32 g, int index)
+    {
+        if (index < 0 || index >= maxJobs) return false;
+        auto expected = g * 2;
+        if (! claims[(size_t) index].compare_exchange_strong (expected, g * 2 + 1, std::memory_order_acq_rel))
+            return false;
+        jobFn.load (std::memory_order_relaxed) (jobContext.load (std::memory_order_relaxed), index);
+        done.fetch_add (1, std::memory_order_release);
+        return true;
     }
 
     struct Worker : juce::Thread
@@ -92,7 +140,9 @@ private:
 
     std::vector<std::unique_ptr<Worker>> workers;
     std::atomic<juce::uint64> ticket { 0 };
+    std::atomic<juce::uint32> generation { 0 };
+    std::array<std::atomic<juce::uint32>, maxJobs> claims;   // g*2 = libero nel blocco g, g*2+1 = preso
     std::atomic<int> done { 0 };
-    JobFn jobFn = nullptr;
-    void* jobContext = nullptr;
+    std::atomic<JobFn> jobFn { nullptr };
+    std::atomic<void*> jobContext { nullptr };
 };

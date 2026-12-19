@@ -261,7 +261,7 @@ namespace AuditionFx
             g.drawText ("Intensita':", levelLabel, Justification::centredRight);
             g.drawText ("Canali:", chLabel, Justification::centredRight);
             drawGrMeter (g, meter, p.meterA.load(), 40.0f);
-            g.setColour (p.isAvailable() ? Palette::textDim : Palette::fireYellow);
+            g.setColour (Palette::textDim);
             g.setFont (FontOptions (12.0f));
             g.drawFittedText (p.statusText(), info, Justification::topLeft, 3);
         }

@@ -38,6 +38,7 @@ public:
 
         trackLabel.setText ("Traccia:", dontSendNotification);
         addAndMakeVisible (trackLabel);
+        trackBox.beforePopup = [this] { refreshTracks(); };   // nomi e tracce sempre aggiornati all'apertura del menu
         addAndMakeVisible (trackBox);
         replaceToggle.setToggleState (true, dontSendNotification);
         replaceToggle.setTooltip ("Se la traccia ha gia' un Equalizer APO, sostituisce il suo set invece di aggiungerne un altro");
@@ -51,21 +52,31 @@ public:
         // cartella predefinita: quella usata l'ultima volta, altrimenti quella di Equalizer APO
         File def (props != nullptr ? props->getValue ("apoFolder") : String());
         if (! def.isDirectory()) def = File ("C:\\Program Files\\EqualizerAPO\\config");
-        if (! def.isDirectory()) def = File::getSpecialLocation (File::userDocumentsDirectory);
+        if (! def.isDirectory()) def = File::getSpecialLocation (File::userDocumentsDirectory);   // scansionata senza sottocartelle (vedi scan)
         folder = def;
         refreshTracks();
         scan();
         setSize (980, 640);
     }
 
+    /** Ricostruisce l'elenco delle tracce; la selezione resta sulla stessa traccia (per puntatore) se esiste ancora. */
     void refreshTracks()
     {
+        const int old = trackBox.getSelectedId() - 1;
+        const Track* keep = juce::isPositiveAndBelow (old, (int) tracks.size()) ? tracks[(size_t) old] : nullptr;   // solo confronto, mai dereferenziato
         trackBox.clear (juce::dontSendNotification);
         tracks.clear();
-        for (auto& t : owner.getEngine().getTracks()) { tracks.push_back (t.get()); trackBox.addItem (t->name, (int) tracks.size()); }
+        int sel = 1;
+        for (auto& t : owner.getEngine().getTracks())
+        {
+            tracks.push_back (t.get());
+            trackBox.addItem (t->name, (int) tracks.size());
+            if (t.get() == keep) sel = (int) tracks.size();
+        }
         tracks.push_back (&owner.getEngine().getMaster());
         trackBox.addItem ("Master", (int) tracks.size());
-        trackBox.setSelectedId (1, juce::dontSendNotification);
+        if (tracks.back() == keep) sel = (int) tracks.size();
+        trackBox.setSelectedId (sel, juce::dontSendNotification);
     }
 
     void paint (juce::Graphics& g) override
@@ -136,14 +147,22 @@ public:
     }
     void filesDropped (const juce::StringArray& dropped, int, int) override
     {
+        // tutti gli elementi: la prima cartella diventa quella attiva, i .txt delle altre e i file si aggiungono
+        bool folderSet = false;
+        juce::File last;
         for (auto& f : dropped)
         {
             juce::File file (f);
-            if (file.isDirectory()) { setFolder (file); return; }
-            if (file.hasFileExtension ("txt")) extraFiles.addIfNotAlreadyThere (file);
+            if (file.isDirectory())
+            {
+                if (! folderSet) { setFolder (file, false); folderSet = true; continue; }
+                for (auto& e : juce::RangedDirectoryIterator (file, false, "*.txt", juce::File::findFiles))
+                    extraFiles.addIfNotAlreadyThere (e.getFile());
+            }
+            else if (file.hasFileExtension ("txt")) { extraFiles.addIfNotAlreadyThere (file); last = file; }
         }
         scan();
-        if (! extraFiles.isEmpty()) select (extraFiles.getLast());
+        if (last != juce::File()) select (last);
     }
 
 private:
@@ -163,6 +182,14 @@ private:
     {
         if (! juce::isPositiveAndBelow (row, files.size())) return;
         current = files[row];
+        if (current.getSize() > maxPreviewBytes)   // un set di Equalizer APO e' di pochi KB: niente anteprima di file enormi
+        {
+            preview.setText ({}, false);
+            program.reset();
+            info.setText ("File troppo grande per l'anteprima (" + juce::File::descriptionOfSizeInBytes (current.getSize()) + ")", juce::dontSendNotification);
+            repaint();
+            return;
+        }
         auto text = current.loadFileAsString();
         preview.setText (text, false);
         program = AuditionFx::parseApo (text, 48000.0, current.getParentDirectory());
@@ -176,19 +203,32 @@ private:
     }
     void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override { doImport(); }
 
-    void setFolder (const juce::File& f)
+    void setFolder (const juce::File& f, bool rescan = true)
     {
         folder = f;
         if (props != nullptr) props->setValue ("apoFolder", f.getFullPathName());
-        scan();
+        if (rescan) scan();
+    }
+
+    /** Aggiunge i .txt di dir e delle sottocartelle fino a depth livelli (con un tetto al numero di file). */
+    void scanDir (const juce::File& dir, int depth)
+    {
+        for (auto& e : juce::RangedDirectoryIterator (dir, false, "*", juce::File::findFilesAndDirectories))
+        {
+            if (files.size() >= maxScanFiles) return;
+            const auto f = e.getFile();
+            if (e.isDirectory()) { if (depth > 0 && ! e.isHidden()) scanDir (f, depth - 1); }
+            else if (f.hasFileExtension ("txt")) files.add (f);
+        }
     }
 
     void scan()
     {
         files.clear();
+        // Documenti (ripiego quando manca Equalizer APO): solo la cartella stessa, niente sottocartelle
+        const bool isDocuments = folder == juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
         if (folder.isDirectory())
-            for (auto& e : juce::RangedDirectoryIterator (folder, true, "*.txt", juce::File::findFiles))
-                files.add (e.getFile());
+            scanDir (folder, isDocuments ? 0 : maxScanDepth);
         for (auto& f : extraFiles) files.addIfNotAlreadyThere (f);
         FileSorter sorter;
         files.sort (sorter);
@@ -227,10 +267,21 @@ private:
         const int ti = trackBox.getSelectedId() - 1;
         if (! current.existsAsFile() || ! juce::isPositiveAndBelow (ti, (int) tracks.size())) return;
         auto* t = tracks[(size_t) ti];
-        if (! owner.trackExists (t) && ! t->isMaster) { refreshTracks(); return; }
+        // la traccia puo' essere stata eliminata: si controlla il puntatore prima di usarlo
+        if (t != &owner.getEngine().getMaster() && ! owner.trackExists (t)) { refreshTracks(); info.setText ("La traccia scelta non esiste piu': scegline un'altra", juce::dontSendNotification); return; }
         owner.importApoFile (*t, current, replaceToggle.getToggleState());
         info.setText ("Importato \"" + current.getFileName() + "\" in " + (t->isMaster ? juce::String ("Master") : t->name), juce::dontSendNotification);
     }
+
+    /** ComboBox che avvisa prima di aprire il menu (per aggiornare l'elenco delle tracce). */
+    struct TrackBox : juce::ComboBox
+    {
+        std::function<void()> beforePopup;
+        void showPopup() override { if (beforePopup) beforePopup(); juce::ComboBox::showPopup(); }
+    };
+
+    static constexpr juce::int64 maxPreviewBytes = 1024 * 1024;
+    static constexpr int maxScanDepth = 3, maxScanFiles = 5000;
 
     struct FileSorter { static int compareElements (const juce::File& a, const juce::File& b) { return a.getFullPathName().compareNatural (b.getFullPathName()); } };
 
@@ -240,7 +291,7 @@ private:
     juce::TextButton folderBtn { "Scegli cartella..." }, addBtn { "Aggiungi file..." }, refreshBtn { "Aggiorna" }, importBtn { "Importa nella traccia" };
     juce::ListBox list;
     juce::TextEditor preview;
-    juce::ComboBox trackBox;
+    TrackBox trackBox;
     juce::ToggleButton replaceToggle { "Sostituisci l'Equalizer APO gia' presente" };
     juce::File folder, current;
     juce::Array<juce::File> files, extraFiles;

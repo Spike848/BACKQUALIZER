@@ -365,6 +365,7 @@ namespace AuditionFx
             qBtn.onClick = [this] { if (qBtn.getToggleState()) *p.constQ = true; };
             wBtn.onClick = [this] { if (wBtn.getToggleState()) *p.constQ = false; };
             quiet = &toggle (*e.ultraQuiet, "Ultrasilenzioso");
+            quiet->setTooltip ("Solo per compatibilita' con Adobe Audition: viene salvato nell'esportazione verso Audition, non cambia il suono qui");
             r30.setRadioGroupId (92); r96.setRadioGroupId (92);
             for (auto* b : { &r30, &r96 }) { b->setColour (ToggleButton::tickColourId, Palette::text); addAndMakeVisible (b); }
             r30.onClick = [this] { if (r30.getToggleState()) *p.range30 = true; };
@@ -520,10 +521,11 @@ namespace AuditionFx
 
         void repaintChanged() override
         {
-            // il grafico dipende solo dai parametri e dallo stato dei pulsanti di banda (che seguono i parametri in modo asincrono)
+            // il grafico dipende dai parametri, dallo stato dei pulsanti di banda (che seguono i parametri in modo asincrono) e dalla frequenza
             timerSnap.clear();
             for (auto* prm : p.getParameters()) timerSnap.push_back (prm->getValue());
             for (auto& c : columns) timerSnap.push_back (c.on->getToggleState() ? 1.0f : 0.0f);
+            timerSnap.push_back ((float) p.getSampleRateForUi());   // cambio di frequenza della scheda: la curva cambia
             if (timerSnap == lastTimerSnap) return;
             std::swap (timerSnap, lastTimerSnap);
             // grafico + punti (quadrati 7x7) + etichette, che possono salire fino a ~54 px sopra il grafico
@@ -665,10 +667,12 @@ namespace AuditionFx
             for (int c = 0; c < 2; ++c) { resp[c].clear(); paths[c].clear(); }
             if (program == nullptr) return true;
             const auto gr = area.toFloat();
+            const double sr = program->sampleRate > 0.0 ? program->sampleRate : 48000.0;   // frequenza con cui sono stati progettati i filtri
             for (float x = gr.getX(); x <= gr.getRight(); x += 2.0f)
             {
                 const double f = std::pow (10.0, jmap ((double) x, (double) gr.getX(), (double) gr.getRight(), std::log10 (20.0), std::log10 (20000.0)));
-                const std::complex<double> z1 = std::polar (1.0, -(MathConstants<double>::twoPi * f / 48000.0)), z2 = z1 * z1;   // una volta per frequenza
+                const double w = MathConstants<double>::twoPi * jmin (f, sr * 0.499) / sr;
+                const std::complex<double> z1 = std::polar (1.0, -w), z2 = z1 * z1;   // una volta per frequenza
                 for (int c = 0; c < 2; ++c)
                 {
                     std::complex<double> h (1.0, 0.0);
@@ -729,7 +733,10 @@ namespace AuditionFx
             text.setFont (FontOptions (Font::getDefaultMonospacedFontName(), 13.0f, Font::plain));
             text.setColour (TextEditor::backgroundColourId, Colour (0xff070405));
             text.setColour (TextEditor::textColourId, Palette::text);
-            text.setText (p.getConfig(), false);
+            shownConfig = p.getConfig();
+            knownProg = p.getProgram();
+            text.setText (shownConfig, false);
+            text.onTextChange = [this] { userEdited = text.getText() != shownConfig; };
             addAndMakeVisible (text);
             for (auto* b : { &importBtn, &applyBtn, &exportBtn }) addAndMakeVisible (b);
             importBtn.onClick = [this]
@@ -740,19 +747,48 @@ namespace AuditionFx
                 {
                     auto f = fc.getResult();
                     if (f == File()) return;
-                    showResult (p.importFile (f));
-                    text.setText (p.getConfig(), false);
+                    p.importFile (f);
+                    loadTextFromEffect();
                 });
             };
-            applyBtn.onClick = [this] { showResult (p.setConfig (text.getText())); };
+            applyBtn.onClick = [this]
+            {
+                if (! externalPending) { applyText(); return; }
+                // la configurazione e' cambiata da fuori mentre il testo era modificato: non sovrascrivere in silenzio
+                AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
+                                                           .withTitle ("Equalizer APO")
+                                                           .withMessage ("La configurazione e' stata cambiata da fuori (import o preset) mentre modificavi il testo.\n"
+                                                                         "Applicare comunque il testo dell'editor?")
+                                                           .withButton ("Applica il mio testo", 1)
+                                                           .withButton ("Carica quella nuova", 2)
+                                                           .withButton ("Annulla", 0),
+                    [safe = Component::SafePointer<ApoEditor> (this)] (int r)
+                    {
+                        if (safe == nullptr || r == 0) return;
+                        if (r == 1) safe->applyText();
+                        else        safe->loadTextFromEffect();
+                    });
+            };
             exportBtn.onClick = [this]
             {
                 chooser = std::make_unique<FileChooser> ("Esporta configurazione Equalizer APO", File::getSpecialLocation (File::userDocumentsDirectory), "*.txt");
-                chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting | FileBrowserComponent::canSelectFiles,
-                                      [this] (const FileChooser& fc)
+                chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles, [this] (const FileChooser& fc)
                 {
-                    auto f = fc.getResult();
-                    if (f != File()) f.withFileExtension ("txt").replaceWithText (p.getConfig());
+                    if (fc.getResult() == File()) return;
+                    const auto f = fc.getResult().withFileExtension ("txt");   // estensione prima del controllo di sovrascrittura
+                    auto write = [safe = Component::SafePointer<ApoEditor> (this), f]
+                    {
+                        if (safe == nullptr) return;
+                        if (! f.replaceWithText (safe->p.getConfig()))
+                            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Esporta", "Impossibile scrivere il file:\n" + f.getFullPathName());
+                    };
+                    if (! f.existsAsFile()) { write(); return; }
+                    AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
+                                                               .withTitle ("Esporta")
+                                                               .withMessage ("Il file " + f.getFileName() + " esiste gia'. Sostituirlo?")
+                                                               .withButton ("Sostituisci", 1)
+                                                               .withButton ("Annulla", 0),
+                                            [write] (int r) { if (r == 1) write(); });
                 });
             };
             info.setColour (Label::textColourId, Palette::textDim);
@@ -827,7 +863,36 @@ namespace AuditionFx
             repaint (area.getIntersection (getLocalBounds()));
         }
 
+        void refresh() override
+        {
+            // configurazione cambiata da fuori (pannello di import, preset, annulla)? Il programma cambia con lei
+            auto prog = p.getProgram();
+            if (prog == knownProg) return;
+            knownProg = prog;
+            if (p.getConfig() == shownConfig) return;   // stesso testo (es. solo cambio di frequenza)
+            if (! userEdited) { loadTextFromEffect(); return; }
+            externalPending = true;
+            info.setText ("Attenzione: la configurazione e' cambiata da fuori. \"Applica\" la sostituirebbe con il testo qui sotto.", dontSendNotification);
+        }
+
     private:
+        void applyText()
+        {
+            shownConfig = text.getText();
+            showResult (p.setConfig (shownConfig));
+            knownProg = p.getProgram();
+            userEdited = externalPending = false;
+        }
+
+        void loadTextFromEffect()
+        {
+            shownConfig = p.getConfig();
+            knownProg = p.getProgram();
+            text.setText (shownConfig, false);
+            userEdited = externalPending = false;
+            showResult (p.lastWarnings);
+        }
+
         void showResult (const StringArray& warnings)
         {
             auto prog = p.getProgram();
@@ -846,6 +911,9 @@ namespace AuditionFx
         Rectangle<int> graph;
         std::unique_ptr<FileChooser> chooser;
         ApoCurveCache curves;
+        String shownConfig;                               // configurazione mostrata nell'editor di testo
+        std::shared_ptr<ApoProgram> knownProg;            // programma corrispondente (cambia a ogni setConfig)
+        bool userEdited = false, externalPending = false; // testo modificato a mano / configurazione cambiata da fuori nel frattempo
         std::shared_ptr<ApoProgram> timerProg;            // stato visto dall'ultimo controllo del timer
         float timerGain = std::numeric_limits<float>::quiet_NaN();
         Rectangle<int> timerGraph, paintedCurves;          // paintedCurves: zone dove paint ha disegnato curve finora

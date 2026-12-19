@@ -1,7 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 
-/** Barra del titolo di Windows nera con testo bianco (Windows 10 2004+ / 11). */
+/** Barra del titolo di Windows nera con testo bianco (Windows 10 1809+ / 11). */
 void bqSetDarkTitleBar (void* hwnd);
 
 namespace DarkTitleBar

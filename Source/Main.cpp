@@ -16,8 +16,12 @@ class BackqualizerApp : public juce::JUCEApplication
 public:
     const juce::String getApplicationName() override    { return "BACKQUALIZER"; }
     const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
-    // le modalita' di test girano anche con il programma gia' aperto
-    bool moreThanOneInstanceAllowed() override          { return getCommandLineParameters().trimStart().startsWith ("--test-"); }
+    // le modalita' di test e gli screenshot girano anche con il programma gia' aperto
+    bool moreThanOneInstanceAllowed() override
+    {
+        const auto cl = getCommandLineParameters().trimStart();
+        return cl.startsWith ("--test-") || cl.startsWith ("--snapshot");
+    }
 
     void initialise (const juce::String& commandLine) override
     {
@@ -208,12 +212,6 @@ public:
                 for (int x = 0; x < size; ++x)
                 {
                     auto c = in.getPixelColour (x, y);
-                    float maxNeighbour = 0.0f;
-                    for (int dy = -1; dy <= 1; ++dy)
-                        for (int dx = -1; dx <= 1; ++dx)
-                            if (juce::isPositiveAndBelow (x + dx, size) && juce::isPositiveAndBelow (y + dy, size))
-                                maxNeighbour = juce::jmax (maxNeighbour, in.getPixelColour (x + dx, y + dy).getFloatAlpha());
-
                     // nitidezza (unsharp) sui colori
                     float r = 0, gg = 0, b = 0; int n = 0;
                     for (int dy = -1; dy <= 1; ++dy)
@@ -225,7 +223,6 @@ public:
                                                               juce::jlimit (0.0f, 1.0f, c.getFloatGreen() + k * (c.getFloatGreen() - gg / n)),
                                                               juce::jlimit (0.0f, 1.0f, c.getFloatBlue()  + k * (c.getFloatBlue()  - b / n)),
                                                               c.getFloatAlpha());
-                    juce::ignoreUnused (maxNeighbour);
                     o.setPixelColour (x, y, sharp);   // il disegno ha già il suo contorno: solo nitidezza
                 }
             return res;
@@ -262,7 +259,9 @@ public:
             {
                 if (r == 1) toggle();
                 if (r == 2) juce::JUCEApplication::getInstance()->systemRequestedQuit();
-                if (r == 3) Autostart::setEnabled (! Autostart::isEnabled());
+                if (r == 3 && ! Autostart::setEnabled (! Autostart::isEnabled()))
+                    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Avvio con Windows",
+                                                            "Impossibile modificare l'avvio automatico (registro di Windows non scrivibile).");
             });
         }
 
@@ -358,8 +357,9 @@ public:
                 auto& orig = at.slots[si++];
                 auto back = PresetIO::toAuditionChunk (*s->instance);
                 const bool eq = back == orig.chunk;
-                eq ? ++same_ : ++diff;
-                if (auto* fxb = dynamic_cast<AuditionFx::EffectBase*> (s->instance.get()))
+                auto* fxb = dynamic_cast<AuditionFx::EffectBase*> (s->instance.get());
+                if (fxb == nullptr) eq ? ++same_ : ++diff;   // gli effetti interni si contano una volta sola, qui sotto
+                if (fxb != nullptr)
                 {
                     juce::XmlElement c ("component");
                     fxb->writeAudition (c);
@@ -594,8 +594,11 @@ public:
             sc->onKey = [mc] (const juce::KeyPress& k) { return mc->handleShortcut (k); };
             sc->setZoom (mc->getSavedZoom());
             setContentOwned (sc, false);
-            setSize (juce::jmin (1500, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.toNearestInt().getWidth() - 40),
-                     juce::jmin (860, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.toNearestInt().getHeight() - 60));
+            // all'avvio automatico (logon, RDP) lo schermo principale puo' non esserci ancora: dimensioni di riserva
+            const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+            const auto area = display != nullptr ? display->userBounds.toNearestInt() : juce::Rectangle<int> (0, 0, 1540, 920);
+            setSize (juce::jmax (480, juce::jmin (1500, area.getWidth() - 40)),
+                     juce::jmax (260, juce::jmin (860, area.getHeight() - 60)));
             setResizable (true, false);
             setResizeLimits (480, 260, 10000, 10000);
             centreWithSize (getWidth(), getHeight());

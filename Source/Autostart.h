@@ -5,9 +5,10 @@
 namespace Autostart
 {
 inline juce::String key() { return "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\BACKQUALIZER"; }
+inline juce::File thisExe() { return juce::File::getSpecialLocation (juce::File::currentExecutableFile); }
 inline juce::String command()
 {
-    return "\"" + juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName() + "\" --tray";
+    return "\"" + thisExe().getFullPathName() + "\" --tray";
 }
 inline bool isEnabled()
 {
@@ -17,15 +18,31 @@ inline bool isEnabled()
     return false;
    #endif
 }
-inline void setEnabled (bool on)
+/** true se il registro e' stato davvero modificato. */
+inline bool setEnabled (bool on)
 {
    #if JUCE_WINDOWS
-    if (on) juce::WindowsRegistry::setValue (key(), command());
-    else    juce::WindowsRegistry::deleteValue (key());
+    if (on) return juce::WindowsRegistry::setValue (key(), command());
+    return juce::WindowsRegistry::deleteValue (key()) || ! isEnabled();
    #else
     juce::ignoreUnused (on);
+    return false;
    #endif
 }
-/** se il programma e' stato spostato, aggiorna il percorso salvato */
-inline void refreshPath() { if (isEnabled() && juce::WindowsRegistry::getValue (key()) != command()) setEnabled (true); }
+/** Se il programma e' stato spostato aggiorna il percorso salvato; un'altra copia ancora esistente non si tocca. */
+inline void refreshPath()
+{
+   #if JUCE_WINDOWS
+    if (! isEnabled()) return;
+    const auto saved = juce::WindowsRegistry::getValue (key());
+    if (saved == command()) return;
+    // exe registrato: tra virgolette, oppure tutto cio' che precede " --"
+    auto path = saved.trim();
+    path = path.startsWithChar ('"') ? path.substring (1).upToFirstOccurrenceOf ("\"", false, false)
+                                     : path.upToFirstOccurrenceOf (" --", false, false).trim();
+    const bool gone = ! juce::File::isAbsolutePath (path) || ! juce::File (path).existsAsFile();
+    if (gone || juce::File (path) == thisExe())
+        setEnabled (true);
+   #endif
+}
 }
