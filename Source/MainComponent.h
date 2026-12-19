@@ -434,8 +434,10 @@ class FxSlotButton : public juce::TextButton
 {
 public:
     std::function<void()> onLeftClick, onRightClick;
-    /** Trascinamento in verticale (riordino degli effetti): spostamento in pixel della riga. */
-    std::function<void (int)> onDragMove, onDragEnd;
+    /** Trascinamento libero (riordino e spostamento su un'altra traccia), posizioni in coordinate dello schermo.
+        Parte solo dopo 6 px: sotto quella soglia resta un clic. canDrag: false = niente trascinamento (bloccato). */
+    std::function<bool()> canDrag;
+    std::function<void (juce::Point<int>)> onDragStart, onDragMove, onDragEnd;
 
     void clicked (const juce::ModifierKeys& mods) override
     {
@@ -447,44 +449,36 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         dragging = false;
-        dragDy = 0;
-        if (auto* ref = dragReference()) startY = e.getEventRelativeTo (ref).position.y;
         juce::TextButton::mouseDown (e);
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
         juce::TextButton::mouseDrag (e);
-        auto* ref = dragReference();
-        if (onDragMove == nullptr || ref == nullptr || e.mods.isPopupMenu()) return;
-        // coordinate del contenitore fisso: la riga si sposta mentre la trascini
-        const int dy = juce::roundToInt (e.getEventRelativeTo (ref).position.y - startY);
-        if (! dragging && std::abs (dy) < 6) return;
-        dragging = true;
-        dragDy = dy;
-        setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
-        onDragMove (dy);
+        if (onDragMove == nullptr || e.mods.isPopupMenu()) return;
+        if (! dragging)
+        {
+            if (e.getDistanceFromDragStart() < 6) return;
+            if (canDrag != nullptr && ! canDrag()) return;
+            dragging = true;
+            setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+            updateMouseCursor();
+            if (onDragStart) onDragStart (e.getScreenPosition());
+        }
+        onDragMove (e.getScreenPosition());
     }
 
     void mouseUp (const juce::MouseEvent& e) override
     {
         juce::TextButton::mouseUp (e);   // con dragging attivo clicked() non fa nulla
         const bool wasDragging = dragging;
-        const int dy = dragDy;
         dragging = false;
         setMouseCursor (juce::MouseCursor::NormalCursor);
-        if (wasDragging && onDragEnd) onDragEnd (dy);
+        if (wasDragging && onDragEnd) onDragEnd (e.getScreenPosition());
     }
 
 private:
-    juce::Component* dragReference() const
-    {
-        auto* p = getParentComponent();   // FxSlotRow
-        return p != nullptr ? p->getParentComponent() : nullptr;   // TrackRow (non si muove)
-    }
     bool dragging = false;
-    int dragDy = 0;
-    float startY = 0.0f;
 };
 
 //==============================================================================
@@ -531,6 +525,10 @@ public:
     void refreshRouting();
     void rebuildFx();
     void applyLock();
+    /** Trascinamento di un effetto: posizione d'inserimento (0..numero di effetti) per il punto p (coordinate
+        della riga), calcolata dalle righe reali dell'elenco. line = linea d'inserimento; header = intestazione
+        "Effetti" da evidenziare (elenco chiuso o vuoto: si inserisce in fondo). */
+    int dropTargetAt (juce::Point<int> p, juce::Rectangle<int>& line, juce::Rectangle<int>& header) const;
     /** Larghezza di una colonna (traccia o master); "colonne strette" la riduce. */
     static inline bool narrowStrips = false;
     static int stripWidth() { return narrowStrips ? 112 : 156; }
@@ -573,6 +571,102 @@ private:
         void mouseDown (const juce::MouseEvent&) override;
         TrackRow& row;
     } selector { *this };
+};
+
+//==============================================================================
+/** Trascinamento di un effetto: copia semitrasparente del nome sotto il mouse e linea d'inserimento
+    (o intestazione "Effetti" evidenziata). Sta sopra tutto, non riceve clic ed e' invisibile a riposo. */
+class FxDragOverlay : public juce::Component, private juce::Timer
+{
+public:
+    FxDragOverlay()
+    {
+        setInterceptsMouseClicks (false, false);
+        setAccessible (false);
+    }
+
+    /** Circa 30 volte al secondo durante il trascinamento (Esc, scorrimento ai bordi). */
+    std::function<void()> onTick;
+
+    void start (const juce::String& text)
+    {
+        label = text;
+        mouse = {};
+        line = header = {};
+        hasTarget = false;
+        setVisible (true);
+        toFront (false);
+        startTimerHz (30);
+    }
+
+    void stop()
+    {
+        stopTimer();
+        setVisible (false);
+        line = header = {};
+        hasTarget = false;
+    }
+
+    /** Coordinate di questo componente. */
+    void update (juce::Point<int> mouseIn, juce::Rectangle<int> lineIn, juce::Rectangle<int> headerIn, bool target)
+    {
+        const auto before = dirtyArea();
+        mouse = mouseIn;
+        line = lineIn;
+        header = headerIn;
+        hasTarget = target;
+        repaint (before);
+        repaint (dirtyArea());
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        if (! header.isEmpty())
+        {
+            g.setColour (Palette::text.withAlpha (0.12f));
+            g.fillRect (header);
+            g.setColour (Palette::text);
+            g.drawRect (header, 2);
+        }
+        if (! line.isEmpty())
+        {
+            g.setColour (Palette::text);
+            g.fillRect (line);
+            // tacche alle estremita': la linea si vede anche sopra un effetto chiaro
+            g.fillRect (line.withWidth (2).expanded (0, 2));
+            g.fillRect (line.withLeft (line.getRight() - 2).expanded (0, 2));
+        }
+        const auto gb = ghostBounds().toFloat();
+        const float a = hasTarget ? 0.85f : 0.5f;
+        g.setColour (Palette::panelLight.withAlpha (a));
+        g.fillRect (gb);
+        g.setColour (Palette::text.withAlpha (a * 0.7f));
+        g.drawRect (gb, 1.0f);
+        g.setColour (Palette::text.withAlpha (a));
+        g.setFont (font());
+        g.drawText (label, gb.reduced (8.0f, 0.0f), juce::Justification::centredLeft, true);
+    }
+
+private:
+    void timerCallback() override { if (onTick) onTick(); }
+    static juce::Font font() { return juce::Font (juce::FontOptions (12.0f)); }
+    juce::Rectangle<int> ghostBounds() const
+    {
+        const int w = juce::jmin (240, (int) juce::GlyphArrangement::getStringWidth (font(), label) + 18);
+        return { mouse.x + 14, mouse.y - 10, w, 20 };   // a destra del cursore, che resta visibile
+    }
+    juce::Rectangle<int> dirtyArea() const
+    {
+        auto r = ghostBounds();
+        if (! line.isEmpty())   r = r.getUnion (line.expanded (1, 3));
+        if (! header.isEmpty()) r = r.getUnion (header.expanded (2));
+        return r.expanded (2);
+    }
+
+    juce::String label;
+    juce::Point<int> mouse;
+    juce::Rectangle<int> line, header;
+    bool hasTarget = false;
 };
 
 //==============================================================================
@@ -842,6 +936,13 @@ public:
     void removeTrackNow (Track&);
     void removeTrackImmediately (Track*);
     void movePluginTo (Track&, PluginSlot*, int newIndex);
+    /** Sposta un effetto su un'altra traccia (o sul master) alla posizione indicata, con Annulla/Ripeti. */
+    void movePluginToTrack (Track& from, PluginSlot*, Track& to, int index);
+    // trascinamento degli effetti (dalle righe dell'elenco o dai chip), posizioni in coordinate dello schermo
+    void beginFxDrag (Track&, PluginSlot&, juce::Component& source, juce::Point<int> screenPos);
+    void updateFxDrag (juce::Point<int> screenPos);
+    void endFxDrag (juce::Point<int> screenPos);
+    void cancelFxDrag();
     void markDirty();
     void undoLast();
     /** Elenco dei preset per le righe: durante una ricostruzione di tutte le righe la cartella si legge una volta sola. */
@@ -1060,6 +1161,20 @@ private:
         juce::Label text;
         juce::TextButton button { "Annulla (Ctrl+Z)" };
     } undoToast;
+
+    // trascinamento di un effetto in corso
+    struct FxDragState
+    {
+        bool active = false;
+        int slotUid = 0, targetUid = 0, targetIndex = -1;
+        juce::Component::SafePointer<juce::Component> source;   // riga o chip trascinato (attenuato)
+        juce::Point<int> lastScreen;
+    } fxDrag;
+    FxDragOverlay fxDragOverlay;
+    TrackRow* rowAtScreen (juce::Point<int> screenPos) const;
+    void finishFxDrag();
+    void fxDragTick();
+    void retitlePluginWindow (PluginSlot&, const Track&);
 
     std::vector<std::unique_ptr<AuxDevice>> auxDevices;
     double lastSampleRate = 0.0;

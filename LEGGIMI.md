@@ -159,7 +159,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - Motore spettrale con meta' CPU (circa 2,2% di un core in stereo), stesso risultato.
 - De-esser: a riposo (senza sibilanti) circa 0,12% di CPU invece di 0,7%; filtro simmetrico piu' veloce quando interviene (0,37%).
 - `--test-dsp` scrive `dsp-avanzamento.txt` accanto all'exe (ultimo test iniziato) e misura tempo e memoria di creazione della riduzione rumore.
-- **Riduzione rumore con meno latenza**: ogni motore ha il suo ritardo invece di essere allineato al piu' lento: DeepFilterNet 40 ms, RNNoise 30 ms, Spettrale 25 ms. Cambiando motore la latenza della traccia cambia (si sente un piccolo salto solo in quel momento).
+- **Riduzione rumore con meno latenza**: ogni motore ha il suo ritardo invece di essere allineato al piu' lento: DeepFilterNet 40 ms, RNNoise 30 ms, Spettrale 20 ms (passi da 5 ms invece di 10). Cambiando motore la latenza della traccia cambia (si sente un piccolo salto solo in quel momento).
 - **Mono automatico** nella riduzione rumore: con L e R identici da 1 secondo (microfono duplicato su due canali) si elabora un canale solo, con meta' CPU, e lo si copia sull'altro; quando tornano diversi il canale destro riparte dallo stesso punto con una sfumatura, senza salti. Avviso nell'editor ("elaborati una volta sola").
 - `--test-startup` misura anche la memoria e la CPU di ogni plugin della sessione con audio simulato (tutte le tracce suonano, anche quelle mute) e mostra la latenza di ciascun plugin.
 - **Voce profonda** (nuovo effetto integrato): clone di ERA 5 Voice Deepener ricavato dalle misure, con latenza 17 ms invece di 95 ms.
@@ -176,4 +176,6 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
   - preset `.bmpreset` con intestazione (formato + plugin), verificata in lettura; i vecchi senza intestazione si caricano solo sul plugin giusto;
   - Equalizer APO: i file `Include:` vengono salvati nel progetto, cambio configurazione senza click;
   - annullabili anche instradamenti, import di catene e di file APO.
+- **Trascinamento degli effetti**: si trascina un effetto (riga o chip) per cambiarne l'ordine o spostarlo su un'altra traccia o sul master; una linea mostra dove arrivera', Esc annulla, Annulla/Ripeti funzionano. Bloccato: niente trascinamento.
+- **Latenze piu' basse degli effetti integrati**: Voce profonda 13,7 ms (prima 17,2, stessa somiglianza a ERA 5), riduzione rumore spettrale 20 ms (prima 25), Limitatore rigido con look-ahead da 0,5 ms e predefinito 1,5 ms (prima minimo 5 ms; nei .sesx di Audition i valori sotto 5 ms diventano 5). RNNoise (30 ms) e DeepFilterNet (40 ms) hanno l'anticipo fissato dai modelli addestrati; il De-esser (2 ms) usa un filtro a fase lineare per non colorare la voce.
 - Riferimenti del test grafico nella cartella `Test/riferimenti-ui`: `"BACKQUALIZER.exe" --test-ui "cartella" "Test/riferimenti-ui"` confronta pixel per pixel. `--test-screens` salva anche `main_azioni.png` e `main_annullato.png` (selezione, clip, Annulla).

@@ -5,6 +5,8 @@
 /** Autotest grafico senza scheda audio: disegna meter ed editor degli effetti integrati in PNG.
     Con una cartella di riferimento confronta le immagini pixel per pixel.
     Uso: BACKQUALIZER.exe --test-ui "cartella" ["cartella di riferimento"] */
+namespace juce::detail { bool dispatchNextMessageOnSystemQueue (bool returnIfNoPendingMessages); }   // JUCE: un messaggio in coda (solo test)
+
 namespace UiSelfTest
 {
     using namespace juce;
@@ -99,6 +101,78 @@ namespace UiSelfTest
             mc->undoLast();
             log << "annulla di nuovo: tracce " << (int) tracks.size() << "\n";
             dir.getChildFile ("annulla.txt").replaceWithText (log);
+        }
+
+        // trascinamento degli effetti: riordino nella traccia, spostamento su un'altra traccia, annulla/ripeti
+        {
+            String log;
+            sc.setSize (1500, 860);
+            auto pumpMessages = [] { for (int k = 0; k < 200; ++k) if (! juce::detail::dispatchNextMessageOnSystemQueue (true)) break; };
+            auto chain = [] (Track& t) { StringArray s; for (auto& p : t.plugins) s.add (p->description.name); return s.joinIntoString (", "); };
+            auto buttonsOf = [] (Component* root)
+            {
+                Array<FxSlotButton*> out;
+                std::function<void (Component*)> walk = [&] (Component* c)
+                {
+                    if (auto* b = dynamic_cast<FxSlotButton*> (c)) if (b->isShowing() || b->getParentComponent() != nullptr) out.add (b);
+                    for (auto* ch : c->getChildren()) walk (ch);
+                };
+                walk (root);
+                return out;
+            };
+            auto findButton = [&] (int rowIndex, const String& name) -> FxSlotButton*
+            {
+                for (auto* b : buttonsOf (mc->rowForIndex (rowIndex))) if (b->getButtonText().startsWith (name)) return b;
+                return nullptr;
+            };
+            auto centre = [] (Component& c, float fy = 0.5f) { return c.localPointToGlobal (Point<int> (c.getWidth() / 2, roundToInt ((float) c.getHeight() * fy))); };
+            auto& tr = mc->getEngine().getTracks();
+            log << "prima: Voce [" << chain (*tr[0]) << "], Synth [" << chain (*tr[2]) << "]\n";
+
+            // 1) Limitatore in cima alla catena della Voce
+            if (auto* lim = findButton (0, "Limitatore"))
+            {
+                auto* first = buttonsOf (mc->rowForIndex (0)).getFirst();
+                const auto p0 = centre (*lim), p1 = centre (*first, 0.15f);
+                lim->onDragStart (p0); lim->onDragMove (p1); lim->onDragEnd (p1);
+                pumpMessages();
+                log << "riordino: Voce [" << chain (*tr[0]) << "]\n";
+            }
+            else log << "riordino: pulsante non trovato\n";
+
+            // 2) Compressore dalla Voce alla Synth (catena vuota: in fondo)
+            if (auto* comp = findButton (0, "Compressore"))
+            {
+                auto* synthRow = mc->rowForIndex (2);
+                const auto p0 = centre (*comp), p1 = centre (*synthRow, 0.25f);
+                comp->onDragStart (p0); comp->onDragMove (p1);
+                pump();
+                save (sc, dir.getChildFile ("main_trascinamento.png"));
+                comp->onDragEnd (p1);
+                pumpMessages();
+                log << "spostamento: Voce [" << chain (*tr[0]) << "], Synth [" << chain (*tr[2]) << "]\n";
+            }
+            else log << "spostamento: pulsante non trovato\n";
+
+            mc->undoLast();
+            log << "annulla: Voce [" << chain (*tr[0]) << "], Synth [" << chain (*tr[2]) << "]\n";
+            mc->redoLast();
+            log << "ripeti: Voce [" << chain (*tr[0]) << "], Synth [" << chain (*tr[2]) << "]\n";
+            mc->undoLast(); mc->undoLast();
+            log << "annulla tutto: Voce [" << chain (*tr[0]) << "], Synth [" << chain (*tr[2]) << "]\n";
+
+            // 3) bloccato: niente trascinamento
+            mc->setLocked (true);
+            if (auto* b = findButton (0, "Limitatore"))
+            {
+                const auto p0 = centre (*b), p1 = centre (*mc->rowForIndex (2), 0.25f);
+                b->onDragStart (p0); b->onDragMove (p1); b->onDragEnd (p1);
+                pumpMessages();
+            }
+            log << "bloccato: Voce [" << chain (*tr[0]) << "], Synth [" << chain (*tr[2]) << "]\n";
+            mc->setLocked (false);
+            pumpMessages();
+            dir.getChildFile ("trascinamento.txt").replaceWithText (log);
         }
 
         // costo dell'interfaccia: un giro del timer (60 al secondo) e un ridisegno completo a 1500x860

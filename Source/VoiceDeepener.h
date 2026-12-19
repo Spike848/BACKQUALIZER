@@ -17,7 +17,9 @@ namespace AuditionFx
         }
 
         // --- costanti del ritardo variabile (a 48 kHz, scalate con la frequenza) ---
-        double dMinMs = 4.0, jumpMinMs = 2.5, jumpMaxMs = 12.5, fadeMs = 5.0;   // modificabili solo dai test (prima di prepareToPlay)
+        // dMinMs: margine minimo delle testine oltre l'anticipo (preDelay, 5 ms) che gia' copre la finestra
+        // di correlazione delle giunte (5 ms in avanti): 0,5 ms basta, latenza 3,5 ms piu' bassa
+        double dMinMs = 0.5, jumpMinMs = 2.5, jumpMaxMs = 12.5, fadeMs = 5.0;   // modificabili solo dai test (prima di prepareToPlay)
 
         void prepareToPlay (double sr, int) override
         {

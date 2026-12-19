@@ -592,6 +592,29 @@ public:
         return false;
     }
 
+    /** Sposta un effetto in un'altra catena (trascinamento su un'altra traccia o sul master), alla posizione indicata.
+        Niente releaseResources/prepareToPlay: frequenza e blocco sono gli stessi per tutte le tracce. */
+    bool movePluginToTrack (Track& from, PluginSlot* slot, Track& to, int index)
+    {
+        if (&from == &to) return movePluginTo (from, slot, index);
+        const juce::ScopedLock sl (lock);
+        for (auto it = from.plugins.begin(); it != from.plugins.end(); ++it)
+        {
+            if (it->get() == slot)
+            {
+                auto s = std::move (*it);
+                from.plugins.erase (it);
+                to.plugins.insert (to.plugins.begin() + juce::jlimit (0, (int) to.plugins.size(), index), std::move (s));
+                // traccia d'arrivo muta e gia' svuotata: si svuota di nuovo, cosi' la coda dell'effetto
+                // (audio della traccia di partenza) non riparte quando si toglie il mute
+                to.flushSamplesLeft = (int) (10.0 * sampleRate);
+                to.quietSamples = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
     int indexOfTrack (const Track* t) const
     {
         for (size_t i = 0; i < tracks.size(); ++i) if (tracks[i].get() == t) return (int) i;

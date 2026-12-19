@@ -275,7 +275,16 @@ void TrackRow::rebuildFx()
         return slot.description.name + " (" + slot.description.manufacturerName + ", " + slot.description.pluginFormatName + ")"
              + (lat > 0 && sr > 0 ? "\nLatenza " + String (lat * 1000.0 / sr, 1) + " ms" : String())
              + (slot.crashed.load() ? "\nBloccato: escluso dall'audio" : slot.bypassed.load() ? "\nSpento (bypass)" : String())
-             + "\nClic: apri  -  Clic destro: opzioni";
+             + "\nClic: apri  -  Clic destro: opzioni"
+             + "\nTrascina per cambiare l'ordine o spostarlo su un'altra traccia";
+    };
+    // trascinamento libero: riordino nella traccia o spostamento su un'altra traccia / sul master
+    auto makeDraggable = [this] (FxSlotButton& b, PluginSlot* slot, Component& source)
+    {
+        b.canDrag     = [this] { return ! owner.isLocked(); };
+        b.onDragStart = [this, slot, src = &source] (Point<int> sp) { owner.beginFxDrag (track, *slot, *src, sp); };
+        b.onDragMove  = [this] (Point<int> sp) { owner.updateFxDrag (sp); };
+        b.onDragEnd   = [this] (Point<int> sp) { owner.endFxDrag (sp); };
     };
     // chip neutri con un punto del colore della traccia: leggibili e coerenti (spenti = punto e testo grigi)
     auto chipColour = [] (bool byp) { return byp ? Palette::panel : Palette::panelLight.brighter (0.06f); };
@@ -285,7 +294,6 @@ void TrackRow::rebuildFx()
         c.getProperties().set ("bq.dot", (juce::int64) col.getARGB());
     };
 
-    int index = 0;
     for (auto& s : track.plugins)
     {
         auto* slot = s.get();
@@ -296,7 +304,6 @@ void TrackRow::rebuildFx()
         if (track.fxExpanded)
         {
             auto* row = fxRows.add (new FxSlotRow());
-            ++index;
             row->name.setButtonText (slot->description.name + latText);
             row->name.setTooltip (describeSlot (*slot));
             Ui::style (row->name, "chip");
@@ -312,21 +319,7 @@ void TrackRow::rebuildFx()
             row->power.setColour (TextButton::textColourOnId, Colour (0xff3dd68c));
             row->power.setColour (TextButton::textColourOffId, Palette::textDim);
             row->power.setTooltip ("Accendi/spegni l'effetto (bypass)");
-            row->name.setTooltip (row->name.getTooltip() + "\nTrascina in su o in giu' per cambiare l'ordine");
-            const int myIndex = index - 1;
-            row->name.onDragMove = [row] (int dy)
-            {
-                row->setTransform (AffineTransform::translation (0.0f, (float) dy));
-                row->toFront (false);
-            };
-            row->name.onDragEnd = [this, slot, myIndex] (int dy)
-            {
-                const int target = myIndex + roundToInt ((float) dy / 24.0f);
-                MessageManager::callAsync ([safe = Component::SafePointer<TrackRow> (this), slot, target]
-                {
-                    if (safe != nullptr) safe->owner.movePluginTo (safe->track, slot, target);
-                });
-            };
+            makeDraggable (row->name, slot, *row);
             row->power.setEnabled (! slot->crashed.load());   // bloccato: l'accensione non avrebbe effetto
             row->power.onClick = [this, slot]
             {
@@ -362,6 +355,7 @@ void TrackRow::rebuildFx()
             chipDot (*chip, byp);
             chip->onLeftClick  = [this, slot] { owner.openPluginWindow (*slot, track.name); };
             chip->onRightClick = [this, slot, chip] { owner.showSlotMenu (track, *slot, *chip); };
+            makeDraggable (*chip, slot, *chip);
             chip->setMouseClickGrabsKeyboardFocus (false);
             addChildComponent (chip);
         }
@@ -484,6 +478,34 @@ void TrackRow::applyLock()
     for (auto* c : fxRows) { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.3f); }
     nameLabel.setEditable (! track.isMaster && on, ! track.isMaster && on, false);
     refreshPresets();
+}
+
+int TrackRow::dropTargetAt (Point<int> p, Rectangle<int>& line, Rectangle<int>& header) const
+{
+    line = header = {};
+    const int n = (int) track.plugins.size();
+    // elenco chiuso o vuoto: si evidenzia l'intestazione "Effetti" e si inserisce in fondo
+    auto atEnd = [&] { header = fxToggle.getBounds().getUnion (addFxButton.getBounds()).expanded (1); return n; };
+    if (! track.fxExpanded || fxRows.isEmpty()) return atEnd();
+
+    // posizione dalle righe reali (quelle visibili: le altre sono nel "+N")
+    int lastVisible = -1;
+    for (int i = 0; i < fxRows.size(); ++i)
+    {
+        const auto* row = fxRows[i];
+        if (! row->isVisible()) break;
+        lastVisible = i;
+        const auto b = row->getBounds();
+        if (p.y < b.getCentreY())
+        {
+            line = { b.getX(), b.getY() - 2, b.getWidth(), 2 };   // nello spazio tra due righe
+            return jmin (i, n);
+        }
+    }
+    if (lastVisible < 0) return atEnd();
+    const auto b = fxRows[lastVisible]->getBounds();
+    line = { b.getX(), b.getBottom(), b.getWidth(), 2 };
+    return jmin (lastVisible + 1, n);
 }
 
 void TrackRow::showTrackMenu()
@@ -756,6 +778,8 @@ MainComponent::MainComponent()
         undoLast();
     };
     addChildComponent (undoToast);
+    fxDragOverlay.onTick = [this] { fxDragTick(); };
+    addChildComponent (fxDragOverlay);   // invisibile finche' non si trascina un effetto
 
     rebuildRows();
     // la sessione ripristinata puo' avere modifiche non ancora salvate nel progetto
@@ -934,6 +958,7 @@ void MainComponent::resized()
 
     viewport.setBounds (r.reduced (2, 2));
     undoToast.setBounds (Rectangle<int> (jmin (560, r.getWidth() - 20), 34).withCentre ({ r.getCentreX(), r.getBottom() - 30 }));
+    fxDragOverlay.setBounds (getLocalBounds());
     {
         const auto vb = viewport.getBounds().toFloat();
         const auto s = jmin (vb.getWidth(), vb.getHeight()) * 0.8f;
@@ -1219,6 +1244,7 @@ bool MainComponent::handleShortcut (const KeyPress& k)
 {
     const auto mods = k.getModifiers();
     const int code = k.getKeyCode();
+    if (fxDrag.active && k.getKeyCode() == KeyPress::escapeKey) { cancelFxDrag(); return true; }   // annulla il trascinamento
     if (mods.isAltDown()) return false;   // AltGr (= Ctrl+Alt su Windows) scrive caratteri come il simbolo dell'euro
     if (mods.isCommandDown())
     {
@@ -1582,6 +1608,160 @@ void MainComponent::recordPluginMove (Track& t, PluginSlot& slot, int from)
     s.undo = [move, from] { return move (from); };
     s.redo = [move, to]   { return move (to); };
     pushUndo (std::move (s));
+}
+
+void MainComponent::movePluginToTrack (Track& from, PluginSlot* slot, Track& to, int index)
+{
+    if (slot == nullptr || ! trackExists (&from) || ! trackExists (&to)) return;
+    if (&from == &to) { movePluginTo (from, slot, index); return; }
+    completePendingLoads();   // le catene devono essere complete prima di spostare
+    const int fromIndex = AudioEngine::indexOfPlugin (from, slot);
+    if (fromIndex < 0 || ! engine.movePluginToTrack (from, slot, to, index)) { rebuildRows(); return; }
+    const int toIndex = AudioEngine::indexOfPlugin (to, slot);
+
+    // annulla/ripeti: effetto e tracce si ritrovano per uid
+    auto move = [this, uid = slot->uid] (int trackUid, int idx)
+    {
+        Track* cur = nullptr;
+        auto* p = slotByUid (uid, &cur);
+        auto* dest = trackByUid (trackUid);
+        if (p == nullptr || dest == nullptr) return false;
+        const bool ok = cur == dest ? engine.movePluginTo (*dest, p, idx)
+                                    : engine.movePluginToTrack (*cur, p, *dest, idx);
+        if (ok) retitlePluginWindow (*p, *dest);
+        return ok;
+    };
+    UndoStep s;
+    s.label = "spostamento di " + slot->description.name + " su " + to.name;
+    s.undo = [move, uid = from.uid, fromIndex] { return move (uid, fromIndex); };
+    s.redo = [move, uid = to.uid, toIndex]     { return move (uid, toIndex); };
+    pushUndo (std::move (s));
+    markDirty();
+    retitlePluginWindow (*slot, to);
+    rebuildRows();
+}
+
+void MainComponent::retitlePluginWindow (PluginSlot& slot, const Track& t)
+{
+    for (auto* w : pluginWindows)
+        if (&w->slot == &slot)
+            w->setName (slot.description.name + "  -  " + t.name);   // come in openPluginWindow
+}
+
+//==============================================================================
+//  Trascinamento degli effetti: riordino nella traccia o spostamento su un'altra traccia / sul master
+//==============================================================================
+TrackRow* MainComponent::rowAtScreen (Point<int> sp) const
+{
+    // visibile lungo tutta la catena dei genitori (come isShowing, ma vale anche per le immagini dei test fuori schermo)
+    auto visible = [] (const Component& c) { for (auto* x = &c; x->getParentComponent() != nullptr; x = x->getParentComponent()) if (! x->isVisible()) return false; return true; };
+    auto contains = [sp, visible] (const Component& c) { return visible (c) && c.getLocalBounds().contains (c.getLocalPoint (nullptr, sp)); };
+    if (masterRow != nullptr && contains (*masterRow)) return masterRow.get();
+    if (! contains (viewport)) return nullptr;   // le colonne scorse fuori vista non contano
+    for (auto* r : rows)
+        if (contains (*r)) return r;
+    return nullptr;
+}
+
+void MainComponent::beginFxDrag (Track& t, PluginSlot& slot, Component& source, Point<int> sp)
+{
+    if (locked || ! trackExists (&t) || AudioEngine::indexOfPlugin (t, &slot) < 0) return;
+    if (fxDrag.active) finishFxDrag();
+    fxDrag.active = true;
+    fxDrag.slotUid = slot.uid;
+    fxDrag.targetUid = 0;
+    fxDrag.targetIndex = -1;
+    fxDrag.source = &source;
+    fxDrag.lastScreen = sp;
+    source.setAlpha (0.4f);   // l'originale resta al suo posto, attenuato
+    fxDragOverlay.setBounds (getLocalBounds());
+    fxDragOverlay.start (slot.description.name);
+    updateFxDrag (sp);
+}
+
+void MainComponent::updateFxDrag (Point<int> sp)
+{
+    if (! fxDrag.active) return;
+    fxDrag.lastScreen = sp;
+    fxDrag.targetUid = 0;
+    fxDrag.targetIndex = -1;
+    Rectangle<int> line, header;
+    if (auto* row = rowAtScreen (sp))
+    {
+        Rectangle<int> l, h;
+        fxDrag.targetIndex = row->dropTargetAt (row->getLocalPoint (nullptr, sp), l, h);
+        fxDrag.targetUid = row->track.uid;
+        // le colonne delle tracce si vedono solo dentro il viewport
+        const auto clip = row == masterRow.get() ? masterRow->getBounds() : viewport.getBounds();
+        if (! l.isEmpty()) line   = fxDragOverlay.getLocalArea (row, l).getIntersection (clip);
+        if (! h.isEmpty()) header = fxDragOverlay.getLocalArea (row, h).getIntersection (clip);
+    }
+    fxDragOverlay.update (fxDragOverlay.getLocalPoint (nullptr, sp), line, header, fxDrag.targetUid != 0);
+}
+
+void MainComponent::endFxDrag (Point<int> sp)
+{
+    if (! fxDrag.active) return;   // gia' annullato (Esc)
+    updateFxDrag (sp);
+    const int slotUid = fxDrag.slotUid, toUid = fxDrag.targetUid, index = fxDrag.targetIndex;
+    finishFxDrag();
+    if (toUid == 0 || index < 0) { showStatus ("Spostamento annullato"); return; }   // rilasciato fuori da una traccia
+
+    // asincrono: lo spostamento ricostruisce le righe, compreso il pulsante che sta ricevendo il rilascio
+    MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this), slotUid, toUid, index]
+    {
+        if (safe == nullptr || safe->locked) return;
+        safe->completePendingLoads();
+        Track* from = nullptr;
+        auto* slot = safe->slotByUid (slotUid, &from);
+        auto* to = safe->trackByUid (toUid);
+        if (slot == nullptr || from == nullptr || to == nullptr) return;
+        if (from == to)
+        {
+            // index e' la posizione "prima dell'effetto index" nell'elenco di partenza
+            const int cur = AudioEngine::indexOfPlugin (*from, slot);
+            safe->movePluginTo (*from, slot, index > cur ? index - 1 : index);
+        }
+        else
+            safe->movePluginToTrack (*from, slot, *to, index);
+    });
+}
+
+void MainComponent::cancelFxDrag()
+{
+    if (! fxDrag.active) return;
+    finishFxDrag();
+    showStatus ("Spostamento annullato");
+}
+
+void MainComponent::finishFxDrag()
+{
+    if (fxDrag.source != nullptr) fxDrag.source->setAlpha (1.0f);
+    fxDrag.source = nullptr;
+    fxDrag.active = false;
+    fxDragOverlay.stop();
+}
+
+void MainComponent::fxDragTick()
+{
+    if (! fxDrag.active) return;
+    // Esc (anche senza focus da tastiera), riga ricostruita nel frattempo o interfaccia bloccata: si annulla
+    if (fxDrag.source == nullptr || locked || KeyPress::isKeyCurrentlyDown (KeyPress::escapeKey))
+    {
+        cancelFxDrag();
+        return;
+    }
+    // vicino ai bordi del viewport le tracce scorrono, per raggiungere quelle fuori vista
+    const auto p = viewport.getLocalPoint (nullptr, fxDrag.lastScreen);
+    if (p.y < 0 || p.y >= viewport.getHeight()) return;
+    const int edge = 40, w = viewport.getWidth();
+    int dx = 0;
+    if (p.x >= 0 && p.x < edge)          dx = -jmax (4, (edge - p.x) / 2);
+    else if (p.x >= w - edge && p.x < w) dx =  jmax (4, (p.x - (w - edge)) / 2);
+    if (dx == 0) return;
+    const auto before = viewport.getViewPosition();
+    viewport.setViewPosition (before.x + dx, before.y);
+    if (viewport.getViewPosition() != before) updateFxDrag (fxDrag.lastScreen);
 }
 
 void MainComponent::markDirty()

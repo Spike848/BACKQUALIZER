@@ -580,7 +580,9 @@ namespace AuditionFx
         {
             ceiling   = addFloat ("ceiling", "Ampiezza massima", -100.0f, 0.0f, -0.1f, "dB", 1, -12.0f);
             boost     = addFloat ("boost", "Incrementa input", -100.0f, 50.0f, 0.0f, "dB", 1, 0.0f);
-            lookahead = addFloat ("lookahead", "Tempo look-ahead", 5.0f, 20.0f, 5.0f, "ms", 1);
+            // da 0,5 ms (Audition parte da 5 ms: nei .sesx i valori piu' bassi vengono scritti come 5 ms).
+            // Predefinito 1,5 ms come i limitatori di riferimento: latenza bassa, picchi gestiti senza distorsione udibile
+            lookahead = addFloat ("lookahead", "Tempo look-ahead", 0.5f, 20.0f, 1.5f, "ms", 1);
             release   = addFloat ("release", "Tempo di rilascio", 40.0f, 200.0f, 40.0f, "ms", 0);
             link      = addBool  ("link", "Collega canali", true);
             relToCeil = addBool  ("relToCeiling", "Decadimento rispetto al valore ceiling", true);
@@ -673,7 +675,7 @@ namespace AuditionFx
         {
             writeP (comp, 0, "Ampiezza massima", (ceiling->get() + 100.0) / 100.0);
             writeP (comp, 1, "Incrementa input", (boost->get() + 100.0) / 150.0);
-            writeP (comp, 2, "Tempo look-ahead", (lookahead->get() - 5.0) / 15.0);
+            writeP (comp, 2, "Tempo look-ahead", jmax (0.0, (lookahead->get() - 5.0) / 15.0));
             writeP (comp, 3, "Tempo di rilascio", (release->get() - 40.0) / 160.0);
             writeP (comp, 4, "Collega canali", link->get() ? 1 : 0);
             writeP (comp, 5, "Decadimento rispetto al valore ceiling", relToCeil->get() ? 1 : 0);
