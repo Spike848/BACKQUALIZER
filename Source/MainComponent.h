@@ -519,8 +519,9 @@ public:
     void refreshRouting();
     void rebuildFx();
     void applyLock();
-    /** Larghezza di una colonna (traccia o master). */
-    static constexpr int stripWidth = 156;
+    /** Larghezza di una colonna (traccia o master); "colonne strette" la riduce. */
+    static inline bool narrowStrips = false;
+    static int stripWidth() { return narrowStrips ? 112 : 156; }
     void updateMeter()
     {
         const float l = track.peakL.exchange (0.0f);
@@ -528,6 +529,7 @@ public:
         const int ns = track.energySamples.exchange (0);
         const float eL = track.energyL.exchange (0.0f), eR = track.energyR.exchange (0.0f);
         dbMeter.setLevels (l, r, ns > 0 ? eL / (float) ns : -1.0f, ns > 0 ? eR / (float) ns : -1.0f);
+        if (track.asleep.load() != shownAsleep) { shownAsleep = ! shownAsleep; repaint(); }
     }
 
     Track& track;
@@ -550,7 +552,7 @@ private:
     FxSlotButton moreChip;                  // "+N" quando non ci stanno tutti
     juce::TextButton fxToggle, addFxButton { "+ FX" };
     juce::Rectangle<int> inCaption, outCaption, panCaption;
-    bool silenced = false;
+    bool silenced = false, shownAsleep = false;
     /** Clic in qualsiasi punto della riga (anche sui controlli): la traccia diventa quella selezionata. */
     struct SelectOnClick : juce::MouseListener
     {
@@ -817,6 +819,9 @@ public:
     void checkCrashedPlugins();
     bool logoTextVisible = true;
     int currentXRuns();
+    PluginSlot* worstSlotForPanel = nullptr;
+    const void* worstInstanceForPanel = nullptr;
+    juce::String worstTrackForPanel;
     int lastXRunsSeen = 0;
     juce::uint32 lastXRunMs = 0;
     void mouseUp (const juce::MouseEvent&) override;
@@ -838,6 +843,8 @@ public:
     float getSavedZoom();
     void saveZoom (float);
     void showZoomMenu();
+    void setNarrowStrips (bool);
+    void switchDeviceType (const juce::String& type);
     bool trackExists (const Track*) const;
     void parentHierarchyChanged() override { updateTitle(); }
 

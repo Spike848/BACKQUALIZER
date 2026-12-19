@@ -212,6 +212,8 @@ namespace AuditionFx
         void prepareToPlay (double sr, int) override
         {
             sampleRate = sr;
+            quietSamples = 0;
+            frozen = false;
             // i modelli si creano qui (thread dei messaggi), mai nel thread audio
             for ([[maybe_unused]] auto& c : ch)
             {
@@ -254,6 +256,21 @@ namespace AuditionFx
             const int m = mode->getIndex();
             const bool mono = channels->getIndex() == 1 || nc < 2;
 
+            // silenzio in ingresso (sotto -120 dBFS) da piu' della latenza: tutto cio' che e' in coda e' gia' silenzio,
+            // quindi si "congela" il motore e si esce silenzio senza calcolare nulla. Al ritorno del segnale si
+            // riparte dallo stesso stato: ritardo e allineamento restano identici.
+            float peak = 0.0f;
+            for (int c = 0; c < nc; ++c) peak = jmax (peak, b.getMagnitude (c, 0, n));
+            quietSamples = peak < 1.0e-6f ? jmin (quietSamples + n, 1 << 30) : 0;   // -120 dBFS
+            if (freezeWhenSilent && quietSamples > getLatencySamples() + (int) (0.1 * sampleRate))
+            {
+                b.clear();
+                frozen = true;
+                meterA = reduction;
+                return;
+            }
+            frozen = false;
+
             double inE = 0.0, outE = 0.0;
             for (int c = 0; c < nc; ++c) for (int i = 0; i < n; ++i) inE += (double) b.getSample (c, i) * b.getSample (c, i);
 
@@ -283,8 +300,12 @@ namespace AuditionFx
 
         AudioParameterChoice *mode, *intensity, *channels;
         AudioParameterFloat* outGain;
+        bool freezeWhenSilent = true;   // solo per i test
+        bool isFrozen() const { return frozen; }
 
     private:
+        int quietSamples = 0;
+        bool frozen = false;
         DenoiseChannel ch[2];
         double sampleRate = 48000.0;
         float lastLimit = -1.0f, reduction = 0.0f;

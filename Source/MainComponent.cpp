@@ -402,6 +402,22 @@ void TrackRow::setSilenced (bool s)
 
 void TrackRow::paintOverChildren (Graphics& g)
 {
+    if (! silenced && shownAsleep)
+    {
+        // traccia sospesa (silenzio in ingresso e in uscita): plugin fermi, ripartono da soli col segnale
+        const Font f (FontOptions (10.5f, Font::bold));
+        const String badge = "PAUSA";
+        const float w = GlyphArrangement::getStringWidth (f, badge) + 12.0f;
+        auto nb = nameLabel.getBounds().toFloat();
+        juce::Rectangle<float> pill (nb.getRight() - w, nb.getCentreY() - 8.0f, w, 16.0f);
+        g.setColour (Palette::panelLight);
+        g.fillRect (pill);
+        g.setColour (Palette::textDim);
+        g.drawRect (pill, 1.0f);
+        g.setFont (f);
+        g.drawText (badge, pill, Justification::centred, false);
+        return;
+    }
     if (! silenced) return;
     // traccia muta (o esclusa dal solo): velo scuro su tutto tranne M/S, e un'etichetta accanto al nome
     Graphics::ScopedSaveState ss (g);
@@ -478,17 +494,21 @@ void TrackRow::resized()
     r.removeFromTop (4);
     auto line = [&r] { auto a = r.removeFromTop (22); r.removeFromTop (3); return a; };
 
-    if (! track.isMaster) { auto a = line(); inCaption = a.removeFromLeft (28); inBox.setBounds (a); }
+    const bool narrow = narrowStrips;   // colonne strette: senza le scritte IN/OUT (restano nel tooltip)
+    const int capW = narrow ? 0 : 28;
+    if (! track.isMaster) { auto a = line(); inCaption = a.removeFromLeft (capW); inBox.setBounds (a); }
     else inCaption = {};
-    { auto a = line(); outCaption = a.removeFromLeft (28); outBox.setBounds (a); }
+    { auto a = line(); outCaption = a.removeFromLeft (capW); outBox.setBounds (a); }
     {
         auto a = line();
         if (track.isMaster) muteButton.setBounds (a.removeFromLeft (30));
         else
         {
-            muteButton.setBounds (a.removeFromLeft (30)); a.removeFromLeft (3);
-            soloButton.setBounds (a.removeFromLeft (30)); a.removeFromLeft (3);
+            const int pw = narrow ? 26 : 30, gap = narrow ? 2 : 3;
+            muteButton.setBounds (a.removeFromLeft (pw)); a.removeFromLeft (gap);
+            soloButton.setBounds (a.removeFromLeft (pw)); a.removeFromLeft (gap);
             monoButton.setBounds (a);
+            monoButton.setButtonText (narrow ? "MN" : "MONO");
         }
     }
     presetBox.setBounds (line());
@@ -497,6 +517,7 @@ void TrackRow::resized()
         addFxButton.setBounds (a.removeFromRight (26));
         a.removeFromRight (3);
         fxToggle.setBounds (a);
+        fxToggle.setButtonText ((narrow ? "FX " : "Effetti  ") + String ((int) track.plugins.size()));
     }
 
     // in basso: fader e meter affiancati, sopra il pan; gli effetti prendono lo spazio che resta
@@ -505,12 +526,13 @@ void TrackRow::resized()
     const int fxWanted = jmax (1, n) * (track.fxExpanded ? 24 : 22);
     const int faderH = jlimit (130, 260, r.getHeight() - panH - 6 - fxWanted);
     auto strip = r.removeFromBottom (faderH);
-    fader.setBounds (strip.removeFromLeft (58));
-    strip.removeFromLeft (4);
+    fader.setBounds (strip.removeFromLeft (narrow ? 54 : 58));
+    fader.setTextBoxStyle (Slider::TextBoxBelow, false, narrow ? 54 : 58, 18);
+    strip.removeFromLeft (narrow ? 2 : 4);
     dbMeter.setBounds (strip);
     r.removeFromBottom (6);
     auto pan = r.removeFromBottom (panH);
-    panCaption = pan.removeFromLeft (30).withSizeKeepingCentre (30, 14);
+    panCaption = narrow ? Rectangle<int>() : pan.removeFromLeft (30).withSizeKeepingCentre (30, 14);
     panKnob.setBounds (pan);
     r.removeFromBottom (4);
 
@@ -712,6 +734,8 @@ MainComponent::MainComponent()
     dirty = ! previewMode && settings->getBoolValue ("sessionDirty", false);
     setLocked (! previewMode && settings->getBoolValue ("locked", false));
     engine.multiCoreEnabled = settings->getBoolValue ("multiCore", true);
+    engine.sleepWhenSilent = settings->getBoolValue ("sleepSilent", true);
+    TrackRow::narrowStrips = settings->getBoolValue ("narrowStrips", false);
     pluginWatcher.changed = false;
     updateTitle();
     changeListenerCallback (&deviceManager);
@@ -876,7 +900,7 @@ void MainComponent::resized()
     // master: colonna fissa a destra, separata dalle tracce
     if (masterRow != nullptr)
     {
-        masterRow->setBounds (r.removeFromRight (TrackRow::stripWidth + 4).reduced (2, 2));
+        masterRow->setBounds (r.removeFromRight (TrackRow::stripWidth() + 4).reduced (2, 2));
         r.removeFromRight (2);
     }
 
@@ -894,13 +918,13 @@ void MainComponent::resized()
 
     // tracce in colonne affiancate; se non ci stanno, si scorre in orizzontale
     const int addW = 40;
-    const int totalW = rows.size() * TrackRow::stripWidth + addW + 4;
+    const int totalW = rows.size() * TrackRow::stripWidth() + addW + 4;
     const int contentH = viewport.getHeight() - (totalW > viewport.getWidth() ? viewport.getScrollBarThickness() : 0);
     int x = 0;
     for (auto* row : rows)
     {
-        row->setBounds (x, 0, TrackRow::stripWidth, contentH);
-        x += TrackRow::stripWidth;
+        row->setBounds (x, 0, TrackRow::stripWidth(), contentH);
+        x += TrackRow::stripWidth();
     }
     addRowButton.setBounds (x + 3, 2, addW - 6, contentH - 4);
     trackList.setSize (x + addW + 4, contentH);
@@ -1750,6 +1774,39 @@ void MainComponent::checkCrashedPlugins()
         "(oppure riapri la sessione); se succede spesso, aggiorna o sostituisci il plugin.");
 }
 
+void MainComponent::switchDeviceType (const String& type)
+{
+    // stesso ingresso e uscita (se esistono col nuovo driver); se qualcosa non va si torna al driver di prima
+    const auto before = deviceManager.getAudioDeviceSetup();
+    const auto oldType = deviceManager.getCurrentAudioDeviceType();
+    deviceManager.setCurrentAudioDeviceType (type, true);
+    String error;
+    if (auto* t = deviceManager.getCurrentDeviceTypeObject())
+    {
+        t->scanForDevices();
+        auto s = deviceManager.getAudioDeviceSetup();
+        if (t->getDeviceNames (false).contains (before.outputDeviceName)) s.outputDeviceName = before.outputDeviceName;
+        if (t->getDeviceNames (true).contains (before.inputDeviceName))   s.inputDeviceName  = before.inputDeviceName;
+        s.sampleRate = 0.0;   // si prova a tenere la stessa frequenza solo se il nuovo driver la supporta
+        if (auto probe = std::unique_ptr<AudioIODevice> (t->createDevice (s.outputDeviceName, s.inputDeviceName)))
+            if (probe->getAvailableSampleRates().contains (before.sampleRate)) s.sampleRate = before.sampleRate;
+        s.bufferSize = 0;   // il predefinito del nuovo driver (di solito piccolo)
+        s.inputChannels = before.inputChannels;   s.useDefaultInputChannels = before.useDefaultInputChannels;
+        s.outputChannels = before.outputChannels; s.useDefaultOutputChannels = before.useDefaultOutputChannels;
+        error = deviceManager.setAudioDeviceSetup (s, true);
+    }
+    if (error.isNotEmpty() || deviceManager.getCurrentAudioDevice() == nullptr)
+    {
+        deviceManager.setCurrentAudioDeviceType (oldType, true);
+        deviceManager.setAudioDeviceSetup (before, true);
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Driver audio",
+                                          "\"" + type + "\" non funziona con questi dispositivi" + (error.isNotEmpty() ? ":\n" + error : String())
+                                          + "\n\nResta il driver di prima (" + oldType + ").");
+        return;
+    }
+    showStatus ("Driver audio: " + type + " (per tornare indietro: Audio...)");
+}
+
 int MainComponent::currentXRuns()
 {
     auto* d = deviceManager.getCurrentAudioDevice();
@@ -1782,12 +1839,57 @@ void MainComponent::showLatencyPanel()
     }
 
     std::vector<std::pair<PluginSlot*, String>> targets;
+    StringArray fasterTypes;
     if (dev != nullptr)
     {
         const int bs = dev->getCurrentBufferSizeSamples();
         const int io = dev->getInputLatencyInSamples() + dev->getOutputLatencyInSamples();
-        m.addSectionHeader ("Scheda audio");
-        m.addItem (-1, "Driver + buffer da " + String (bs) + " campioni:  " + ms (io + bs), false);
+        const String type = deviceManager.getCurrentAudioDeviceType();
+        m.addSectionHeader ("Scheda audio (" + type + ")");
+        PopupMenu::Item di ("Driver + buffer da " + String (bs) + " campioni:  " + ms (io + bs));
+        di.itemID = -1; di.isEnabled = false;
+        if ((io + bs) * 1000.0 / sr >= 30.0) di.colour = Palette::fireOrange;
+        m.addItem (di);
+        // driver piu' rapidi disponibili su questo PC (il condiviso "Windows Audio" ha buffer grandi)
+        if (type == "Windows Audio" || type == "DirectSound")
+        {
+            for (auto* t : deviceManager.getAvailableDeviceTypes())
+            {
+                const auto name = t->getTypeName();
+                if (name == "Windows Audio (Low Latency Mode)")
+                    m.addItem (100 + fasterTypes.size(), "Passa a \"" + name + "\": meno ritardo, le altre app continuano a usare l'audio");
+                else if (name == "ASIO")
+                    m.addItem (100 + fasterTypes.size(), "Passa ad ASIO: il ritardo piu' basso (serve un driver ASIO della scheda)");
+                else if (name == "Windows Audio (Exclusive Mode)")
+                    m.addItem (100 + fasterTypes.size(), "Passa a \"" + name + "\": meno ritardo, ma i dispositivi diventano esclusivi");
+                else continue;
+                fasterTypes.add (name);
+            }
+        }
+    }
+
+    // il plugin che ritarda di piu' (spesso basta spegnerlo o cambiarne la modalita' per dimezzare la latenza)
+    {
+        PluginSlot* worst = nullptr; String worstTrack; int worstLat = 0;
+        auto scan = [&] (Track& t)
+        {
+            for (auto& s : t.plugins)
+                if (s->instance != nullptr && ! s->bypassed.load() && s->instance->getLatencySamples() > worstLat)
+                { worst = s.get(); worstTrack = t.name; worstLat = s->instance->getLatencySamples(); }
+        };
+        for (auto& t : engine.getTracks()) scan (*t);
+        scan (engine.getMaster());
+        if (worst != nullptr && worstLat * 1000.0 / sr >= 5.0)
+        {
+            m.addSectionHeader ("Plugin che ritarda di piu'");
+            PopupMenu::Item wi (worst->instance->getName() + " (" + worstTrack + "):  " + ms (worstLat) + "  - clic per aprirlo");
+            wi.itemID = 99;
+            wi.colour = Palette::fireOrange;
+            m.addItem (wi);
+        }
+        worstSlotForPanel = worst;
+        worstInstanceForPanel = worst != nullptr ? worst->instance.get() : nullptr;
+        worstTrackForPanel = worstTrack;
     }
 
     bool anySolo = false;
@@ -1797,7 +1899,8 @@ void MainComponent::showLatencyPanel()
         int total = 0;
         const bool silent = t.mute.load() || (! t.isMaster && anySolo && ! t.solo.load());
         m.addSectionHeader (t.name + (t.plugins.empty() ? String ("  (nessun effetto)") : String())
-                            + (silent ? String ("  (muta: non conta, plugin fermi)") : String()));
+                            + (silent ? String ("  (muta: non conta, plugin fermi)")
+                                      : t.asleep.load() ? String ("  (in pausa: silenzio, plugin fermi)") : String()));
         for (auto& s : t.plugins)
         {
             if (s->instance == nullptr) continue;
@@ -1826,8 +1929,18 @@ void MainComponent::showLatencyPanel()
     m.addItem (-1, "CPU = parte del tempo di ogni blocco audio usata dal plugin; in rosso se supera il 50%.", false);
 
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cpuLabel).withMinimumWidth (440),
-                     [this, targets] (int r)
+                     [this, targets, fasterTypes] (int r)
     {
+        if (r >= 100 && r - 100 < fasterTypes.size()) { switchDeviceType (fasterTypes[r - 100]); return; }
+        if (r == 99)
+        {
+            // il puntatore puo' essere vecchio: si cerca di nuovo tra i plugin vivi
+            for (auto* t : [&] { std::vector<Track*> v; for (auto& x : engine.getTracks()) v.push_back (x.get()); v.push_back (&engine.getMaster()); return v; }())
+                for (auto& s : t->plugins)
+                    if (s.get() == worstSlotForPanel && s->instance.get() == worstInstanceForPanel && t->name == worstTrackForPanel)
+                    { openPluginWindow (*s, t->name); return; }
+            return;
+        }
         if (r == -2) { engine.overloads = 0; engine.lastOverloadMs = 0; lastXRunsSeen = jmax (0, currentXRuns()); lastXRunMs = 0; return; }
         if (r <= 0 || r > (int) targets.size()) return;
         auto [slot, name] = targets[(size_t) r - 1];
@@ -1911,21 +2024,32 @@ void MainComponent::showAudioSettings()
                 if (props != nullptr) props->setValue ("multiCore", multiCore.getToggleState());
             };
             addAndMakeVisible (multiCore);
+            sleepSilent.setToggleState (eng.sleepWhenSilent.load(), dontSendNotification);
+            sleepSilent.setTooltip ("Una traccia con ingresso e uscita in silenzio da 2 secondi ferma i suoi plugin (niente CPU)\n"
+                                    "e riparte da sola appena arriva segnale. Spegnilo se usi plugin che producono suono da soli.");
+            sleepSilent.onClick = [this, &eng, props]
+            {
+                eng.sleepWhenSilent = sleepSilent.getToggleState();
+                if (props != nullptr) props->setValue ("sleepSilent", sleepSilent.getToggleState());
+            };
+            addAndMakeVisible (sleepSilent);
             autostart.setToggleState (Autostart::isEnabled(), dontSendNotification);
             autostart.setTooltip ("All'accensione del PC BACKQUALIZER parte da solo, nascosto nella tray, con l'ultima sessione");
             autostart.onClick = [this] { Autostart::setEnabled (autostart.getToggleState()); };
             addAndMakeVisible (autostart);
-            setSize (580, 556);
+            setSize (580, 592);
         }
         void resized() override
         {
             auto r = getLocalBounds();
             autostart.setBounds (r.removeFromBottom (36).reduced (16, 4));
+            sleepSilent.setBounds (r.removeFromBottom (36).reduced (16, 4));
             multiCore.setBounds (r.removeFromBottom (36).reduced (16, 4));
             sel.setBounds (r);
         }
         AudioDeviceSelectorComponent sel;
         ToggleButton autostart { "Avvia BACKQUALIZER con Windows (nella tray)" };
+        ToggleButton sleepSilent { "Sospendi le tracce in silenzio (risparmia CPU)" };
         ToggleButton multiCore { "Usa piu' core per le tracce pesanti" };
     };
     auto* sel = new AudioPanel (deviceManager, engine, appProperties.getUserSettings());
@@ -2903,6 +3027,15 @@ void MainComponent::saveZoom (float z)
     zoomButton.setButtonText (String (roundToInt (z * 100.0f)) + "%");
 }
 
+void MainComponent::setNarrowStrips (bool shouldBeNarrow)
+{
+    TrackRow::narrowStrips = shouldBeNarrow;
+    if (auto* s = appProperties.getUserSettings()) s->setValue ("narrowStrips", shouldBeNarrow);
+    for (auto* r : rows) r->resized();
+    if (masterRow) masterRow->resized();
+    resized();
+}
+
 void MainComponent::showZoomMenu()
 {
     auto* sc = findParentComponentOfClass<ScaledContent>();
@@ -2912,9 +3045,12 @@ void MainComponent::showZoomMenu()
     for (int z : { 70, 80, 90, 100, 110, 125, 150, 175, 200 })
         m.addItem (z, String (z) + "%", true, z == cur);
     m.addSeparator();
+    m.addItem (2, "Colonne strette (piu' tracce nella finestra)", true, TrackRow::narrowStrips);
     m.addItem (1, "Scorciatoie: Ctrl +  /  Ctrl -  /  Ctrl 0", false);
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&zoomButton), [sc = Component::SafePointer<ScaledContent> (sc)] (int r)
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&zoomButton),
+                     [sc = Component::SafePointer<ScaledContent> (sc), safe = Component::SafePointer<MainComponent> (this)] (int r)
     {
+        if (r == 2 && safe != nullptr) { safe->setNarrowStrips (! TrackRow::narrowStrips); return; }
         if (sc != nullptr && r >= 50) sc->setZoom ((float) r / 100.0f);
     });
 }

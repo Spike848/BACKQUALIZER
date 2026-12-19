@@ -435,6 +435,121 @@ namespace DspSelfTest
         return log;
     }
 
+    /** Silenzio: riduzione rumore "congelata" e tracce in pausa. Stesso risultato, meno CPU. */
+    inline String silenceTest()
+    {
+        String log;
+        MidiBuffer midi;
+        auto signalAt = [] (int64 k, Random& rnd)
+        {
+            return (rnd.nextFloat() - 0.5f) * 0.05f + 0.2f * (float) std::sin (k * 0.05);
+        };
+        // 1) riduzione rumore da sola: 1 s segnale, 3 s silenzio digitale, 2 s segnale
+        {
+            std::unique_ptr<AudioPluginInstance> fx[2];
+            double silentSecs[2] {};
+            std::vector<float> out[2], input;
+            bool frozenSeen = false;
+            for (int f = 0; f < 2; ++f)
+            {
+                fx[f] = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
+                fx[f]->setRateAndBufferSizeDetails (48000.0, 256);
+                fx[f]->prepareToPlay (48000.0, 256);
+                auto* nr = dynamic_cast<AuditionFx::NoiseReduction*> (fx[f].get());
+                if (nr == nullptr || ! nr->isAvailable()) return "Riduzione rumore non disponibile\n";
+                nr->freezeWhenSilent = f == 0;
+                Random rnd (5);
+                AudioBuffer<float> b (2, 256);
+                int64 k = 0;
+                for (int bl = 0; bl < 48000 * 6 / 256; ++bl)
+                {
+                    const bool silent = bl >= 187 && bl < 750;
+                    for (int i = 0; i < 256; ++i, ++k)
+                    {
+                        const float x = silent ? 0.0f : signalAt (k, rnd);
+                        b.setSample (0, i, x); b.setSample (1, i, x);
+                        if (f == 0) input.push_back (x);
+                    }
+                    const auto t0 = Time::getHighResolutionTicks();
+                    fx[f]->processBlock (b, midi);
+                    if (silent) silentSecs[f] += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                    if (f == 0 && silent && nr->isFrozen()) frozenSeen = true;
+                    for (int i = 0; i < 256; ++i) out[f].push_back (b.getSample (0, i));
+                }
+            }
+            // dopo la ripresa (ultimo secondo): ritardo misurato (correlazione con l'ingresso) e livello, con e senza congelamento
+            auto measure = [&] (const std::vector<float>& o, int& lag, double& rms)
+            {
+                const int from = 48000 * 5, to = 48000 * 6 - 4000;
+                double best = -1.0e30; lag = 0;
+                for (int L = 1500; L <= 2400; ++L)
+                {
+                    double s = 0;
+                    for (int i = from; i < to; i += 2) s += (double) o[(size_t) i] * input[(size_t) (i - L)];
+                    if (s > best) { best = s; lag = L; }
+                }
+                double e = 0; for (int i = from; i < to; ++i) e += (double) o[(size_t) i] * o[(size_t) i];
+                rms = std::sqrt (e / (to - from));
+            };
+            int lag0 = 0, lag1 = 0; double rms0 = 0, rms1 = 0;
+            measure (out[0], lag0, rms0);
+            measure (out[1], lag1, rms1);
+            log << "Riduzione rumore nel silenzio (3 s): CPU " << String (silentSecs[1] / 3.0 * 100.0, 2) << "% -> " << String (silentSecs[0] / 3.0 * 100.0, 2)
+                << "% (congelata: " << (frozenSeen ? "si'" : "NO") << "); dopo la ripresa: ritardo " << lag0 << " campioni (senza congelamento "
+                << lag1 << ", dichiarato " << fx[0]->getLatencySamples() << "), livello " << String (Decibels::gainToDecibels ((float) rms0), 1)
+                << " dB (senza " << String (Decibels::gainToDecibels ((float) rms1), 1) << " dB)\n";
+        }
+        // 2) motore: 4 tracce (10 compressori multibanda + EQ), 1 s segnale, 4 s silenzio, 1 s segnale
+        {
+            double silentSecs[2] {};
+            std::vector<float> out[2];
+            int asleepSeen = 0;
+            float firstAfter = 0.0f;
+            for (int sl = 0; sl < 2; ++sl)
+            {
+                AudioPluginFormatManager fm;
+                AudioEngine engine (fm);
+                engine.prepareForTest (48000.0, 256, 2, 2);
+                engine.multiCoreEnabled = false;
+                engine.sleepWhenSilent = sl == 0;
+                for (int t = 0; t < 4; ++t)
+                {
+                    auto* tr = engine.addTrack ("T" + String (t), Colours::white);
+                    tr->inRoute = { "", 0, true };
+                    engine.applyRouting (*tr, nullptr, nullptr, true, false);
+                    String err;
+                    for (int j = 0; j < 10; ++j) engine.addPlugin (*tr, AuditionFx::describe (AuditionFx::infos()[6]), err);
+                    if (auto* e = engine.addPlugin (*tr, AuditionFx::describe (AuditionFx::infos()[1]), err))
+                    { setParam (*e->instance, "b1On", 1.0f); setParam (*e->instance, "b1Gain", 3.0f); }
+                }
+                AudioBuffer<float> in (2, 256), o (2, 256);
+                Random rnd (9);
+                int64 k = 0;
+                for (int bl = 0; bl < 48000 * 6 / 256; ++bl)
+                {
+                    const bool silent = bl >= 187 && bl < 937;
+                    for (int i = 0; i < 256; ++i, ++k)
+                    {
+                        const float x = silent ? 0.0f : signalAt (k, rnd);
+                        in.setSample (0, i, x); in.setSample (1, i, x);
+                    }
+                    const auto t0 = Time::getHighResolutionTicks();
+                    engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, o.getArrayOfWritePointers(), 2, 256, {});
+                    if (silent) silentSecs[sl] += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                    if (sl == 0 && bl == 930) for (auto& t : engine.getTracks()) asleepSeen += t->asleep.load() ? 1 : 0;
+                    if (sl == 0 && bl == 937) firstAfter = o.getMagnitude (0, 0, 256);
+                    for (int i = 0; i < 256; ++i) out[sl].push_back (o.getSample (0, i));
+                }
+            }
+            float diff = 0, peak = 0;
+            for (size_t i = 0; i < out[0].size(); ++i) { diff = jmax (diff, std::abs (out[0][i] - out[1][i])); peak = jmax (peak, std::abs (out[1][i])); }
+            log << "Tracce in pausa nel silenzio (4 tracce con 10 multibanda, 4 s): CPU " << String (silentSecs[1] / 4.0 * 100.0, 2) << "% -> " << String (silentSecs[0] / 4.0 * 100.0, 2)
+                << "%, tracce in pausa " << asleepSeen << "/4, primo blocco col segnale di ritorno: picco " << String (firstAfter, 3)
+                << ", differenza massima in uscita " << String (Decibels::gainToDecibels (diff / jmax (1.0e-9f, peak), -200.0f), 1) << " dB rispetto al picco\n";
+        }
+        return log;
+    }
+
     /** 6 tracce con riduzione rumore DeepFilterNet: un core contro piu' core. L'uscita deve essere identica. */
     inline String multiCoreTest (bool deepFilter = true)
     {
@@ -574,6 +689,7 @@ namespace DspSelfTest
         log << "\n== Effetti integrati ==\n" << builtinTests();
         log << "\n== Piu' core (6 tracce con DeepFilterNet + EQ) ==\n" << multiCoreTest();
         log << "\n== Piu' core (6 tracce con 40 compressori multibanda) ==\n" << multiCoreTest (false);
+        log << "\n== Silenzio ==\n" << silenceTest();
         log << "\n== CPU (percentuale di un core) ==\n" << cpuTests();
         return log;
     }

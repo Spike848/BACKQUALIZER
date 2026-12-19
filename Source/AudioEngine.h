@@ -332,6 +332,9 @@ struct Track
     std::atomic<float> pan          { 0.0f };
     std::atomic<bool>  mute         { false };
     std::atomic<bool>  loading      { false };   // plugin ancora in caricamento: la traccia resta muta
+    std::atomic<bool>  asleep       { false };   // ingresso e uscita in silenzio da un po': plugin fermi (niente CPU)
+    int silentRun = 0;                           // campioni consecutivi con ingresso e uscita in silenzio
+    int sleepProbe = 0;                          // in pausa: campioni dall'ultimo blocco di controllo
     std::atomic<bool>  solo         { false };
 
     std::atomic<float> peakL { 0.0f }, peakR { 0.0f };
@@ -953,7 +956,40 @@ private:
                 }
             }
 
+            // sospensione: ingresso e uscita in silenzio da 2 secondi -> i plugin si fermano finche' non torna segnale.
+            // Riprendono dallo stato in cui erano (silenzio), quindi il primo blocco con segnale e' elaborato normalmente.
+            // Solo tracce con un ingresso vero e senza strumenti (che suonano anche senza ingresso).
+            // Ingresso "silenzioso" = sotto -120 dBFS: anche un segnale debolissimo che la catena amplifica sveglia la traccia.
+            constexpr float inSilence = 1.0e-6f, outSilence = 3.0e-5f;
+            const bool sleepOn = sleepWhenSilent.load() && ! t.plugins.empty() && t.inCh >= 0 && ! hasInstrument (t);
+            const float inPeak = sleepOn ? juce::jmax (b.getMagnitude (0, 0, n), b.getMagnitude (1, 0, n)) : 1.0f;
+            if (sleepOn && inPeak < inSilence && t.asleep.load() && t.fadeLeft <= 0)
+            {
+                // ogni 250 ms la catena gira comunque un blocco: se un plugin produce suono da solo, la traccia si sveglia
+                t.sleepProbe += n;
+                if (t.sleepProbe < (int) (0.25 * sampleRate))
+                {
+                    for (auto& s : t.plugins) s->cpuLoad = 0.0f;
+                    b.clear (0, 0, n);
+                    b.clear (1, 0, n);
+                    applyFader (t, n, audible);
+                    t.routeThisBlock = true;
+                    return;
+                }
+                t.sleepProbe = 0;
+            }
+
             processWithFade (t, n);
+
+            if (sleepOn)
+            {
+                const float outPeak = juce::jmax (b.getMagnitude (0, 0, n), b.getMagnitude (1, 0, n));
+                const bool quiet = inPeak < inSilence && outPeak < outSilence && t.fadeLeft <= 0;
+                t.silentRun = quiet ? juce::jmin (t.silentRun + n, 1 << 30) : 0;
+                t.asleep = t.silentRun >= (int) (2.0 * sampleRate);
+                if (! t.asleep.load()) t.sleepProbe = 0;
+            }
+            else { t.silentRun = 0; t.asleep = false; }
 
             // MONO anche dopo i plugin: L e R escono identici, campione per campione
             if (t.monoToStereo.load())
@@ -965,6 +1001,15 @@ private:
 
             applyFader (t, n, audible);
             t.routeThisBlock = true;
+    }
+
+    /** Strumenti o plugin MIDI suonano anche senza ingresso: quelle tracce non vanno mai in pausa. */
+    static bool hasInstrument (const Track& t)
+    {
+        for (auto& s : t.plugins)
+            if (s->description.isInstrument || (s->instance != nullptr && (s->instance->acceptsMidi() || s->instance->producesMidi())))
+                return true;
+        return false;
     }
 
     /** Tutte le tracce: su un core, oppure su piu' core quando il carico lo giustifica. */
@@ -1025,6 +1070,9 @@ public:
     std::atomic<juce::uint32> lastOverloadMs { 0 };
     /** Blocco piu' pesante dall'ultima lettura (1.0 = tutto il tempo disponibile). */
     std::atomic<float> worstBlockLoad { 0.0f };
+
+    /** Tracce in silenzio (ingresso e uscita) da 2 s: plugin sospesi finche' non torna il segnale. */
+    std::atomic<bool> sleepWhenSilent { true };
 
     /** Se false tutte le tracce girano sul thread audio (impostazione "usa piu' core"). */
     std::atomic<bool> multiCoreEnabled { true };

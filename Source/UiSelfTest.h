@@ -143,11 +143,28 @@ namespace UiSelfTest
                     dbBest = jmin (dbBest, Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0) / 300.0);
                 }
             }
+            double vBest = 1.0e9;
+            {
+                DbMeter d; d.setVertical (true); d.setSize (80, 260);
+                Image part (Image::RGB, 80, 260, true);
+                Graphics g (part);
+                for (int series = 0; series < 10; ++series)
+                {
+                    const auto t0 = Time::getHighResolutionTicks();
+                    for (int f = 0; f < 300; ++f)
+                    {
+                        d.setLevels (rnd.nextFloat(), rnd.nextFloat(), 0.05f, 0.04f);
+                        d.paintEntireComponent (g, true);
+                    }
+                    vBest = jmin (vBest, Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0) / 300.0);
+                }
+            }
             String log;
             log << "ridisegno di un meter (260x26): " << String (dbBest * 1000.0, 4) << " ms\n";
+            log << "ridisegno di un meter verticale (80x260): " << String (vBest * 1000.0, 4) << " ms\n";
             log << "giro del timer: " << String (timerSecs / frames * 1000.0, 3) << " ms\n"
                 << "ridisegno completo 1500x860: " << String (paintSecs / frames * 1000.0, 2) << " ms\n"
-                << "ridisegno di una riga traccia: " << String (meterSecs / frames * 1000.0, 3) << " ms\n";
+                << "ridisegno completo di una colonna (solo hover/selezione; durante l'audio si ridisegna solo il meter): " << String (meterSecs / frames * 1000.0, 3) << " ms\n";
             dir.getChildFile ("prestazioni.txt").replaceWithText (log);
         }
 
@@ -158,6 +175,12 @@ namespace UiSelfTest
         mc->setLocked (true);
         pump();
         save (sc, dir.getChildFile ("main_bloccato.png"));
+        mc->setLocked (false);
+        mc->setNarrowStrips (true);
+        pump();
+        save (sc, dir.getChildFile ("main_strette.png"));
+        mc->setNarrowStrips (false);
+        pump();
         mc->setLocked (false);
     }
 
