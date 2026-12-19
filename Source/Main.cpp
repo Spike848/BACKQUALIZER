@@ -9,6 +9,7 @@
 #include "DspSelfTest.h"
 #include "UiSelfTest.h"
 #include "StartupTest.h"
+#include "PluginProbe.h"
 
 class BackqualizerApp : public juce::JUCEApplication
 {
@@ -109,6 +110,12 @@ public:
         if (args[0] == "--test-sesx")
         {
             runSesxTest (juce::File (args[1].unquoted()), juce::File (args[2].unquoted()), juce::File (args[3].unquoted()));
+            quit();
+            return;
+        }
+        if (args[0] == "--test-plugin" && args.size() > 3)
+        {
+            juce::File (args[3].unquoted()).replaceWithText (PluginProbe::run (juce::File (args[1].unquoted()), args[2].unquoted()));
             quit();
             return;
         }
