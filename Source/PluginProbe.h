@@ -494,6 +494,7 @@ namespace PluginProbe
     inline String overrides;
     inline double stepFreq = 300.0;   // "f=..." nelle sostituzioni
     inline bool stepOnly = false;     // "solo=1": solo i salti di livello
+    inline bool burstOnly = false;    // "burst=1": rilascio dopo raffiche di durata diversa
     inline bool phaseOnly = false;    // "fase=1": fase del tono a riposo e compresso
     inline String compareFile (AudioPluginInstance& ref, int procIdx, int modeIdx, const File& wav, float amountPct, int modeSel)
     {
@@ -834,6 +835,33 @@ namespace PluginProbe
         auto on = pr.run (nz);
         s << "LAT " << measureDelay (nz, on, sr) << "\n";
         const double freqs[] = { 60, 100, 130, 158, 200, 250, 316, 400, 500, 632, 800, 1000, 1500, 2500, 5000 };
+        if (burstOnly)
+        {
+            const int d = measureDelay (nz, on, sr);
+            for (double ms : { 2.0, 5.0, 10.0, 30.0, 100.0, 400.0 })
+                for (double hi : { -10.0, -18.0 })
+                {
+                    const double fT = stepFreq, secA = 1.0, secB = ms / 1000.0;
+                    Vec in ((size_t) ((secA + secB + 0.6) * sr)), env (in.size());
+                    for (size_t i = 0; i < in.size(); ++i)
+                    {
+                        const double t = (double) i / sr;
+                        env[i] = (float) std::pow (10.0, (t >= secA && t < secA + secB ? hi : -50.0) / 20.0);
+                        in[i] = (float) (env[i] * std::sin (MathConstants<double>::twoPi * fT * t));
+                    }
+                    auto o = pr.run (in);
+                    const int win = (int) std::round (sr / fT) * 2;
+                    s << "BURST " << ms << " " << hi << " :";
+                    for (double t : { 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 60.0, 80.0, 120.0, 200.0, 300.0 })
+                    {
+                        const double tt = secA + secB + t / 1000.0;
+                        const size_t c = (size_t) (tt * sr) + (size_t) jmax (0, d), from = c - (size_t) win / 2;
+                        s << " " << String (db (toneAmp (o, from, (size_t) win, fT, sr) / env[(size_t) (tt * sr)]), 3);
+                    }
+                    s << "\n";
+                }
+            return s;
+        }
         if (phaseOnly)
         {
             for (double f : freqs)
@@ -982,9 +1010,86 @@ namespace PluginProbe
         }
     }
 
+
+    /** Riduzione istantanea con voce a sinistra e tono debole (seno e poi coseno) a destra: con il collegamento
+        stereo la destra esce come tono x guadagno istantaneo, senza voce. Scrive il guadagno (dB, a centro banda
+        convertito in riduzione) ogni 12 campioni per il plugin e per il nostro. */
+    inline String stereoGrTrace (AudioPluginInstance& ref, const File& wav, const File& outDir)
+    {
+        AudioFormatManager afm; afm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> rd (afm.createReaderFor (wav));
+        if (rd == nullptr) return "File audio non leggibile\n";
+        const double sr = 48000.0;
+        const int total = (int) jmin<int64> (rd->lengthInSamples, (int64) (rd->sampleRate * 60));
+        AudioBuffer<float> fb ((int) rd->numChannels, total);
+        rd->read (&fb, 0, total, 0, true, true);
+        Vec base ((size_t) total);
+        for (int i = 0; i < total; ++i) { float v = 0; for (int c = 0; c < fb.getNumChannels(); ++c) v += fb.getSample (c, i); base[(size_t) i] = v / (float) fb.getNumChannels(); }
+        double act = 0; int na = 0;
+        for (size_t i = 0; i + 480 < base.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += base[i + k] * base[i + k]; e /= 480; if (e > 1e-6) { act += e; ++na; } }
+        const double gl = std::pow (10.0, SystemStats::getEnvironmentVariable ("BQ_LEVEL", "-24").getDoubleValue() / 20.0) / std::sqrt (act / jmax (1, na) + 1e-20);
+        for (auto& x : base) x = (float) (x * gl);
+        const double fT = SystemStats::getEnvironmentVariable ("BQ_TONEF", "316").getDoubleValue(), aT = std::pow (10.0, -50.0 / 20.0);
+        const double w = MathConstants<double>::twoPi * fT / sr;
+        const double f4 = std::pow (fT, 4.0), Hm = (f4 / (f4 + std::pow (158.03, 4.0))) * (std::pow (632.12, 4.0) / (f4 + std::pow (632.12, 4.0)));
+
+        auto runStereo = [&] (AudioPluginInstance& p, bool cosTone, Vec& outR)
+        {
+            p.prepareToPlay (sr, 256);
+            const int bs = 256, pre = (int) sr;
+            AudioBuffer<float> b (2, bs); MidiBuffer m;
+            const int n = pre + (int) base.size() + 4000;
+            outR.assign ((size_t) n, 0.0f);
+            for (int pos = 0; pos < n; pos += bs)
+            {
+                for (int i = 0; i < bs; ++i)
+                {
+                    const int k = pos + i - pre;
+                    const bool in = k >= 0 && k < (int) base.size();
+                    b.setSample (0, i, in ? base[(size_t) k] : 0.0f);
+                    b.setSample (1, i, k >= -pre / 2 ? (float) (aT * (cosTone ? std::cos (w * k) : std::sin (w * k))) : 0.0f);
+                }
+                p.processBlock (b, m);
+                for (int i = 0; i < bs && pos + i < n; ++i) outR[(size_t) (pos + i)] = b.getSample (1, i);
+            }
+            outR.erase (outR.begin(), outR.begin() + pre);
+        };
+        auto mine = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[10]));
+        mine->setRateAndBufferSizeDetails (sr, 256);
+        String s;
+        std::vector<float> traces[2];
+        for (int which = 0; which < 2; ++which)
+        {
+            auto& p = which == 0 ? ref : *mine;
+            p.prepareToPlay (sr, 256);
+            const int lat = p.getLatencySamples();
+            Vec rs, rc;
+            runStereo (p, false, rs); runStereo (p, true, rc);
+            auto& tr = traces[which];
+            for (size_t i = 0; i + (size_t) lat < rs.size() && i < base.size(); i += 12)
+            {
+                // y_s + j y_c = a * F * j e^{-jwk}... demodulazione esatta: (y_c + j y_s) * e^{-j w k}
+                const double k = (double) i;
+                const std::complex<double> z (rc[i + (size_t) lat], rs[i + (size_t) lat]);
+                const auto gC = z * std::polar (1.0, -w * k) / aT;
+                const double amp = std::abs (gC);
+                const double g = 1.0 - (1.0 - amp) / Hm;
+                tr.push_back ((float) (-20.0 * std::log10 (jmax (1.0e-6, g))));
+            }
+            s << (which == 0 ? "rif" : "nostro") << " latenza " << lat << "\n";
+        }
+        const size_t nn = jmin (traces[0].size(), traces[1].size());
+        std::vector<float> both (nn * 2);
+        for (size_t i = 0; i < nn; ++i) { both[2 * i] = traces[0][i]; both[2 * i + 1] = traces[1][i]; }
+        outDir.getChildFile ("grs.f32").replaceWithData (both.data(), both.size() * sizeof (float));
+        outDir.getChildFile ("x.f32").replaceWithData (base.data(), base.size() * sizeof (float));
+        return s + "punti " + String ((int) nn) + "\n";
+    }
+
     inline String compareDynFile (AudioPluginInstance& ref, const File& wav)
     {
         String s;
+
         AudioFormatManager afm; afm.registerBasicFormats();
         std::unique_ptr<AudioFormatReader> rd (afm.createReaderFor (wav));
         if (rd == nullptr) return "File audio non leggibile\n";
@@ -1129,6 +1234,33 @@ namespace PluginProbe
             for (int i = 0; i < params.size(); ++i) if (params[i]->getName (64).containsIgnoreCase ("mode")) modeIdx = i;
             if (bands == 6) return out + curveGrid (p, params);
             if (bands == 7) return out + compareDynFile (p, wav);
+            if (bands == 10) return out + stereoGrTrace (p, wav, File (SystemStats::getEnvironmentVariable ("BQ_OUTDIR", "")));
+            if (bands == 9)
+            {
+                // voce normalizzata e uscita del plugin (allineata) in float32 binario, per l'analisi esterna
+                AudioFormatManager afm; afm.registerBasicFormats();
+                std::unique_ptr<AudioFormatReader> rd (afm.createReaderFor (wav));
+                if (rd == nullptr) return out + "File audio non leggibile\n";
+                const int total = (int) jmin<int64> (rd->lengthInSamples, (int64) (rd->sampleRate * 60));
+                AudioBuffer<float> fb ((int) rd->numChannels, total);
+                rd->read (&fb, 0, total, 0, true, true);
+                Vec base ((size_t) total);
+                for (int i = 0; i < total; ++i) { float v = 0; for (int c = 0; c < fb.getNumChannels(); ++c) v += fb.getSample (c, i); base[(size_t) i] = v / (float) fb.getNumChannels(); }
+                double act = 0; int na = 0;
+                for (size_t i = 0; i + 480 < base.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += base[i + k] * base[i + k]; e /= 480; if (e > 1e-6) { act += e; ++na; } }
+                const double gl = std::pow (10.0, SystemStats::getEnvironmentVariable ("BQ_LEVEL", "-24").getDoubleValue() / 20.0) / std::sqrt (act / jmax (1, na) + 1e-20);
+                for (auto& x : base) x = (float) (x * gl);
+                Probe pr { p };
+                Vec nz (48000); { Random r (7); for (auto& x : nz) x = (r.nextFloat() * 2.0f - 1.0f) * 0.01f; }
+                const int dd = measureDelay (nz, pr.run (nz), 48000.0);
+                auto o = pr.run (base);
+                const File dir (SystemStats::getEnvironmentVariable ("BQ_OUTDIR", ""));
+                dir.getChildFile ("x.f32").replaceWithData (base.data(), base.size() * sizeof (float));
+                Vec al (base.size(), 0.0f);
+                for (size_t i = 0; i + (size_t) dd < o.size(); ++i) al[i] = o[i + (size_t) dd];
+                dir.getChildFile ("y.f32").replaceWithData (al.data(), al.size() * sizeof (float));
+                return out + "ritardo " + String (dd) + ", campioni " + String ((int) base.size()) + "\n";
+            }
             if (bands == 5)
             {
                 for (auto& kv : StringArray::fromTokens (overrides, ",", ""))
@@ -1137,6 +1269,7 @@ namespace PluginProbe
                     if (key == "f") { stepFreq = kv.fromFirstOccurrenceOf ("=", false, false).getDoubleValue(); continue; }
                     if (key == "solo") { stepOnly = true; continue; }
                     if (key == "fase") { phaseOnly = true; continue; }
+                    if (key == "burst") { burstOnly = true; continue; }
                     const int i = key.getIntValue();
                     if (isPositiveAndBelow (i, params.size()))
                     {

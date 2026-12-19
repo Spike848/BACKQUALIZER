@@ -121,7 +121,7 @@ public:
         {
             PluginProbe::sweepTiming = args.size() > 6 && args[6] == "tempi";
             PluginProbe::overrides = args.size() > 5 && args[4] == "dinamica" ? args[5].unquoted() : juce::String();
-            juce::File (args[3].unquoted()).replaceWithText (PluginProbe::run (juce::File (args[1].unquoted()), args[2].unquoted(), args.size() > 4 && args[4] == "dettagli", args.size() > 4 && args[4] == "confronta", args.size() > 5 && (args[4] == "voce" || args[4] == "voce-dinamica") ? juce::File (args[5].unquoted()) : juce::File(), args.size() > 4 && args[4] == "bande" ? 1 : args.size() > 4 && args[4] == "mappa" ? 2 : args.size() > 4 && args[4] == "mappa-nostro" ? 3 : args.size() > 4 && args[4] == "impulso" ? 4 : args.size() > 4 && args[4] == "dinamica" ? 5 : args.size() > 4 && args[4] == "curve" ? 6 : args.size() > 4 && args[4] == "voce-dinamica" ? 7 : 0));
+            juce::File (args[3].unquoted()).replaceWithText (PluginProbe::run (juce::File (args[1].unquoted()), args[2].unquoted(), args.size() > 4 && args[4] == "dettagli", args.size() > 4 && args[4] == "confronta", args.size() > 5 && (args[4] == "voce" || args[4] == "voce-dinamica" || args[4] == "voce-uscita" || args[4] == "voce-stereo") ? juce::File (args[5].unquoted()) : juce::File(), args.size() > 4 && args[4] == "bande" ? 1 : args.size() > 4 && args[4] == "mappa" ? 2 : args.size() > 4 && args[4] == "mappa-nostro" ? 3 : args.size() > 4 && args[4] == "impulso" ? 4 : args.size() > 4 && args[4] == "dinamica" ? 5 : args.size() > 4 && args[4] == "curve" ? 6 : args.size() > 4 && args[4] == "voce-dinamica" ? 7 : args.size() > 4 && args[4] == "voce-uscita" ? 9 : args.size() > 4 && args[4] == "voce-stereo" ? 10 : 0));
             quit();
             return;
         }
