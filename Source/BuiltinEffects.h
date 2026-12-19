@@ -261,77 +261,146 @@ namespace AuditionFx
     public:
         explicit DeEsser (const Info& i) : EffectBase (i)
         {
-            freq      = addFloat ("freq", "Frequenza", 2000.0f, 12000.0f, 6000.0f, "Hz", 0, 6000.0f);
-            threshold = addFloat ("threshold", "Soglia", -60.0f, 0.0f, -30.0f, "dB", 1);
+            freq      = addFloat ("freq", "Inizio banda", 2000.0f, 12000.0f, 5000.0f, "Hz", 0, 6000.0f);
+            threshold = addFloat ("threshold", "Soglia (classica)", -60.0f, 0.0f, -30.0f, "dB", 1);
             range     = addFloat ("range", "Riduzione massima", 0.0f, 24.0f, 10.0f, "dB", 1);
             mode      = addChoice ("mode", "Modo", { "Solo sibilanti (banda)", "Tutto il segnale" }, 0);
-            listen    = addBool ("listen", "Ascolta le sibilanti", false);
+            listen    = addBool ("listen", "Ascolta cosa viene tolto", false);
+            freqHi    = addFloat ("freqHi", "Fine banda", 6000.0f, 20000.0f, 12000.0f, "Hz", 0, 11000.0f);
+            detect    = addChoice ("detect", "Rilevamento", { "Intelligente (indipendente dal volume)", "Classico (soglia fissa)" }, 0);
+            sens      = addFloat ("sens", "Sensibilita'", 0.0f, 100.0f, 50.0f, "%", 0);
         }
 
-        void prepareToPlay (double sr, int) override { sampleRate = sr; side.reset(); shelf.reset(); shelf.c = {}; shelfDb = 0.0; env = 0.0; gr = 0.0; lastFreq = -1.0f; }
+        /** Rilevamento intelligente: di quanti dB la banda delle "s" deve superare il resto della voce per intervenire. */
+        static double relThresholdFor (double sensitivity) { return 6.0 - 0.24 * sensitivity; }   // 0% -> +6 dB, 50% -> -6 dB, 100% -> -18 dB
+
+        void prepareToPlay (double sr, int) override
+        {
+            sampleRate = sr;
+            // FIR a fase lineare: transizione di circa 1 kHz a qualsiasi frequenza della scheda
+            taps = juce::jlimit (63, 511, (int) std::lround (191.0 * sr / 48000.0) | 1);
+            half = (taps - 1) / 2;
+            h.assign ((size_t) taps, 0.0f);
+            for (auto& x : hist) x.assign ((size_t) (2 * taps), 0.0f);
+            pos = 0;
+            lastF1 = lastF2 = -1.0f;
+            detBand.reset(); detBand2.reset(); detLow.reset(); detLow2.reset();
+            eBand = eRest = 0.0; gr = 0.0;
+            setLatencySamples (half);   // look-ahead: il rilevatore vede il segnale prima di quando viene corretto
+        }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
-            if (freq->get() != lastFreq)
-            {
-                lastFreq = freq->get();
-                side.c = Biquad::pass2 (sampleRate, jmin (lastFreq * 0.8, sampleRate * 0.45), 0.7071, true);   // rilevatore: sopra la frequenza delle "s"
-                shelfFreq = jmin ((double) lastFreq * 0.6, sampleRate * 0.4);
-                shelfDb = 1.0e9;   // ricalcola
-            }
-            const double thr = threshold->get(), maxRed = range->get();
-            const double ca = coef (0.5, sampleRate), cr = coef (60.0, sampleRate);
-            const double envA = coef (0.2, sampleRate), envR = coef (20.0, sampleRate);
-            const bool band = mode->getIndex() == 0, solo = listen->get();
-            float minGr = 0.0f;
+            updateFilters();
+            const bool intelligent = detect->getIndex() == 0, band = mode->getIndex() == 0, solo = listen->get();
+            const double maxRed = range->get(), thr = threshold->get(), relThr = relThresholdFor (sens->get());
+            const double cE = coef (1.5, sampleRate);                  // energie: circa 1,5 ms
+            const double ca = coef (0.5, sampleRate), cr = coef (50.0, sampleRate);
+            float minGr = 0.0f, act = -100.0f;
             for (int i = 0; i < n; ++i)
             {
-                float det = 0.0f;
-                float hi[2] {};
-                for (int c = 0; c < nc; ++c)
-                {
-                    hi[c] = side.process (b.getSample (c, i), c);   // banda delle "s" (rilevatore e ascolto)
-                    det = jmax (det, std::abs (hi[c]));
-                }
-                env = det + (det > env ? envA : envR) * (env - det);
-                const double over = dB (env) - thr;
-                const double target = over > 0.0 ? -jmin (maxRed, over * 0.75) : 0.0;   // circa 4:1, limitata
-                gr = target + (target < gr ? ca : cr) * (gr - target);
-                const float g = (float) fromDb (gr);
-                // modo banda: scaffale sulle alte la cui attenuazione segue la riduzione (aggiornato ogni 8 campioni):
-                // alla frequenza scelta e sopra si toglie davvero la "riduzione" indicata, sotto non cambia nulla
-                if (band && ! solo && (i & 7) == 0 && std::abs (gr - shelfDb) > 0.05)
-                {
-                    shelfDb = gr;
-                    shelf.c = Biquad::highShelf2 (sampleRate, shelfFreq, gr);
-                }
+                // rilevatore (IIR, senza ritardo) sul segnale in ingresso: banda delle "s" e resto della voce
+                double pb = 0.0, pr = 0.0;
                 for (int c = 0; c < nc; ++c)
                 {
                     const float x = b.getSample (c, i);
+                    const float bb = detBand2.process (detBand.process (x, c), c);
+                    const float lo = detLow2.process (detLow.process (x, c), c);
+                    pb = jmax (pb, (double) bb * bb);
+                    pr = jmax (pr, (double) lo * lo);
+                }
+                eBand = pb + cE * (eBand - pb);
+                eRest = pr + cE * (eRest - pr);
+                const double bandDb = 10.0 * std::log10 (eBand + 1.0e-20) + 3.0;   // ~ dB di picco di una sinusoide
+
+                double target = 0.0;
+                if (intelligent)
+                {
+                    // quanto le "s" dominano sul resto: non dipende dal volume della voce
+                    const double rel = 10.0 * std::log10 ((eBand + 1.0e-20) / (eRest + 1.0e-12));
+                    const double over = softOver (rel - relThr, 4.0);
+                    if (bandDb > -60.0) target = -jmin (maxRed, over);
+                    act = jmax (act, (float) (rel - relThr));
+                }
+                else
+                {
+                    const double over = softOver (bandDb - thr, 4.0);
+                    target = -jmin (maxRed, over * 0.75);
+                    act = jmax (act, (float) (bandDb - thr));
+                }
+                gr = target + (target < gr ? ca : cr) * (gr - target);
+                const float g = (float) fromDb (gr), cut = 1.0f - g;
+
+                // percorso audio: banda delle "s" con FIR a fase lineare; alto + resto = ingresso ritardato, esatto
+                for (int c = 0; c < nc; ++c)
+                {
+                    auto& hb = hist[c];
+                    const float x = b.getSample (c, i);
+                    hb[(size_t) pos] = x;
+                    hb[(size_t) (pos + taps)] = x;
+                    const float* w = hb.data() + pos + 1;   // i "taps" campioni piu' recenti, dal piu' vecchio
+                    float s = 0.0f;
+                    for (int k = 0; k < taps; ++k) s += h[(size_t) k] * w[k];
+                    const float xd = w[half];
                     float y;
-                    if (solo)      y = band ? hi[c] * g : hi[c];
-                    else if (band) y = shelf.process (x, c);
-                    else           y = x * g;
+                    if (band) y = solo ? s * cut : xd - s * cut;
+                    else      y = solo ? xd * cut : xd * g;
                     b.setSample (c, i, y);
                 }
+                if (++pos >= taps) pos = 0;
                 minGr = jmin (minGr, (float) gr);
             }
             meterA = minGr;
+            meterB = act;   // quanto si e' sopra la soglia (dB), per l'indicatore dell'editor
         }
 
         bool readAudition (const XmlElement&) override { return false; }
         void writeAudition (XmlElement&) override {}
         AudioProcessorEditor* createEditor() override;
 
-        AudioParameterFloat *freq, *threshold, *range;
-        AudioParameterChoice* mode;
+        AudioParameterFloat *freq, *threshold, *range, *freqHi, *sens;
+        AudioParameterChoice *mode, *detect;
         AudioParameterBool* listen;
 
     private:
-        double sampleRate = 48000.0, env = 0.0, gr = 0.0;
-        StereoBiquad side, shelf;
-        double shelfFreq = 4000.0, shelfDb = 0.0;
-        float lastFreq = -1.0f;
+        static double softOver (double over, double knee)
+        {
+            if (over <= -knee * 0.5) return 0.0;
+            if (over >= knee * 0.5) return over;
+            const double x = over + knee * 0.5;
+            return x * x / (2.0 * knee);
+        }
+
+        void updateFilters()
+        {
+            const double nyq = sampleRate * 0.5;
+            const float f1 = (float) jmin ((double) freq->get(), nyq * 0.8);
+            const float f2 = (float) jmax ((double) f1 * 1.15, jmin ((double) freqHi->get(), nyq * 0.98));
+            if (f1 == lastF1 && f2 == lastF2) return;
+            lastF1 = f1; lastF2 = f2;
+            // passa-banda f1..f2 (oltre ~0,95 di Nyquist diventa un passa-alto) a finestra di Blackman
+            const bool toTop = f2 >= nyq * 0.95;
+            const double w1 = MathConstants<double>::twoPi * f1 / sampleRate, w2 = MathConstants<double>::twoPi * f2 / sampleRate;
+            for (int k = 0; k < taps; ++k)
+            {
+                const int m = k - half;
+                const double hp = m == 0 ? (toTop ? 1.0 : w2 / MathConstants<double>::pi) - w1 / MathConstants<double>::pi
+                                         : ((toTop ? (m == 0 ? 1.0 : 0.0) : std::sin (w2 * m) / (MathConstants<double>::pi * m)) - std::sin (w1 * m) / (MathConstants<double>::pi * m));
+                const double win = 0.42 - 0.5 * std::cos (MathConstants<double>::twoPi * k / (taps - 1)) + 0.08 * std::cos (2.0 * MathConstants<double>::twoPi * k / (taps - 1));
+                h[(size_t) k] = (float) (hp * win);
+            }
+            // rilevatore: banda f1..f2 e "resto della voce" sotto f1 (Butterworth del 4o ordine)
+            detBand.c  = Biquad::pass2 (sampleRate, f1, 0.5412, true);
+            detBand2.c = toTop ? Biquad::pass2 (sampleRate, f1, 1.3066, true) : Biquad::pass2 (sampleRate, f2, 0.7071, false);
+            detLow.c   = Biquad::pass2 (sampleRate, jmin ((double) f1 * 0.7, 4000.0), 0.5412, false);
+            detLow2.c  = Biquad::pass2 (sampleRate, jmin ((double) f1 * 0.7, 4000.0), 1.3066, false);
+        }
+
+        double sampleRate = 48000.0, eBand = 0.0, eRest = 0.0, gr = 0.0;
+        int taps = 191, half = 95, pos = 0;
+        std::vector<float> h, hist[2];
+        StereoBiquad detBand, detBand2, detLow, detLow2;
+        float lastF1 = -1.0f, lastF2 = -1.0f;
     };
 }

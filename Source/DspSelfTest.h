@@ -333,25 +333,101 @@ namespace DspSelfTest
             }
             log << "Multibanda 4:1 a -30 dB, 1 kHz forte: riduzione banda media " << String (dynamic_cast<AuditionFx::EffectBase&> (*m).meterB.load(), 1) << " dB\n";
         }
-        {   // de-esser: 7 kHz forte ridotto, 200 Hz intatto
-            auto d = makeFx (7, 256);
-            setParam (*d, "freq", 7000.0f); setParam (*d, "threshold", -30.0f);
-            for (double f : { 200.0, 7000.0 })
+        {   // de-esser: vocale finta (armoniche a 150 Hz, -6 dB/ottava) e "s" finta (rumore 5-10 kHz), a volumi diversi
+            auto vowel = [] (int64 k) { double s = 0; for (int h = 1; h <= 30; ++h) s += std::sin (MathConstants<double>::twoPi * 150.0 * h * k / 48000.0 + h) / h; return (float) (s * 0.35); };
+            AudioBuffer<float> sib (1, 48000);
             {
-                AudioBuffer<float> b (2, 256); int64 k = 0; double eIn = 0, eOut = 0;
-                for (int bl = 0; bl < 200; ++bl)
+                Random rnd (11);
+                AuditionFx::StereoBiquad hp1, hp2, lp1, lp2;
+                hp1.c = AuditionFx::Biquad::pass2 (48000.0, 5000.0, 0.54, true); hp2.c = AuditionFx::Biquad::pass2 (48000.0, 5000.0, 1.31, true);
+                lp1.c = AuditionFx::Biquad::pass2 (48000.0, 10000.0, 0.54, false); lp2.c = AuditionFx::Biquad::pass2 (48000.0, 10000.0, 1.31, false);
+                for (int i = 0; i < 48000; ++i) sib.setSample (0, i, lp2.process (lp1.process (hp2.process (hp1.process (rnd.nextFloat() * 2.0f - 1.0f, 0), 0), 0), 0));
+                sib.applyGain (1.0f / jmax (1.0e-6f, sib.getMagnitude (0, 0, 48000)));
+            }
+            for (int det = 0; det < 2; ++det)
+                for (int what = 0; what < 2; ++what)
+                    for (float levelDb : { -36.0f, -12.0f })
+                    {
+                        auto d = makeFx (7, 256);
+                        setParam (*d, "detect", (float) det);
+                        setParam (*d, "threshold", -30.0f);
+                        const float amp = Decibels::decibelsToGain (levelDb);
+                        AudioBuffer<float> b (2, 256); double eIn = 0, eOut = 0; int64 k = 0;
+                        for (int bl = 0; bl < 150; ++bl)
+                        {
+                            for (int i = 0; i < 256; ++i, ++k)
+                            {
+                                const float x = amp * (what == 0 ? vowel (k) : sib.getSample (0, (int) (k % 48000)));
+                                b.setSample (0, i, x); b.setSample (1, i, x);
+                            }
+                            if (bl >= 50) eIn += b.getRMSLevel (0, 0, 256);
+                            d->processBlock (b, midi);
+                            if (bl >= 50) eOut += b.getRMSLevel (0, 0, 256);
+                        }
+                        log << "De-esser " << (det == 0 ? "intelligente" : "classico") << ", " << (what == 0 ? "vocale" : "\"s\"") << " a "
+                            << String ((int) levelDb) << " dBFS: " << String (Decibels::gainToDecibels (eOut / eIn), 2) << " dB\n";
+                    }
+            // trasparenza: senza sibilanti l'uscita deve essere l'ingresso ritardato, identico
+            {
+                auto d = makeFx (7, 256);
+                AudioBuffer<float> b (2, 256); std::vector<float> in, out; int64 k = 0;
+                for (int bl = 0; bl < 100; ++bl)
                 {
-                    sine (b, k, f, f, 0.3f);
-                    if (bl >= 100) eIn += b.getRMSLevel (0, 0, 256);
+                    for (int i = 0; i < 256; ++i, ++k) { const float x = 0.3f * vowel (k); b.setSample (0, i, x); b.setSample (1, i, x); in.push_back (x); }
                     d->processBlock (b, midi);
-                    if (bl >= 100) eOut += b.getRMSLevel (0, 0, 256);
+                    for (int i = 0; i < 256; ++i) out.push_back (b.getSample (0, i));
                 }
-                log << "De-esser a " << String ((int) f) << " Hz: " << String (Decibels::gainToDecibels (eOut / eIn), 2) << " dB (riduzione rilevata "
-                    << String (dynamic_cast<AuditionFx::EffectBase&> (*d).meterA.load(), 1) << " dB)\n";
+                const int lat = d->getLatencySamples();
+                float diff = 0;
+                for (size_t i = 10000; i < out.size(); ++i) diff = jmax (diff, std::abs (out[i] - in[i - (size_t) lat]));
+                log << "De-esser senza sibilanti: differenza dall'ingresso " << String (Decibels::gainToDecibels (diff, -200.0f), 1)
+                    << " dBFS (latenza " << lat << " campioni = " << String (lat / 48.0, 2) << " ms)\n";
+            }
+        }
+        {   // qualita' della riduzione rumore: musica (accordo tenuto) + fruscio. Quanto rumore se ne va e quanto
+            // segnale resta (misurati separatamente processando lo stesso rumore e lo stesso segnale: il guadagno e' quasi lineare)
+            for (int mode = 0; mode < 3; ++mode)
+            {
+                auto run = [&] (bool withMusic, bool withNoise, float gatePct, bool post) -> double
+                {
+                    auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
+                    setParam (*nr, "engine", (float) mode);
+                    setParam (*nr, "intensity", 3.0f);
+                    setParam (*nr, "gate", gatePct);
+                    setParam (*nr, "postFilter", post ? 1.0f : 0.0f);
+                    nr->setRateAndBufferSizeDetails (48000.0, 256);
+                    nr->prepareToPlay (48000.0, 256);
+                    dynamic_cast<AuditionFx::NoiseReduction*> (nr.get())->freezeWhenSilent = false;
+                    AudioBuffer<float> b (2, 256); Random rnd (21); int64 k = 0; double e = 0;
+                    const int blocks = 48000 * 6 / 256;
+                    for (int bl = 0; bl < blocks; ++bl)
+                    {
+                        for (int i = 0; i < 256; ++i, ++k)
+                        {
+                            float x = 0.0f;
+                            if (withMusic) for (double f : { 220.0, 277.2, 329.6, 440.0, 880.0 }) x += 0.05f * (float) std::sin (MathConstants<double>::twoPi * f * k / 48000.0);
+                            if (withNoise) x += (rnd.nextFloat() - 0.5f) * 0.02f;
+                            b.setSample (0, i, x); b.setSample (1, i, x);
+                        }
+                        nr->processBlock (b, midi);
+                        if (bl > blocks / 2) e += b.getRMSLevel (0, 0, 256);
+                    }
+                    return e;
+                };
+                const double music = run (true, false, 0.0f, false), noise = run (false, true, 0.0f, false), both = run (true, true, 0.0f, false);
+                // riferimento: livelli senza elaborazione (stessa formula)
+                log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale")
+                    << ", accordo tenuto + fruscio (intensita' molto forte): rumore da solo " << String (Decibels::gainToDecibels (noise / (0.02 / std::sqrt (12.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1)
+                    << " dB, accordo da solo " << String (Decibels::gainToDecibels (music / (0.05 * std::sqrt (5.0 / 2.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1)
+                    << " dB, accordo + fruscio " << String (Decibels::gainToDecibels (both / (std::sqrt (0.0025 * 2.5 + 0.0004 / 12.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1) << " dB\n";
+                if (mode == 0)
+                    log << "  DeepFilterNet con pulizia extra, rumore da solo " << String (Decibels::gainToDecibels (run (false, true, 0.0f, true) / (0.02 / std::sqrt (12.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1) << " dB\n";
+                if (mode == 1)
+                    log << "  RNNoise con silenzio tra le parole 100%, rumore da solo " << String (Decibels::gainToDecibels (run (false, true, 100.0f, false) / (0.02 / std::sqrt (12.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1) << " dB\n";
             }
         }
         {   // riduzione rumore: voce finta (sinusoidi a impulsi) + rumore bianco
-            for (int mode = 0; mode < 2; ++mode)
+            for (int mode = 0; mode < 3; ++mode)
                 for (double sr : { 48000.0, 44100.0 })
                 {
                     auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
@@ -371,14 +447,14 @@ namespace DspSelfTest
                         secs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
                         if (bl > blocks / 3) eOut += b.getRMSLevel (0, 0, 256);
                     }
-                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : "RNNoise") << " a " << String ((int) sr) << " Hz, solo rumore bianco: "
+                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale") << " a " << String ((int) sr) << " Hz, solo rumore bianco: "
                         << String (Decibels::gainToDecibels (eOut / jmax (1.0e-12, eIn)), 1) << " dB, latenza "
                         << String (nr->getLatencySamples() * 1000.0 / sr, 1) << " ms, CPU stereo " << String (secs / 6.0 * 100.0, 2) << " %"
                         << (fx != nullptr && ! fx->isAvailable() ? "  (motori non inclusi)" : "") << "\n";
                 }
         }
         {   // intensita' "Media" (limite 12 dB) e verifica della latenza dichiarata con un segnale simile alla voce
-            for (int mode = 0; mode < 2; ++mode)
+            for (int mode = 0; mode < 3; ++mode)
                 for (double sr : { 48000.0, 44100.0 })
                 {
                     auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
@@ -427,7 +503,7 @@ namespace DspSelfTest
                         for (size_t i = (size_t) (sr * 0.5); i + (size_t) lag < outR.size() && i < (size_t) (sr * 2.0); ++i) s += in[i] * outR[i + (size_t) lag];
                         if (s > best) { best = s; bestLagR = lag; }
                     }
-                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : "RNNoise") << " a " << String ((int) sr) << " Hz, intensita' media: rumore "
+                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale") << " a " << String ((int) sr) << " Hz, intensita' media: rumore "
                         << String (Decibels::gainToDecibels (eOut / jmax (1.0e-12, eIn)), 1) << " dB; ritardo misurato "
                         << bestLag << " (R " << bestLagR << ") campioni, dichiarato " << nr->getLatencySamples() << "\n";
                 }

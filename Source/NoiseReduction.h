@@ -25,6 +25,8 @@ namespace AuditionFx
         virtual void setAttenuationLimit (float dB) = 0;
         /** Ritardo del motore in campioni a 48 kHz (oltre al blocco). */
         virtual int delay() const = 0;
+        /** Post-filtro (solo DeepFilterNet): toglie ancora un po' di rumore residuo. */
+        virtual void setPostFilter (bool) {}
     };
 
    #if BQ_HAVE_RNNOISE
@@ -73,19 +75,136 @@ namespace AuditionFx
             df_process_frame (st, tmp, out);
         }
         void setAttenuationLimit (float dB) override { if (st != nullptr) df_set_atten_lim (st, dB); }
+        void setPostFilter (bool on) override { if (st != nullptr) df_set_post_filter_beta (st, on ? 0.02f : 0.0f); }
         int delay() const override { return BQ_DEEPFILTER_DELAY; }
 
         DFState* st = nullptr;
     };
    #endif
 
+
+    /** Riduzione spettrale classica (MMSE-LSA, Ephraim-Malah) con stima automatica del rumore (statistiche minime).
+        Non e' addestrata sul parlato: rispetta musica, canto e strumenti; ottima per fruscio, ventole, ronzii costanti.
+        Finestra 960 campioni (20 ms) con sovrapposizione del 75%: 4 passi da 240 per ogni blocco da 480. */
+    struct SpectralEngine : DenoiseEngine
+    {
+        static constexpr int frame = 960, hop = 240, fftOrder = 10, fftSize = 1 << fftOrder, bins = fftSize / 2 + 1;
+        static constexpr int subLen = 40, numSub = 8;   // minimo su 8 x 40 passi da 5 ms = 1,6 s
+
+        SpectralEngine() : fft (fftOrder)
+        {
+            win.resize (frame);
+            for (int i = 0; i < frame; ++i) win[(size_t) i] = (float) std::sqrt (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * (i + 0.5) / frame));
+            inBuf.assign (frame, 0.0f);
+            ola.assign (frame, 0.0f);
+            buf.assign ((size_t) fftSize * 2, 0.0f);
+            for (auto* v : { &smooth, &noise, &prevGainPow, &gainPrev, &subMin, &curMin, &raw, &pw, &scratch })
+                v->assign (bins, 0.0f);
+            hist.assign ((size_t) (numSub * bins), 1.0e10f);
+            std::fill (curMin.begin(), curMin.end(), 1.0e10f);
+            std::fill (gainPrev.begin(), gainPrev.end(), 1.0f);
+        }
+
+        void process (const float* in, float* out) override
+        {
+            for (int part = 0; part < 480 / hop; ++part)
+                step (in + part * hop, out + part * hop);
+        }
+        void setAttenuationLimit (float dB) override { gMin = dB >= 99.0f ? 0.01f : std::pow (10.0f, -dB / 20.0f); }
+        int delay() const override { return frame - hop; }
+
+    private:
+        static float expint (float x)   // E1(x), approssimazione con errore < 1e-4 relativo
+        {
+            if (x < 1.0f)
+                return -0.57721566f - std::log (jmax (1.0e-12f, x)) + x - x * x * 0.25f + x * x * x / 18.0f - x * x * x * x / 96.0f;
+            return std::exp (-x) / x * (x * x + 2.334733f * x + 0.250621f) / (x * x + 3.330657f * x + 1.681534f);
+        }
+
+        void step (const float* in, float* out)
+        {
+            std::move (inBuf.begin() + hop, inBuf.end(), inBuf.begin());
+            std::copy (in, in + hop, inBuf.end() - hop);
+            std::fill (buf.begin(), buf.end(), 0.0f);
+            for (int i = 0; i < frame; ++i) buf[(size_t) i] = inBuf[(size_t) i] * win[(size_t) i];
+            fft.performRealOnlyForwardTransform (buf.data(), true);
+
+            ++frames;
+            const bool warm = frames < 20;
+            for (int k = 0; k < bins; ++k)
+            {
+                const float re = buf[(size_t) (2 * k)], im = buf[(size_t) (2 * k + 1)];
+                const float p = re * re + im * im + 1.0e-20f;
+                pw[(size_t) k] = p;
+                // minimo della potenza smussata negli ultimi ~1,6 s
+                smooth[(size_t) k] = warm ? p : 0.85f * smooth[(size_t) k] + 0.15f * p;
+                curMin[(size_t) k] = jmin (curMin[(size_t) k], smooth[(size_t) k]);
+                float m = curMin[(size_t) k];
+                for (int s = 0; s < numSub; ++s) m = jmin (m, hist[(size_t) (s * bins + k)]);
+                raw[(size_t) k] = warm ? smooth[(size_t) k] : m;
+            }
+            // protezione delle note: un suono tenuto e' "costante" come il rumore, ma stretto in frequenza.
+            // Il rumore (fruscio, ventole) e' largo: si usa la mediana dei bin vicini (+-12, circa +-560 Hz),
+            // cosi' i picchi delle note non entrano nella stima del rumore e non vengono abbassati.
+            for (int k = 0; k < bins; ++k)
+            {
+                const int a = jmax (0, k - 12), z = jmin (bins - 1, k + 12), cnt = z - a + 1;
+                std::copy (raw.begin() + a, raw.begin() + z + 1, scratch.begin());
+                std::nth_element (scratch.begin(), scratch.begin() + cnt / 2, scratch.begin() + cnt);
+                noise[(size_t) k] = (warm ? 1.0f : bias) * jmin (raw[(size_t) k], scratch[(size_t) (cnt / 2)]);
+            }
+            for (int k = 0; k < bins; ++k)
+            {
+                const float p = pw[(size_t) k], nEst = noise[(size_t) k] + 1.0e-20f;
+                // MMSE-LSA con SNR a priori "decision directed"
+                const float gamma = jmin (1000.0f, p / nEst);
+                const float xi = jmax (0.001f, 0.98f * prevGainPow[(size_t) k] / nEst + 0.02f * jmax (0.0f, gamma - 1.0f));
+                const float v = xi * gamma / (1.0f + xi);
+                const float gH1 = jmin (1.0f, xi / (1.0f + xi) * std::exp (0.5f * expint (jmax (1.0e-6f, v))));
+                // OM-LSA (Cohen): dove non c'e' segnale utile il guadagno scende fino al limite scelto (Intensita'),
+                // dove c'e' resta quello dell'LSA. p = probabilita' che nel bin ci sia segnale (assenza a priori 0,5)
+                const float pres = 1.0f / (1.0f + (1.0f + xi) * std::exp (-jmin (v, 80.0f)));
+                const float g = jlimit (gMin, 1.0f, std::pow (gH1, pres) * std::pow (gMin, 1.0f - pres));
+                gainPrev[(size_t) k] = g;
+                prevGainPow[(size_t) k] = g * g * p;
+            }
+            if (frames % subLen == 0)
+            {
+                // nuova sottofinestra: si scarta la piu' vecchia
+                std::copy (curMin.begin(), curMin.end(), hist.begin() + (ptrdiff_t) (subIndex * bins));
+                subIndex = (subIndex + 1) % numSub;
+                std::fill (curMin.begin(), curMin.end(), 1.0e10f);
+            }
+            // guadagno smussato in frequenza (meno "rumore musicale"), poi applicato
+            for (int k = 0; k < bins; ++k)
+            {
+                const float g = k == 0 || k == bins - 1 ? gainPrev[(size_t) k]
+                              : 0.25f * gainPrev[(size_t) k - 1] + 0.5f * gainPrev[(size_t) k] + 0.25f * gainPrev[(size_t) k + 1];
+                buf[(size_t) (2 * k)] *= g;
+                buf[(size_t) (2 * k + 1)] *= g;
+            }
+            fft.performRealOnlyInverseTransform (buf.data());
+            // finestre radice di Hann in analisi e sintesi, sovrapposte al 75%: la somma vale 2
+            for (int i = 0; i < frame; ++i) ola[(size_t) i] += buf[(size_t) i] * win[(size_t) i] * 0.5f;
+            std::copy (ola.begin(), ola.begin() + hop, out);
+            std::move (ola.begin() + hop, ola.end(), ola.begin());
+            std::fill (ola.end() - hop, ola.end(), 0.0f);
+        }
+
+        juce::dsp::FFT fft;
+        std::vector<float> win, inBuf, ola, buf, smooth, noise, prevGainPow, gainPrev, subMin, curMin, hist, raw, pw, scratch;
+        float bias = 3.0f;   // il minimo sottostima la media del rumore: correzione
+        int frames = 0, subIndex = 0;
+        float gMin = 0.25f;
+    };
+
     //==============================================================================
     /** Un canale: conversione di frequenza, blocchi fissi da 480, ritorno alla frequenza della scheda. */
     struct DenoiseChannel
     {
-        std::unique_ptr<DenoiseEngine> engines[2];   // 0 = DeepFilterNet, 1 = RNNoise
+        std::unique_ptr<DenoiseEngine> engines[3];   // 0 = DeepFilterNet, 1 = RNNoise, 2 = spettrale
         // ritardo aggiunto al motore piu' veloce: cambiando motore la latenza (e l'allineamento con le altre tracce) non cambia
-        std::vector<float> pad[2];
+        std::vector<float> pad[3];
         std::vector<float> hostIn, in48, out48, hostOut, tmp;
         LagrangeInterpolator toModel, fromModel;
 
@@ -94,7 +213,7 @@ namespace AuditionFx
             Il ritardo totale non cambia: il margine iniziale si accorcia della stessa quantita'. */
         void prepare (double sr, int primeSamples, int commonDelay, int offset48 = 0)
         {
-            for (int e = 0; e < 2; ++e)
+            for (int e = 0; e < 3; ++e)
             {
                 const auto padSize = (size_t) (engines[e] != nullptr ? juce::jmax (0, commonDelay - engines[e]->delay()) : commonDelay);
                 pad[e].reserve (padSize + 960);   // niente allocazioni nel thread audio
@@ -129,8 +248,8 @@ namespace AuditionFx
                 }
             }
 
-            int e = mode;
-            if (engines[e] == nullptr) e = 1 - mode;
+            int e = jlimit (0, 2, mode);
+            for (int tries = 0; tries < 3 && engines[e] == nullptr; ++tries) e = (e + 1) % 3;   // motore mancante: il prossimo disponibile
             auto* eng = engines[e].get();
             float frame[480];
             while (in48.size() >= 480)
@@ -179,7 +298,10 @@ namespace AuditionFx
     public:
         explicit NoiseReduction (const Info& i) : EffectBase (i)
         {
-            mode      = addChoice ("engine", "Motore", { "DeepFilterNet (qualita' migliore)", "RNNoise (leggero)" }, 0);
+            mode      = addChoice ("engine", "Motore", { "DeepFilterNet (voce, qualita' migliore)", "RNNoise (voce, leggero)",
+                                                       "Spettrale (musica, canto, fruscio costante)" }, 0);
+            postFilter = addBool ("postFilter", "Pulizia extra (DeepFilterNet)", false);
+            gate      = addFloat ("gate", "Silenzio tra le parole", 0.0f, 100.0f, 0.0f, "%", 0);
             intensity = addChoice ("intensity", "Intensita'", { "Leggera (fino a -6 dB)", "Media (fino a -12 dB)", "Forte (fino a -18 dB)",
                                                                 "Molto forte (fino a -30 dB)", "Massima" }, 1);
             channels  = addChoice ("channels", "Canali", { "Stereo", "Mono (meta' CPU, per un microfono)" }, 0);
@@ -195,15 +317,16 @@ namespace AuditionFx
         static bool hasDeepFilter() { return BQ_HAVE_DEEPFILTER != 0; }
         static bool hasRNNoise()    { return BQ_HAVE_RNNOISE != 0; }
 
-        bool isAvailable() const { return hasDeepFilter() || hasRNNoise(); }
+        bool isAvailable() const { return true; }   // il motore spettrale c'e' sempre
 
         String statusText() const
         {
             if (! isAvailable()) return "Motori di riduzione del rumore non inclusi in questa versione: l'audio passa invariato.";
             String s;
             const int m = mode->getIndex();
-            if (m == 0 && ! hasDeepFilter()) s << "DeepFilterNet non disponibile: uso RNNoise. ";
-            if (m == 1 && ! hasRNNoise())    s << "RNNoise non disponibile: uso DeepFilterNet. ";
+            if (m == 0 && ! hasDeepFilter()) s << "DeepFilterNet non disponibile: uso un altro motore. ";
+            if (m == 1 && ! hasRNNoise())    s << "RNNoise non disponibile: uso un altro motore. ";
+            if (m == 2) s << "Il rumore viene misurato da solo nelle pause (servono 1-2 secondi). ";
             s << "Latenza " << String (getLatencySamples() * 1000.0 / jmax (1.0, sampleRate), 1) << " ms. "
               << "Funziona a 48 kHz: a frequenze diverse l'audio viene convertito.";
             return s;
@@ -214,6 +337,9 @@ namespace AuditionFx
             sampleRate = sr;
             quietSamples = 0;
             frozen = false;
+            gateEnv = 0.0f; gateDb = 0.0f; floorDb = -90.0f; subMinDb = 200.0f; floorCount = floorIndex = 0;
+            std::fill (std::begin (floorHist), std::end (floorHist), -90.0f);
+            lastPost = ! postFilter->get();   // riapplica al primo blocco
             // i modelli si creano qui (thread dei messaggi), mai nel thread audio
             for ([[maybe_unused]] auto& c : ch)
             {
@@ -223,6 +349,7 @@ namespace AuditionFx
                #if BQ_HAVE_RNNOISE
                 if (c.engines[1] == nullptr) { auto e = std::make_unique<RNNoiseEngine>(); if (e->ok()) c.engines[1] = std::move (e); }
                #endif
+                if (c.engines[2] == nullptr) c.engines[2] = std::make_unique<SpectralEngine>();
             }
             int engineDelay = 0;
             for (auto& e : ch[0].engines) if (e != nullptr) engineDelay = jmax (engineDelay, e->delay());
@@ -255,6 +382,11 @@ namespace AuditionFx
             }
             const int m = mode->getIndex();
             const bool mono = channels->getIndex() == 1 || nc < 2;
+            if (postFilter->get() != lastPost)
+            {
+                lastPost = postFilter->get();
+                for (auto& c : ch) for (auto& e : c.engines) if (e != nullptr) e->setPostFilter (lastPost);
+            }
 
             // silenzio in ingresso (sotto -120 dBFS) da piu' della latenza: tutto cio' che e' in coda e' gia' silenzio,
             // quindi si "congela" il motore e si esce silenzio senza calcolare nulla. Al ritorno del segnale si
@@ -284,6 +416,7 @@ namespace AuditionFx
             else
                 for (int c = 0; c < nc; ++c) ch[c].process (b.getWritePointer (c), n, m);
 
+            applyGate (b, nc, n);
             b.applyGain ((float) fromDb (outGain->get()));
             for (int c = 0; c < nc; ++c) for (int i = 0; i < n; ++i) outE += (double) b.getSample (c, i) * b.getSample (c, i);
             if (inE > 1.0e-7)
@@ -299,13 +432,50 @@ namespace AuditionFx
         AudioProcessorEditor* createEditor() override;
 
         AudioParameterChoice *mode, *intensity, *channels;
-        AudioParameterFloat* outGain;
+        AudioParameterFloat *outGain, *gate;
+        AudioParameterBool* postFilter;
         bool freezeWhenSilent = true;   // solo per i test
         bool isFrozen() const { return frozen; }
 
     private:
         int quietSamples = 0;
-        bool frozen = false;
+        bool frozen = false, lastPost = false;
+        // "silenzio tra le parole": espansore sul segnale gia' pulito, rispetto al suo fondo di rumore residuo
+        float gateEnv = 0.0f, gateDb = 0.0f, floorDb = -90.0f, subMinDb = 200.0f;
+        float floorHist[6] { -90.0f, -90.0f, -90.0f, -90.0f, -90.0f, -90.0f };
+        int floorCount = 0, floorIndex = 0;
+
+        void applyGate (AudioBuffer<float>& b, int nc, int n)
+        {
+            const float depth = gate->get() * 0.3f;   // 100% = fino a -30 dB
+            if (depth < 0.1f) { gateDb = 0.0f; return; }
+            const float atk = (float) coef (1.0, sampleRate), rel = (float) coef (60.0, sampleRate);
+            const float open = (float) coef (2.0, sampleRate), close = (float) coef (120.0, sampleRate);
+            const int sub = (int) (0.5 * sampleRate);
+            for (int i = 0; i < n; ++i)
+            {
+                float lvl = 0.0f;
+                for (int c = 0; c < nc; ++c) lvl = jmax (lvl, std::abs (b.getSample (c, i)));
+                gateEnv = lvl + (lvl > gateEnv ? atk : rel) * (gateEnv - lvl);
+                const float envDb = 20.0f * std::log10 (gateEnv + 1.0e-9f);
+                // fondo = minimo degli ultimi 3 secondi (6 finestre da 0,5 s)
+                subMinDb = jmin (subMinDb, envDb);
+                if (++floorCount >= sub)
+                {
+                    floorCount = 0;
+                    floorHist[floorIndex] = subMinDb;
+                    floorIndex = (floorIndex + 1) % 6;
+                    subMinDb = 200.0f;
+                    floorDb = *std::min_element (std::begin (floorHist), std::end (floorHist));
+                }
+                const float fl = jmin (floorDb, subMinDb);
+                const float openAmt = jlimit (0.0f, 1.0f, (envDb - (fl + 8.0f)) / 10.0f);   // voce: almeno 8-18 dB sopra il fondo
+                const float target = -(1.0f - openAmt) * depth;
+                gateDb = target + (target > gateDb ? open : close) * (gateDb - target);
+                const float g = (float) fromDb (gateDb);
+                for (int c = 0; c < nc; ++c) b.setSample (c, i, b.getSample (c, i) * g);
+            }
+        }
         DenoiseChannel ch[2];
         double sampleRate = 48000.0;
         float lastLimit = -1.0f, reduction = 0.0f;

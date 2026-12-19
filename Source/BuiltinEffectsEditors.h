@@ -143,12 +143,23 @@ namespace AuditionFx
     class DeEsserEditor : public EditorBase
     {
     public:
-        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 560, 300), p (d)
+        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 600, 440), p (d)
         {
-            rows = { &knob (*d.freq, "Frequenza:", false), &knob (*d.threshold, "Soglia:", false), &knob (*d.range, "Riduzione massima:", false) };
+            detectBox = &combo (*d.detect);
             modeBox = &combo (*d.mode);
-            listenBtn = &toggle (*d.listen, "Ascolta solo le sibilanti (per trovare la frequenza)");
-            rows[0]->setTooltip ("Voce maschile circa 4-7 kHz, femminile circa 6-9 kHz");
+            rows = { &knob (*d.freq, "Inizio banda:", false), &knob (*d.freqHi, "Fine banda:", false),
+                     &knob (*d.sens, "Sensibilita':", false), &knob (*d.threshold, "Soglia (classica):", false),
+                     &knob (*d.range, "Riduzione massima:", false) };
+            listenBtn = &toggle (*d.listen, "Ascolta cosa viene tolto (per trovare la banda)");
+            detectBox->setTooltip ("Intelligente: interviene quando le \"s\" dominano sul resto della voce,\n"
+                                   "qualunque sia il volume (sussurro o urlo): non serve regolare la soglia.\n"
+                                   "Classico: interviene quando la banda supera una soglia fissa in dB.");
+            modeBox->setTooltip ("Solo sibilanti: abbassa solo la banda scelta, il resto della voce resta identico.\n"
+                                 "Tutto il segnale: abbassa tutta la voce durante le \"s\" (piu' naturale su alcune voci).");
+            rows[0]->setTooltip ("Da dove partono le sibilanti: voce maschile circa 4-6 kHz, femminile circa 5-8 kHz");
+            rows[1]->setTooltip ("Fin dove arrivano: lasciando fuori le frequenze piu' alte resta l'\"aria\" della voce");
+            rows[2]->setTooltip ("Solo per il rilevamento intelligente: piu' alta = interviene anche su \"s\" leggere");
+            rows[3]->setTooltip ("Solo per il rilevamento classico");
             resized();
         }
         void resized() override
@@ -156,48 +167,75 @@ namespace AuditionFx
             auto r = getLocalBounds().reduced (14);
             r.removeFromBottom (18);
             auto m = r.removeFromTop (34);
+            detectLabel = m.removeFromLeft (150);
+            detectBox->setBounds (m.reduced (6, 4).withWidth (400));
+            m = r.removeFromTop (34);
             modeLabel = m.removeFromLeft (150);
-            modeBox->setBounds (m.reduced (6, 4).withWidth (260));
+            modeBox->setBounds (m.reduced (6, 4).withWidth (400));
             for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
             listenBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (150));
-            meter = r.removeFromTop (30).withTrimmedLeft (150).reduced (6, 8).withHeight (10).toFloat();
+            auto ml = r.removeFromTop (26);
+            meterLabel = ml.removeFromLeft (150);
+            meter = ml.reduced (6, 8).withHeight (10).toFloat();
+            auto al = r.removeFromTop (26);
+            actLabel = al.removeFromLeft (150);
+            activity = al.reduced (6, 8).withHeight (10).toFloat();
         }
         void paintExtra (Graphics& g) override
         {
             g.setColour (Palette::text);
             g.setFont (FontOptions (13.0f));
+            g.drawText ("Rilevamento:", detectLabel, Justification::centredRight);
             g.drawText ("Modo:", modeLabel, Justification::centredRight);
+            g.setColour (Palette::textDim);
+            g.drawText ("Riduzione:", meterLabel, Justification::centredRight);
+            g.drawText ("Sibilanti:", actLabel, Justification::centredRight);
             drawGrMeter (g, meter, p.meterA.load(), 24.0f);
+            // quanto le sibilanti superano la soglia: verde sotto, giallo/arancio sopra (da -12 a +12 dB)
+            const float a = jlimit (-12.0f, 12.0f, p.meterB.load());
+            g.setColour (Palette::panelLight);
+            g.fillRect (activity);
+            const float mid = activity.getX() + activity.getWidth() * 0.5f;
+            const float x = activity.getX() + (a + 12.0f) / 24.0f * activity.getWidth();
+            g.setColour (a > 0.0f ? Palette::fireOrange : Colour (0xff3dd68c));
+            g.fillRect (Rectangle<float>::leftTopRightBottom (jmin (mid, x), activity.getY(), jmax (mid, x), activity.getBottom()));
+            g.setColour (Palette::text);
+            g.fillRect (mid - 0.5f, activity.getY() - 3.0f, 1.0f, activity.getHeight() + 6.0f);
         }
         void repaintChanged() override
         {
-            const float v = p.meterA.load();
-            if (v != last) { last = v; repaint (grMeterArea (meter)); }
+            const float v = p.meterA.load(), a = std::round (p.meterB.load() * 2.0f) * 0.5f;
+            if (v != last || a != lastAct) { last = v; lastAct = a; repaint (grMeterArea (meter)); repaint (activity.expanded (2.0f, 4.0f).toNearestInt()); }
         }
     private:
         DeEsser& p;
         std::vector<Slider*> rows;
-        ComboBox* modeBox = nullptr;
+        ComboBox *modeBox = nullptr, *detectBox = nullptr;
         ToggleButton* listenBtn = nullptr;
-        Rectangle<int> modeLabel;
-        Rectangle<float> meter;
-        float last = std::numeric_limits<float>::quiet_NaN();
+        Rectangle<int> modeLabel, detectLabel, meterLabel, actLabel;
+        Rectangle<float> meter, activity;
+        float last = std::numeric_limits<float>::quiet_NaN(), lastAct = std::numeric_limits<float>::quiet_NaN();
     };
 
     //==============================================================================
     class NoiseReductionEditor : public EditorBase
     {
     public:
-        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 560, 300), p (n)
+        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 600, 380), p (n)
         {
             modeBox = &combo (*n.mode);
             levelBox = &combo (*n.intensity);
             chBox = &combo (*n.channels);
             chBox->setTooltip ("Mono: un solo calcolo per entrambi i lati (meta' CPU), adatto a un microfono");
             mix = &knob (*n.outGain, "Guadagno di output:", false);
+            gateKnob = &knob (*n.gate, "Silenzio pause:", false);
+            gateKnob->setTooltip ("Abbassa ancora il fondo che resta quando non parli (fino a -30 dB).\nPer la voce parlata: con canto o strumenti lascialo a 0.");
+            postBtn = &toggle (*n.postFilter, "Pulizia extra (solo DeepFilterNet: meno rumore residuo)");
             modeBox->setTooltip ("DeepFilterNet: qualita' migliore, usa piu' CPU (circa 15% di un core in stereo).\n"
                                  "Con buffer audio molto piccoli (64-128 campioni) puo' causare interruzioni: usa Mono o RNNoise.\n"
-                                 "RNNoise: leggerissimo, ottimo per voce e rumori costanti.");
+                                 "RNNoise: leggerissimo, ottimo per voce e rumori costanti.\n"
+                                 "Spettrale: non e' una rete neurale, non altera musica, canto e strumenti;\n"
+                                 "ideale per fruscio, ventole e rumori costanti (impara il rumore da solo in 1-2 secondi).");
             levelBox->setTooltip ("Quanto puo' abbassare il rumore: piu' forte = piu' silenzio tra le parole,\nma la voce puo' suonare meno naturale.");
             resized();
         }
@@ -209,6 +247,8 @@ namespace AuditionFx
             modeBox->setBounds (row (modeLabel).withWidth (370));
             levelBox->setBounds (row (levelLabel).withWidth (370));
             chBox->setBounds (row (chLabel).withWidth (370));
+            postBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (150));
+            placeRow (*gateKnob, r.removeFromTop (40));
             placeRow (*mix, r.removeFromTop (40));
             meter = r.removeFromTop (30).withTrimmedLeft (150).reduced (6, 8).withHeight (10).toFloat();
             info = r.removeFromTop (40).withTrimmedLeft (156);
@@ -234,7 +274,8 @@ namespace AuditionFx
     private:
         NoiseReduction& p;
         ComboBox *modeBox = nullptr, *levelBox = nullptr, *chBox = nullptr;
-        Slider* mix = nullptr;
+        Slider *mix = nullptr, *gateKnob = nullptr;
+        ToggleButton* postBtn = nullptr;
         Rectangle<int> modeLabel, levelLabel, chLabel, info;
         Rectangle<float> meter;
         float last = std::numeric_limits<float>::quiet_NaN();
