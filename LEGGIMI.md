@@ -117,7 +117,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - Tastiera: clic su una traccia per selezionarla (bordo bianco), poi frecce su/giu' per cambiare traccia, M mute, S solo, Canc elimina, Esc toglie la selezione, Ctrl+E aggiunge un effetto, Ctrl+Z annulla. I clic su pulsanti e menu della traccia non "rubano" piu' la tastiera (le frecce non cambiano per sbaglio l'ingresso o l'uscita).
 - Effetti: nell'elenco aperto si riordinano trascinandoli in su o in giu'.
 - Menu ingresso/uscita stretti: il nome finisce con "..." invece di essere schiacciato; il nome completo e' nel tooltip.
-- Meter: se un segnale tocca 0 dB il valore resta su sfondo rosso finche' non ci clicchi (cosi' vedi anche un clip avvenuto mentre non guardavi). Il meter del master e' piu' grande.
+- Meter: quando il picco tocca 0 dB il valore diventa rosso per circa 1,5 secondi e poi torna a seguire il segnale. Il meter del master e' piu' grande.
 - Finestre piccole: l'interfaccia non scende sotto l'85% dello zoom; se non ci sta compare una barra di scorrimento orizzontale (anche Maiusc + rotella).
 - Sorgente: MainComponent e' ora un file di compilazione separato (MainComponent.cpp), compilato in parallelo con Main.cpp.
 - Misura dell'avvio: `"BACKQUALIZER.exe" --test-startup "progetto.bmlive" "risultato.txt"` dice quanto impiega ogni plugin a caricarsi (senza aprire la scheda audio).

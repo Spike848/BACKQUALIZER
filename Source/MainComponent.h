@@ -84,7 +84,6 @@ public:
         levelL = juce::jmax (l, levelL * 0.85f);
         levelR = juce::jmax (r, levelR * 0.85f);
         const float pk = juce::jmax (l, r);
-        if (pk >= 1.0f) clipped = true;   // resta acceso finche' non clicchi
         if (pk >= hold) { hold = pk; holdFrames = 45; }
         else if (--holdFrames <= 0) hold *= 0.92f;
         // ridisegna solo se cambia cio' che si vede: segmenti accesi e numero del picco (0,1 dB)
@@ -92,13 +91,13 @@ public:
         const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
         const int holdKey = holdDb <= -60.0f ? 0 : juce::roundToInt (holdDb * 10.0f) + 1001;   // 0 = "-inf", come in paint
         const juce::int64 key = ((juce::int64) litCount (levelL, bar) << 40) | ((juce::int64) litCount (levelR, bar) << 24)
-                              | ((juce::int64) (holdDb >= 0.0f || clipped) << 20) | (juce::int64) holdKey;
+                              | ((juce::int64) (holdDb >= 0.0f) << 20) | (juce::int64) holdKey;
         if (key != lastKey) { lastKey = key; repaint(); }
     }
 
     DbMeter() { setOpaque (true); }
 
-    void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; clipped = false; lastKey = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; lastKey = -1; repaint(); }
 
     void resized() override
     {
@@ -132,13 +131,13 @@ public:
         auto text = r.removeFromRight (46.0f);
         r.removeFromRight (4.0f);
         const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
-        if (clipped)
+        const bool clipping = holdDb >= 0.0f;   // segue il picco: resta rosso ~1,5 s e poi scende da solo
+        if (clipping)
         {
-            // CLIP fisso: il segnale ha toccato 0 dB, anche se e' successo mentre non guardavi
             g.setColour (Palette::danger);
             g.fillRect (text.withSizeKeepingCentre (text.getWidth(), juce::jmin (16.0f, text.getHeight())));
         }
-        g.setColour (clipped ? juce::Colours::white : Palette::fireYellow);
+        g.setColour (clipping ? juce::Colours::white : Palette::fireYellow);
         g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
         g.drawText (holdDb <= -60.0f ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centredRight);
 
@@ -164,7 +163,6 @@ public:
 
 private:
     float barsHeight() const { return juce::jmax (12.0f, (float) getHeight() - 13.0f); }   // il resto e' la scala
-    bool clipped = false;
     static float xFor (float db, juce::Rectangle<float> r)
     {
         return r.getX() + juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 66.0f) * r.getWidth();
