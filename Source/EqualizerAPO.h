@@ -232,8 +232,10 @@
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
-            const SpinLock::ScopedTryLockType sl (progLock);
-            if (! sl.isLocked() || program == nullptr) return;
+            // lock pieno (non "try"): il message thread lo tiene solo per scambiare due puntatori,
+            // cosi' l'EQ non salta mai un blocco mentre si cambia configurazione
+            const SpinLock::ScopedLockType sl (progLock);
+            if (program == nullptr) return;
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             for (int c = 0; c < nc; ++c)
             {
@@ -322,6 +324,6 @@
         mutable SpinLock progLock;
         std::shared_ptr<ApoProgram> program;
         std::vector<double> states[2];
-        dsp::Convolution conv[2];
+        dsp::Convolution conv[2];   // partizioni uniformi: misurato piu' veloce di NonUniform con questa IR
         std::atomic<bool> firOn[2] { false, false };
     };

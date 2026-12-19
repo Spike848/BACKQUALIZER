@@ -9,6 +9,7 @@ namespace AuditionFx
     public:
         EditorBase (EffectBase& p, int w, int h) : AudioProcessorEditor (p), fx (p)
         {
+            setOpaque (true);   // paint() riempie tutto lo sfondo con Palette::panel
             setSize (w, h);
             startTimerHz (20);
         }
@@ -17,9 +18,9 @@ namespace AuditionFx
         {
             g.fillAll (Palette::panel);
             g.setColour (Palette::outline);
-            for (auto& r : sections) g.drawRoundedRectangle (r.toFloat(), 6.0f, 1.0f);
+            for (auto& r : sections) g.drawRect (r.toFloat(), 1.0f);
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (FontOptions (13.0f));
             g.drawText (fx.info.audition ? "Compatibile con Adobe Audition: \"" + String (fx.info.name) + "\""
                                           : String ("Compatibile con i file di Equalizer APO (.txt)"), getLocalBounds().removeFromBottom (22).reduced (10, 0),
                         Justification::centredLeft);
@@ -29,15 +30,25 @@ namespace AuditionFx
     protected:
         virtual void paintExtra (Graphics&) {}
         virtual void refresh() {}
+        /** Chiamata dal timer dopo refresh(): ridisegna solo le zone il cui stato dinamico e' cambiato. */
+        virtual void repaintChanged() {}
+
+        /** Zona occupata da drawGrMeter (barra + scritta sotto), con margine per l'antialiasing. */
+        static Rectangle<int> grMeterArea (Rectangle<float> r)
+        {
+            return r.withHeight (r.getHeight() + 13.0f).expanded (4.0f).getSmallestIntegerContainer();
+        }
+        static Rectangle<int> ledArea (Rectangle<float> r) { return r.expanded (2.0f).getSmallestIntegerContainer(); }
 
         Slider& knob (AudioParameterFloat& p, const String& label, bool rotary = true)
         {
             auto* s = sliders.add (new Slider (rotary ? Slider::RotaryHorizontalVerticalDrag : Slider::LinearHorizontal,
                                                rotary ? Slider::TextBoxBelow : Slider::TextBoxRight));
             s->setTextBoxStyle (rotary ? Slider::TextBoxBelow : Slider::TextBoxRight, false, rotary ? 76 : 84, 20);
-            s->setColour (Slider::textBoxTextColourId, Palette::fireYellow);
+            s->setColour (Slider::textBoxTextColourId, Palette::text);
             s->setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
             attachments.add (new SliderParameterAttachment (p, *s));
+            s->setTitle (label.trimCharactersAtEnd (": "));   // nome letto dai lettori di schermo
             addAndMakeVisible (s);
             auto* l = labels.add (new Label ({}, label));
             l->setJustificationType (rotary ? Justification::centred : Justification::centredRight);
@@ -51,7 +62,7 @@ namespace AuditionFx
         ToggleButton& toggle (AudioParameterBool& p, const String& text)
         {
             auto* b = toggles.add (new ToggleButton (text));
-            b->setColour (ToggleButton::tickColourId, Palette::fireOrange);
+            b->setColour (ToggleButton::tickColourId, Palette::text);
             b->setColour (ToggleButton::textColourId, Palette::text);
             buttonAttachments.add (new ButtonParameterAttachment (p, *b));
             addAndMakeVisible (b);
@@ -93,7 +104,7 @@ namespace AuditionFx
             g.setGradientFill (ColourGradient (Palette::fireYellow, r.getX(), 0, Palette::fireRed, r.getRight(), 0, false));
             g.fillRect (lit);
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (10.0f));
+            g.setFont (FontOptions (12.0f));
             g.drawText ("riduzione " + String (grDb, 1) + " dB", r.translated (0, r.getHeight() + 1).withHeight (12), Justification::centred);
         }
 
@@ -112,8 +123,9 @@ namespace AuditionFx
     private:
         void timerCallback() override
         {
+            if (! isShowing()) return;   // finestra chiusa/ridotta: nessun lavoro (al ritorno visibile JUCE ridisegna tutto)
             refresh();
-            repaint();
+            repaintChanged();
         }
 
         OwnedArray<Slider> sliders;
@@ -145,22 +157,28 @@ namespace AuditionFx
             for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
         }
         void paintExtra (Graphics& g) override { drawGrMeter (g, meter.withHeight (10), p.meterA.load()); }
+        void repaintChanged() override
+        {
+            const float v = p.meterA.load();
+            if (v != lastGr) { lastGr = v; repaint (grMeterArea (meter.withHeight (10))); }
+        }
     private:
         Compressor& p;
         std::vector<Slider*> rows;
         Rectangle<float> meter;
+        float lastGr = std::numeric_limits<float>::quiet_NaN();
     };
 
     //==============================================================================
     class LimiterEditor : public EditorBase
     {
     public:
-        explicit LimiterEditor (HardLimiter& l) : EditorBase (l, 560, 330), p (l)
+        explicit LimiterEditor (HardLimiter& l) : EditorBase (l, 560, 362), p (l)
         {
             peakBtn.setRadioGroupId (77); tpBtn.setRadioGroupId (77);
             for (auto* b : { &peakBtn, &tpBtn })
             {
-                b->setColour (ToggleButton::tickColourId, Palette::fireOrange);
+                b->setColour (ToggleButton::tickColourId, Palette::text);
                 addAndMakeVisible (b);
             }
             peakBtn.onClick = [this] { if (peakBtn.getToggleState()) *p.truePeak = false; };
@@ -168,6 +186,8 @@ namespace AuditionFx
             rows = { &knob (*l.ceiling, "Ampiezza massima:", false), &knob (*l.boost, "Incrementa input:", false),
                      &knob (*l.lookahead, "Tempo look-ahead:", false), &knob (*l.release, "Tempo di rilascio:", false) };
             linkBtn = &toggle (*l.link, "Collega canali");
+            zeroBtn = &toggle (*l.zeroLat, "Latenza zero");
+            zeroBtn->setTooltip ("Senza look-ahead: nessun ritardo sulla voce.\nIl picco resta sotto il massimo, ma sui colpi molto forti il suono e' un po' piu' duro.");
             refresh();
             resized();
         }
@@ -176,6 +196,7 @@ namespace AuditionFx
             const bool tp = p.truePeak->get();
             peakBtn.setToggleState (! tp, dontSendNotification);
             tpBtn.setToggleState (tp, dontSendNotification);
+            if (rows.size() > 2) rows[2]->setEnabled (! p.zeroLat->get());   // il look-ahead non conta a latenza zero
         }
         void resized() override
         {
@@ -186,14 +207,23 @@ namespace AuditionFx
             tpBtn.setBounds (top);
             for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
             auto bottom = r.removeFromTop (30);
-            linkBtn->setBounds (bottom.removeFromLeft (bottom.getWidth() / 2).withTrimmedLeft (150));
+            auto toggleArea = bottom.removeFromLeft (bottom.getWidth() / 2).withTrimmedLeft (150);
+            linkBtn->setBounds (toggleArea.removeFromTop (30));
             meter = bottom.reduced (6, 8).toFloat();
+            zeroBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (150).withWidth (200));
         }
         void paintExtra (Graphics& g) override { drawGrMeter (g, meter.withHeight (10), p.meterA.load(), 20.0f); }
+        void repaintChanged() override
+        {
+            const float v = p.meterA.load();
+            if (v != lastGr) { lastGr = v; repaint (grMeterArea (meter.withHeight (10))); }
+        }
     private:
         HardLimiter& p;
+        float lastGr = std::numeric_limits<float>::quiet_NaN();
         ToggleButton peakBtn { "Picco" }, tpBtn { "Picco effettivo" };
         ToggleButton* linkBtn = nullptr;
+        ToggleButton* zeroBtn = nullptr;
         std::vector<Slider*> rows;
         Rectangle<float> meter;
     };
@@ -272,15 +302,29 @@ namespace AuditionFx
             drawLed (g, l.removeFromLeft (w).reduced (2, 0), gOn && st == 2, Palette::fireOrange);   // attacco
             drawLed (g, l.reduced (2, 0), gOn && st == 3, Palette::fireRed);                         // rilascio
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (10.0f));
+            g.setFont (FontOptions (12.0f));
             g.drawText ("aperto  attacco  rilascio", leds.translated (0, 14).withHeight (12).expanded (20, 0), Justification::centred);
             drawGrMeter (g, compMeter, p.meterB.load());
             drawGrMeter (g, expMeter, p.meterC.load(), 60.0f);
             drawLed (g, limLed, p.limOn->get() && p.meterD.load() > 0.5f, Palette::fireRed);
         }
 
+        void repaintChanged() override
+        {
+            const int st = (int) p.meterA.load();
+            const int gateLit = p.gateOn->get() && st >= 1 && st <= 3 ? st : 0;   // quale LED del gate e' acceso
+            if (gateLit != lastGateLit) { lastGateLit = gateLit; repaint (ledArea (leds)); }
+            const float b = p.meterB.load(), c = p.meterC.load();
+            if (b != lastB) { lastB = b; repaint (grMeterArea (compMeter)); }
+            if (c != lastC) { lastC = c; repaint (grMeterArea (expMeter)); }
+            const int lim = p.limOn->get() && p.meterD.load() > 0.5f ? 1 : 0;
+            if (lim != lastLim) { lastLim = lim; repaint (ledArea (limLed)); }
+        }
+
     private:
         Dynamics& p;
+        int lastGateLit = -1, lastLim = -1;
+        float lastB = std::numeric_limits<float>::quiet_NaN(), lastC = std::numeric_limits<float>::quiet_NaN();
         ToggleButton *gateT, *compT, *expT, *limT;
         Slider *gThr, *gAtk, *gRel, *gHold, *cThr, *cRat, *cAtk, *cRel, *cMk, *eThr, *eRat, *lThr, *lRel;
         Rectangle<float> leds, compMeter, expMeter, limLed;
@@ -316,12 +360,12 @@ namespace AuditionFx
             col ("PB", e.lpOn, e.lpFreq, nullptr, nullptr, nullptr, e.lpSlope);
 
             qBtn.setRadioGroupId (91); wBtn.setRadioGroupId (91);
-            for (auto* b : { &qBtn, &wBtn }) { b->setColour (ToggleButton::tickColourId, Palette::fireOrange); addAndMakeVisible (b); }
+            for (auto* b : { &qBtn, &wBtn }) { b->setColour (ToggleButton::tickColourId, Palette::text); addAndMakeVisible (b); }
             qBtn.onClick = [this] { if (qBtn.getToggleState()) *p.constQ = true; };
             wBtn.onClick = [this] { if (wBtn.getToggleState()) *p.constQ = false; };
             quiet = &toggle (*e.ultraQuiet, "Ultrasilenzioso");
             r30.setRadioGroupId (92); r96.setRadioGroupId (92);
-            for (auto* b : { &r30, &r96 }) { b->setColour (ToggleButton::tickColourId, Palette::fireOrange); addAndMakeVisible (b); }
+            for (auto* b : { &r30, &r96 }) { b->setColour (ToggleButton::tickColourId, Palette::text); addAndMakeVisible (b); }
             r30.onClick = [this] { if (r30.getToggleState()) *p.range30 = true; };
             r96.onClick = [this] { if (r96.getToggleState()) *p.range30 = false; };
             for (auto* t : { &rowF, &rowG, &rowQ })
@@ -398,7 +442,7 @@ namespace AuditionFx
             g.drawRect (gr);
 
             const float range = p.range30->get() ? 15.0f : 48.0f;
-            g.setFont (FontOptions (10.0f));
+            g.setFont (FontOptions (12.0f));
             for (double f : { 30.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0 })
             {
                 const float x = xFor (f);
@@ -418,41 +462,41 @@ namespace AuditionFx
                 g.drawText (String ((int) d), Rectangle<float> (gr.getRight() - 28, ly, 26, 12), Justification::centredRight);
             }
 
-            // curva (ricalcolata solo quando cambia qualcosa)
-            std::vector<float> snap;
-            for (auto* prm : p.getParameters()) snap.push_back (prm->getValue());
-            if (snap != curveSnap || graph != curveArea)
+            // curva (ricalcolata solo quando cambia qualcosa; il vettore di confronto e' un membro riutilizzato)
+            paintSnap.clear();
+            for (auto* prm : p.getParameters()) paintSnap.push_back (prm->getValue());
+            paintSnap.push_back ((float) p.getSampleRateForUi());   // anche il cambio di frequenza della scheda cambia la curva
+            if (paintSnap != curveSnap || graph != curveArea)
             {
-                curveSnap = snap; curveArea = graph;
+                curveSnap = paintSnap; curveArea = graph;
                 const double sr = jmax (44100.0, p.getSampleRateForUi());
                 auto filters = p.design (sr);
-                const double master = p.masterGain->get();
+                const double masterDb = p.masterGain->get();
                 curve.clear();
                 for (float x = gr.getX(); x <= gr.getRight(); x += 1.0f)
                 {
                     const double f = freqFor (x);
                     std::complex<double> h (1.0, 0.0);
                     const double w = MathConstants<double>::twoPi * jmin (f, sr * 0.499) / sr;
-                    for (auto& q : filters) h *= q.response (w);
-                    const float y = yFor ((float) (20.0 * std::log10 (jmax (1.0e-9, std::abs (h))) + master), range);
+                    const std::complex<double> z1 = std::polar (1.0, -w), z2 = z1 * z1;   // una volta per frequenza
+                    for (auto& q : filters) h *= q.response (z1, z2);
+                    const float y = yFor ((float) (20.0 * std::log10 (jmax (1.0e-9, std::abs (h))) + masterDb), range);
                     const float yc = jlimit (gr.getY(), gr.getBottom(), y);
                     if (x == gr.getX()) curve.startNewSubPath (x, yc); else curve.lineTo (x, yc);
                 }
+                curveFill = curve;
+                curveFill.lineTo (gr.getRight(), yFor (0.0f, range));
+                curveFill.lineTo (gr.getX(), yFor (0.0f, range));
+                curveFill.closeSubPath();
             }
             g.setColour (Palette::fireOrange.withAlpha (0.12f));
-            {
-                Path fill (curve);
-                fill.lineTo (gr.getRight(), yFor (0.0f, range));
-                fill.lineTo (gr.getX(), yFor (0.0f, range));
-                fill.closeSubPath();
-                g.fillPath (fill);
-            }
+            g.fillPath (curveFill);
             g.setColour (Palette::fireOrange);
             g.strokePath (curve, PathStrokeType (2.0f));
 
             // punti trascinabili
             g.setFont (FontOptions (11.0f, Font::bold));
-            std::vector<Rectangle<float>> usedLabels;
+            usedLabels.clear();
             for (int i = 0; i < (int) columns.size(); ++i)
             {
                 auto pt = nodePos (i, range);
@@ -471,6 +515,19 @@ namespace AuditionFx
                 usedLabels.push_back (lr);
                 g.drawText (columns[(size_t) i].on->getButtonText(), lr, Justification::centred);
             }
+        }
+
+        void repaintChanged() override
+        {
+            // il grafico dipende solo dai parametri e dallo stato dei pulsanti di banda (che seguono i parametri in modo asincrono)
+            timerSnap.clear();
+            for (auto* prm : p.getParameters()) timerSnap.push_back (prm->getValue());
+            for (auto& c : columns) timerSnap.push_back (c.on->getToggleState() ? 1.0f : 0.0f);
+            if (timerSnap == lastTimerSnap) return;
+            std::swap (timerSnap, lastTimerSnap);
+            // grafico + punti (quadrati 7x7) + etichette, che possono salire fino a ~54 px sopra il grafico
+            repaint (Rectangle<int> (graph.getX() - 14, graph.getY() - 62, graph.getWidth() + 28, graph.getHeight() + 66)
+                         .getIntersection (getLocalBounds()));
         }
 
         void mouseDown (const MouseEvent& e) override
@@ -549,7 +606,7 @@ namespace AuditionFx
             auto& s = knob (prm, {}, false);
             s.setSliderStyle (Slider::LinearBar);
             s.setColour (Slider::trackColourId, Palette::fireRed.withAlpha (0.35f));
-            s.setColour (Slider::textBoxTextColourId, Palette::fireYellow);
+            s.setColour (Slider::textBoxTextColourId, Palette::text);
             paramFor[&s] = &prm;
             return &s;
         }
@@ -583,9 +640,80 @@ namespace AuditionFx
         ToggleButton* quiet = nullptr;
         Label rowF { {}, "Frequenza" }, rowG { {}, "Guadagno" }, rowQ { {}, "Q" };
         Rectangle<int> graph, curveArea;
-        std::vector<float> curveSnap;
-        Path curve;
+        std::vector<float> curveSnap, paintSnap, timerSnap, lastTimerSnap;
+        std::vector<Rectangle<float>> usedLabels;
+        Path curve, curveFill;
         int dragging = -1;
+    };
+
+    //==============================================================================
+    /** Risposta in frequenza L/R di un programma Equalizer APO, con i tracciati gia' pronti.
+        Si ricalcola solo quando cambiano programma (puntatore), guadagno aggiunto o area del grafico.
+        Usata da ApoEditor e da ApoImportPanel. */
+    struct ApoCurveCache
+    {
+        double lo = -12, hi = 12;   // estremi verticali del grafico (dB)
+        Path paths[2];              // L, R
+
+        /** Ricalcola se serve; restituisce true se ha ricalcolato. */
+        bool update (const std::shared_ptr<ApoProgram>& prog, double extraDb, Rectangle<int> area)
+        {
+            if (valid && prog == program && extraDb == extra && area == bounds) return false;
+            valid = true; program = prog; extra = extraDb; bounds = area;
+            lo = -12; hi = 12;
+            for (int c = 0; c < 2; ++c) { resp[c].clear(); paths[c].clear(); }
+            if (program == nullptr) return true;
+            const auto gr = area.toFloat();
+            for (float x = gr.getX(); x <= gr.getRight(); x += 2.0f)
+            {
+                const double f = std::pow (10.0, jmap ((double) x, (double) gr.getX(), (double) gr.getRight(), std::log10 (20.0), std::log10 (20000.0)));
+                const std::complex<double> z1 = std::polar (1.0, -(MathConstants<double>::twoPi * f / 48000.0)), z2 = z1 * z1;   // una volta per frequenza
+                for (int c = 0; c < 2; ++c)
+                {
+                    std::complex<double> h (1.0, 0.0);
+                    for (auto& q : program->ch[c].filters) h *= q.response (z1, z2);
+                    const double d = 20.0 * std::log10 (jmax (1.0e-9, std::abs (h))) + program->graphicDb (c, f) + program->ch[c].gainDb + extra;
+                    resp[c].push_back (d);
+                    lo = jmin (lo, d - 3); hi = jmax (hi, d + 3);
+                }
+            }
+            lo = jmax (lo, -60.0); hi = jmin (hi, 30.0);
+            for (int c = 0; c < 2; ++c)
+                for (size_t k = 0; k < resp[c].size(); ++k)
+                {
+                    const float x = gr.getX() + (float) k * 2.0f;
+                    const float y = (float) jmap (resp[c][k], lo, hi, (double) gr.getBottom(), (double) gr.getY());
+                    if (k == 0) paths[c].startNewSubPath (x, y); else paths[c].lineTo (x, y);
+                }
+            return true;
+        }
+
+        /** Disegna le curve (prima R, poi L sopra), come sempre: L arancio 2 px, R giallo 1.2 px. */
+        void strokeCurves (Graphics& g) const
+        {
+            const Colour cols[2] = { Palette::fireOrange, Palette::fireYellow.withAlpha (0.8f) };
+            for (int c = 1; c >= 0; --c)
+            {
+                g.setColour (cols[c]);
+                g.strokePath (paths[c], PathStrokeType (c == 0 ? 2.0f : 1.2f));
+            }
+        }
+
+        /** Zona che le curve tracciate occupano (spessore del tratto compreso). */
+        Rectangle<int> drawBounds() const
+        {
+            Rectangle<int> r;   // (una curva piatta ha altezza zero: si allarga prima di unire)
+            for (auto& path : paths)
+                if (! path.isEmpty()) r = r.getUnion (path.getBounds().expanded (3.0f).getSmallestIntegerContainer());
+            return r;
+        }
+
+    private:
+        bool valid = false;
+        std::shared_ptr<ApoProgram> program;   // tenuto vivo: il confronto per puntatore resta affidabile
+        double extra = 0;
+        Rectangle<int> bounds;
+        std::vector<double> resp[2];
     };
 
     //==============================================================================
@@ -606,7 +734,7 @@ namespace AuditionFx
             importBtn.onClick = [this]
             {
                 chooser = std::make_unique<FileChooser> ("Importa preset Equalizer APO",
-                    File ("C:\Program Files\EqualizerAPO\config"), "*.txt;*.cfg;*.peace");
+                    File::getSpecialLocation (File::globalApplicationsDirectory).getChildFile ("EqualizerAPO").getChildFile ("config"), "*.txt;*.cfg;*.peace");
                 chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this] (const FileChooser& fc)
                 {
                     auto f = fc.getResult();
@@ -655,21 +783,10 @@ namespace AuditionFx
             g.setColour (Palette::outline);    g.drawRect (gr);
             auto prog = p.getProgram();
             if (prog == nullptr) return;
-            const double sr = 48000.0;
-            double lo = -12, hi = 12;
-            std::vector<double> resp[2];
-            for (int c = 0; c < 2; ++c)
-                for (float x = gr.getX(); x <= gr.getRight(); x += 2.0f)
-                {
-                    const double f = std::pow (10.0, jmap ((double) x, (double) gr.getX(), (double) gr.getRight(), std::log10 (20.0), std::log10 (20000.0)));
-                    std::complex<double> h (1.0, 0.0);
-                    for (auto& q : prog->ch[c].filters) h *= q.response (MathConstants<double>::twoPi * f / sr);
-                    const double d = 20.0 * std::log10 (jmax (1.0e-9, std::abs (h))) + prog->graphicDb (c, f) + prog->ch[c].gainDb + p.outGain->get();
-                    resp[c].push_back (d);
-                    lo = jmin (lo, d - 3); hi = jmax (hi, d + 3);
-                }
-            lo = jmax (lo, -60.0); hi = jmin (hi, 30.0);
-            g.setFont (FontOptions (10.0f));
+            curves.update (prog, (double) p.outGain->get(), graph);
+            paintedCurves = paintedCurves.getUnion (curves.drawBounds());
+            const double lo = curves.lo, hi = curves.hi;
+            g.setFont (FontOptions (12.0f));
             for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
             {
                 const float x = (float) jmap (std::log10 (f), std::log10 (20.0), std::log10 (20000.0), (double) gr.getX(), (double) gr.getRight());
@@ -685,21 +802,28 @@ namespace AuditionFx
                 g.setColour (Palette::textDim);
                 g.drawText (String (d), Rectangle<float> (gr.getRight() - 28, y - 6, 26, 12), Justification::centredRight);
             }
-            const Colour cols[2] = { Palette::fireOrange, Palette::fireYellow.withAlpha (0.8f) };
-            for (int c = 1; c >= 0; --c)
-            {
-                Path path;
-                for (size_t k = 0; k < resp[c].size(); ++k)
-                {
-                    const float x = gr.getX() + (float) k * 2.0f;
-                    const float y = (float) jmap (resp[c][k], lo, hi, (double) gr.getBottom(), (double) gr.getY());
-                    if (k == 0) path.startNewSubPath (x, y); else path.lineTo (x, y);
-                }
-                g.setColour (cols[c]);
-                g.strokePath (path, PathStrokeType (c == 0 ? 2.0f : 1.2f));
-            }
+            curves.strokeCurves (g);
             g.setColour (Palette::textDim);
             g.drawText ("L arancio  -  R giallo", gr.reduced (6).removeFromTop (14), Justification::topLeft);
+        }
+
+        void repaintChanged() override
+        {
+            // il grafico cambia solo con programma, guadagno di uscita o dimensioni
+            auto prog = p.getProgram();
+            const float gainNow = p.outGain->get();
+            if (prog == timerProg && gainNow == timerGain && graph == timerGraph) return;
+            timerProg = prog; timerGain = gainNow; timerGraph = graph;
+            // la curva non e' limitata al riquadro (sotto i -60 dB esce dal grafico): si ridisegna il grafico
+            // (con le scritte dei dB che sporgono di 6 px) piu' tutte le zone dove sono state disegnate curve
+            Rectangle<int> area = graph.expanded (2, 8).getUnion (paintedCurves);
+            if (prog != nullptr)
+            {
+                curves.update (prog, (double) gainNow, graph);
+                area = area.getUnion (curves.drawBounds());
+            }
+            paintedCurves = {};
+            repaint (area.getIntersection (getLocalBounds()));
         }
 
     private:
@@ -720,6 +844,10 @@ namespace AuditionFx
         Label info;
         Rectangle<int> graph;
         std::unique_ptr<FileChooser> chooser;
+        ApoCurveCache curves;
+        std::shared_ptr<ApoProgram> timerProg;            // stato visto dall'ultimo controllo del timer
+        float timerGain = std::numeric_limits<float>::quiet_NaN();
+        Rectangle<int> timerGraph, paintedCurves;          // paintedCurves: zone dove paint ha disegnato curve finora
     };
 
     //==============================================================================

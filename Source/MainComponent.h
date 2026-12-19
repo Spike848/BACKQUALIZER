@@ -5,6 +5,7 @@
 #include "LookAndFeel.h"
 #include "PresetIO.h"
 #include "ScaledContent.h"
+#include "Autostart.h"
 
 class MainComponent;
 
@@ -18,9 +19,9 @@ public:
         levelR = juce::jmax (r, levelR * 0.82f);
         if (l >= 1.0f || r >= 1.0f) clipHold = 60;
         else if (clipHold > 0) --clipHold;
-        // ridisegna solo se cambia qualcosa di visibile (risparmia CPU)
-        const int key = juce::roundToInt (juce::Decibels::gainToDecibels (levelL, -61.0f) * 2.0f) * 1000
-                      + juce::roundToInt (juce::Decibels::gainToDecibels (levelR, -61.0f) * 2.0f) * 3 + (clipHold > 0 ? 1 : 0);
+        // ridisegna solo se cambia il numero di segmenti accesi o il LED di clip (cio' che si vede davvero)
+        const int segs = numSegsFor ((float) getHeight() - 5.0f);
+        const int key = (litFor (levelL, segs) << 16) | (litFor (levelR, segs) << 1) | (clipHold > 0 ? 1 : 0);
         if (key != lastKey) { lastKey = key; repaint(); }
     }
 
@@ -31,7 +32,7 @@ public:
         g.fillAll (Palette::panel);
         auto area = getLocalBounds().toFloat();
         g.setColour (juce::Colour (0xff050304));
-        g.fillRoundedRectangle (area, 2.0f);
+        g.fillRect (area);
 
         auto clip = area.removeFromTop (4.0f);
         g.setColour (clipHold > 0 ? Palette::danger : juce::Colour (0xff2a0c0c));
@@ -45,13 +46,18 @@ public:
 
 private:
     // meter a segmenti LED, come le barre del logo: giallo in basso, arancio, rosso in alto
-    static void drawBar (juce::Graphics& g, juce::Rectangle<float> r, float level)
+    static constexpr float segH = 3.0f, gap = 1.0f;
+    static int numSegsFor (float barHeight) { return juce::jmax (1, (int) ((barHeight + gap) / (segH + gap))); }
+    static int litFor (float level, int numSegs)
     {
         const float db = juce::Decibels::gainToDecibels (level, -60.0f);
-        const float prop = juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 66.0f);
-        const float segH = 3.0f, gap = 1.0f;
-        const int numSegs = juce::jmax (1, (int) ((r.getHeight() + gap) / (segH + gap)));
-        const int lit = juce::roundToInt (prop * (float) numSegs);
+        return juce::roundToInt (juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 66.0f) * (float) numSegs);
+    }
+
+    static void drawBar (juce::Graphics& g, juce::Rectangle<float> r, float level)
+    {
+        const int numSegs = numSegsFor (r.getHeight());
+        const int lit = litFor (level, numSegs);
 
         for (int i = 0; i < numSegs; ++i)
         {
@@ -78,44 +84,31 @@ public:
         levelL = juce::jmax (l, levelL * 0.85f);
         levelR = juce::jmax (r, levelR * 0.85f);
         const float pk = juce::jmax (l, r);
+        if (pk >= 1.0f) clipped = true;   // resta acceso finche' non clicchi
         if (pk >= hold) { hold = pk; holdFrames = 45; }
         else if (--holdFrames <= 0) hold *= 0.92f;
-        const int key = juce::roundToInt (juce::Decibels::gainToDecibels (levelL, -61.0f) * 2.0f) * 100000
-                      + juce::roundToInt (juce::Decibels::gainToDecibels (levelR, -61.0f) * 2.0f) * 300
-                      + juce::roundToInt (juce::Decibels::gainToDecibels (hold, -61.0f) * 10.0f);
+        // ridisegna solo se cambia cio' che si vede: segmenti accesi e numero del picco (0,1 dB)
+        const auto bar = barArea();
+        const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
+        const int holdKey = holdDb <= -60.0f ? 0 : juce::roundToInt (holdDb * 10.0f) + 1001;   // 0 = "-inf", come in paint
+        const juce::int64 key = ((juce::int64) litCount (levelL, bar) << 40) | ((juce::int64) litCount (levelR, bar) << 24)
+                              | ((juce::int64) (holdDb >= 0.0f || clipped) << 20) | (juce::int64) holdKey;
         if (key != lastKey) { lastKey = key; repaint(); }
     }
 
     DbMeter() { setOpaque (true); }
 
-    void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; clipped = false; lastKey = -1; repaint(); }
 
-    void paint (juce::Graphics& g) override
+    void resized() override
     {
-        g.fillAll (Palette::panel);
-        auto r = getLocalBounds().toFloat();
-        auto text = r.removeFromRight (46.0f);
-        const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
-        g.setColour (holdDb >= 0.0f ? Palette::danger : Palette::fireYellow);
-        g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
-        g.drawText (holdDb <= -60.0f ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centredRight);
-
-        r.removeFromRight (4.0f);
-        auto bars = r.removeFromTop (10.0f);
-        g.setColour (juce::Colour (0xff050304));
-        g.fillRect (bars);
-        drawBar (g, bars.removeFromTop (5.0f).reduced (0.0f, 0.5f), levelL);
-        drawBar (g, bars.reduced (0.0f, 0.5f), levelR);
-
-        // scala dB: tacche per tutti i valori, numeri solo dove c'è spazio (in ordine di importanza)
-        const juce::Font font (juce::FontOptions (11.0f));
-        g.setFont (font);
+        // la scala non cambia mai: tacche e numeri si calcolano qui, non a ogni disegno
+        const auto r = barArea().withTrimmedTop (barsHeight());   // sotto le due barre, come in paint
+        ticks.clear();
+        labels.clear();
         for (int db : { -48, -36, -24, -18, -12, -6, -3, 0, 6 })
-        {
-            const float x = xFor ((float) db, r);
-            g.setColour (db == 0 ? Palette::fireRed : Palette::textDim.withAlpha (0.6f));
-            g.drawVerticalLine ((int) x, r.getY(), r.getY() + 3.0f);
-        }
+            ticks.push_back ({ (int) xFor ((float) db, r), db == 0 ? Palette::fireRed : Palette::textDim.withAlpha (0.6f) });
+        const juce::Font font (juce::FontOptions (10.0f));
         std::vector<juce::Range<float>> used;
         for (int db : { 0, -12, -24, -48, 6, -6, -36, -18, -3 })
         {
@@ -127,16 +120,72 @@ public:
             for (auto& u : used) if (u.intersects (span)) { overlaps = true; break; }
             if (overlaps) continue;
             used.push_back (span);
-            g.setColour (db == 0 ? Palette::fireOrange : Palette::textDim);
-            g.drawText (label, juce::Rectangle<float> (x, r.getY() + 3.0f, w, 12.0f), juce::Justification::centred, false);
+            labels.push_back ({ label, juce::Rectangle<float> (x, r.getY() + 1.0f, w, 11.0f), db == 0 ? Palette::fireOrange : Palette::textDim });
+        }
+        lastKey = -1;
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (Palette::panel);
+        auto r = getLocalBounds().toFloat();
+        auto text = r.removeFromRight (46.0f);
+        r.removeFromRight (4.0f);
+        const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
+        if (clipped)
+        {
+            // CLIP fisso: il segnale ha toccato 0 dB, anche se e' successo mentre non guardavi
+            g.setColour (Palette::danger);
+            g.fillRect (text.withSizeKeepingCentre (text.getWidth(), juce::jmin (16.0f, text.getHeight())));
+        }
+        g.setColour (clipped ? juce::Colours::white : Palette::fireYellow);
+        g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+        g.drawText (holdDb <= -60.0f ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centredRight);
+
+        auto bars = r.removeFromTop (barsHeight());
+        g.setColour (juce::Colour (0xff050304));
+        g.fillRect (bars);
+        drawBar (g, bars.removeFromTop (bars.getHeight() * 0.5f).reduced (0.0f, 0.5f), levelL);
+        drawBar (g, bars.reduced (0.0f, 0.5f), levelR);
+
+        // scala dB (precalcolata in resized): tacche per tutti i valori, numeri solo dove c'è spazio
+        for (auto& t : ticks)
+        {
+            g.setColour (t.colour);
+            g.drawVerticalLine (t.x, r.getY(), r.getY() + 3.0f);
+        }
+        g.setFont (juce::FontOptions (11.0f));
+        for (auto& l : labels)
+        {
+            g.setColour (l.colour);
+            g.drawText (l.text, l.area, juce::Justification::centred, false);
         }
     }
 
 private:
+    float barsHeight() const { return juce::jmax (12.0f, (float) getHeight() - 13.0f); }   // il resto e' la scala
+    bool clipped = false;
     static float xFor (float db, juce::Rectangle<float> r)
     {
         return r.getX() + juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 66.0f) * r.getWidth();
     }
+
+    /** Area delle barre e della scala (senza il numero del picco a destra). */
+    juce::Rectangle<float> barArea() const { return getLocalBounds().toFloat().withTrimmedRight (50.0f); }
+
+    /** Segmenti accesi, con la stessa regola di drawBar (x < posizione del livello). */
+    static int litCount (float level, juce::Rectangle<float> r)
+    {
+        const float litX = xFor (juce::Decibels::gainToDecibels (level, -60.0f), r);
+        int k = 0;
+        for (float x = r.getX(); x < r.getRight() && x < litX; x += 4.0f) ++k;
+        return k;
+    }
+
+    struct Tick  { int x; juce::Colour colour; };
+    struct Label { juce::String text; juce::Rectangle<float> area; juce::Colour colour; };
+    std::vector<Tick> ticks;
+    std::vector<Label> labels;
 
     static void drawBar (juce::Graphics& g, juce::Rectangle<float> r, float level)
     {
@@ -154,7 +203,49 @@ private:
     }
 
     float levelL = 0.0f, levelR = 0.0f, hold = 0.0f;
-    int holdFrames = 0, lastKey = -1;
+    int holdFrames = 0;
+    juce::int64 lastKey = -1;
+};
+
+//==============================================================================
+/** Barra di stato: CPU, latenza e controllo L/R come "pillole" con un punto colorato. */
+class StatusPills : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    struct Pill { juce::String text; juce::Colour dot; };
+
+    void set (std::vector<Pill> p)
+    {
+        bool same = p.size() == pills.size();
+        for (size_t i = 0; same && i < p.size(); ++i) same = p[i].text == pills[i].text && p[i].dot == pills[i].dot;
+        if (same) return;
+        pills = std::move (p);
+        repaint();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const juce::Font f (juce::FontOptions (12.0f));
+        g.setFont (f);
+        float x = (float) getWidth();
+        const float h = juce::jmin (18.0f, (float) getHeight() - 2.0f), y = ((float) getHeight() - h) * 0.5f;
+        for (auto it = pills.rbegin(); it != pills.rend(); ++it)
+        {
+            const float w = juce::GlyphArrangement::getStringWidth (f, it->text) + 24.0f;
+            x -= w;
+            juce::Rectangle<float> r (x, y, w, h);
+            g.setColour (Palette::panelLight);
+            g.fillRect (r);
+            g.setColour (it->dot);
+            g.fillRect (juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ r.getX() + 9.0f, r.getCentreY() }));
+            g.setColour (Palette::text);
+            g.drawText (it->text, r.withTrimmedLeft (17.0f).withTrimmedRight (6.0f), juce::Justification::centredLeft, false);
+            x -= 4.0f;
+        }
+    }
+
+private:
+    std::vector<Pill> pills;
 };
 
 //==============================================================================
@@ -162,12 +253,57 @@ class FxSlotButton : public juce::TextButton
 {
 public:
     std::function<void()> onLeftClick, onRightClick;
+    /** Trascinamento in verticale (riordino degli effetti): spostamento in pixel della riga. */
+    std::function<void (int)> onDragMove, onDragEnd;
 
     void clicked (const juce::ModifierKeys& mods) override
     {
+        if (dragging) return;   // era un trascinamento, non un clic
         if (mods.isPopupMenu()) { if (onRightClick) onRightClick(); }
         else if (onLeftClick)   onLeftClick();
     }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        dragging = false;
+        dragDy = 0;
+        if (auto* ref = dragReference()) startY = e.getEventRelativeTo (ref).position.y;
+        juce::TextButton::mouseDown (e);
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        juce::TextButton::mouseDrag (e);
+        auto* ref = dragReference();
+        if (onDragMove == nullptr || ref == nullptr || e.mods.isPopupMenu()) return;
+        // coordinate del contenitore fisso: la riga si sposta mentre la trascini
+        const int dy = juce::roundToInt (e.getEventRelativeTo (ref).position.y - startY);
+        if (! dragging && std::abs (dy) < 6) return;
+        dragging = true;
+        dragDy = dy;
+        setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+        onDragMove (dy);
+    }
+
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        juce::TextButton::mouseUp (e);   // con dragging attivo clicked() non fa nulla
+        const bool wasDragging = dragging;
+        const int dy = dragDy;
+        dragging = false;
+        setMouseCursor (juce::MouseCursor::NormalCursor);
+        if (wasDragging && onDragEnd) onDragEnd (dy);
+    }
+
+private:
+    juce::Component* dragReference() const
+    {
+        auto* p = getParentComponent();   // FxSlotRow
+        return p != nullptr ? p->getParentComponent() : nullptr;   // TrackRow (non si muove)
+    }
+    bool dragging = false;
+    int dragDy = 0;
+    float startY = 0.0f;
 };
 
 //==============================================================================
@@ -186,8 +322,8 @@ public:
         auto r = getLocalBounds();
         power.setBounds (r.removeFromLeft (40));
         r.removeFromLeft (3);
-        remove.setBounds (r.removeFromRight (24));
-        r.removeFromRight (3);
+        remove.setBounds (r.removeFromRight (22));
+        r.removeFromRight (4);
         name.setBounds (r);
     }
     juce::TextButton power, remove;
@@ -203,20 +339,24 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
+    void paintOverChildren (juce::Graphics&) override;
+    void setSilenced (bool);
+    void toggleMute()  { muteButton.triggerClick(); }
+    void toggleSolo()  { if (! track.isMaster) soloButton.triggerClick(); }
+    void openAddFx();
 
     void refreshRouting();
     void rebuildFx();
     int getPreferredHeight() const
     {
-        const int base = 100;
+        const int base = rowHeight();
         if (! track.fxExpanded) return base;
-        return juce::jmax (base, 10 + 30 + 4 + (int) (track.plugins.size()) * 29 + 30 + 12);
+        return juce::jmax (base, 1 + 4 + 22 + 3 + (int) track.plugins.size() * 24 + 4 + 1);
     }
     void updateMeter()
     {
         const float l = track.peakL.exchange (0.0f);
         const float r = track.peakR.exchange (0.0f);
-        meter.setLevels (l, r);
         dbMeter.setLevels (l, r);
     }
 
@@ -224,18 +364,32 @@ public:
 
 private:
     void showTrackMenu();
+    void refreshPresets();
 
     MainComponent& owner;
+    juce::ComboBox presetBox;
+    int presetActiveId = 0;
     juce::Label nameLabel;
     juce::ComboBox inBox, outBox;
     std::vector<Route> inOptions, outOptions;
     juce::TextButton muteButton { "M" }, soloButton { "S" }, monoButton { "MONO" }, removeButton;
     juce::Slider fader, panKnob;
-    LevelMeter meter;
     DbMeter dbMeter;
     juce::OwnedArray<FxSlotRow> fxRows;
+    juce::OwnedArray<FxSlotButton> chips;   // effetti come chip quando l'elenco e' chiuso
+    FxSlotButton moreChip;                  // "+N" quando non ci stanno tutti
     juce::TextButton fxToggle, addFxButton { "+ FX" };
-    juce::Label fxLabel;
+    juce::Rectangle<int> inCaption, outCaption, panCaption;
+    bool silenced = false;
+    static constexpr int baseHeight = 54;
+    int rowHeight() const { return track.isMaster ? baseHeight + 12 : baseHeight; }   // master: meter piu' grande
+    /** Clic in qualsiasi punto della riga (anche sui controlli): la traccia diventa quella selezionata. */
+    struct SelectOnClick : juce::MouseListener
+    {
+        explicit SelectOnClick (TrackRow& r) : row (r) {}
+        void mouseDown (const juce::MouseEvent&) override;
+        TrackRow& row;
+    } selector { *this };
 };
 
 //==============================================================================
@@ -449,6 +603,11 @@ public:
     MainComponent();
     ~MainComponent() override;
 
+    /** Anteprima per gli autotest grafici: niente scheda audio, impostazioni separate, nessun salvataggio,
+        progetto dimostrativo. Va impostata prima di creare il componente. */
+    static inline bool previewMode = false;
+    void refreshMetersNow() { timerCallback(); }
+
     void paint (juce::Graphics&) override;
     void resized() override;
 
@@ -462,6 +621,16 @@ public:
     juce::Array<juce::AudioIODeviceType*> scannedTypes;
     void setRoute (Track&, bool input, const Route&);
     void showChainPresetMenu (Track&, juce::Component& target);
+    // preset delle tracce: libreria comune (una cartella di .bmfx) che ogni traccia vede in ogni progetto
+    enum PresetAction { presetImport = 10001, presetSaveNew, presetUpdate, presetRename, presetRemove, presetOpenFolder };
+    void handlePresetAction (Track&, int action);
+    void switchTrackPreset (Track&, const juce::File&);
+    void importTrackPresets (Track&);
+    juce::File getPresetFolder() const;
+    juce::Array<juce::File> getLibraryPresets() const;
+    juce::File presetFile (const juce::String& name) const;
+    juce::String storePreset (const juce::String& wantedName, const juce::XmlElement& chain);
+    void migrateLegacyPresets();
     void showPresetMenu();
     void showAddPluginMenu (Track&, juce::Component& target);
     void showSlotMenu (Track&, PluginSlot&, juce::Component& target);
@@ -472,7 +641,17 @@ public:
     bool isInterestedInFileDrag (const juce::StringArray&) override;
     void filesDropped (const juce::StringArray&, int x, int y) override;
     void openPluginWindow (PluginSlot&, const juce::String& trackName);
+    void showLatencyPanel();
+    void mouseUp (const juce::MouseEvent&) override;
     void removeTrack (Track&);
+    void removeTrackNow (Track&);
+    void removeTrackImmediately (Track*);
+    void movePluginTo (Track&, PluginSlot*, int newIndex);
+    void markDirty();
+    void undoLast();
+    void selectTrack (Track*);
+    bool isSelected (const Track* t) const { return t != nullptr && t == selectedTrack; }
+    bool handleShortcut (const juce::KeyPress&);
     void moveTrack (Track&, int delta);
     void addTrack();
     void showPluginManager();
@@ -488,8 +667,21 @@ public:
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
+    void updateWatermark (float physicalScale);
+
+    /** Avvisa quando la finestra (o un genitore) torna visibile, per riavviare subito i meter. */
+    struct ShowWatcher : juce::ComponentMovementWatcher
+    {
+        ShowWatcher (juce::Component* c, std::function<void()> f) : juce::ComponentMovementWatcher (c), onShow (std::move (f)) {}
+        void componentMovedOrResized (bool, bool) override {}
+        void componentPeerChanged() override {}
+        void componentVisibilityChanged() override { if (onShow) onShow(); }
+        std::function<void()> onShow;
+    };
+    std::unique_ptr<ShowWatcher> showWatcher;
 
     void rebuildRows();
+    void buildPreviewSession();
     void closeWindowsFor (Track&);
     void closeWindowFor (PluginSlot&);
     void refreshRouting();
@@ -497,6 +689,8 @@ private:
     void updateTitle();
     void importAuditionSession (const juce::File&);
     void importChainInto (Track&, const juce::File&);
+    std::unique_ptr<juce::XmlElement> buildChain (const std::function<juce::StringArray (Track&)>& load, juce::StringArray& warnings);
+    void snapshotActivePreset (Track&);
     void exportChain (Track&, const juce::File&);
     void exportAuditionSession (const juce::File&);
     void launchChooser (const juce::String& title, const juce::String& patterns, bool save,
@@ -505,7 +699,12 @@ private:
 
     void newProject();
     void openProject();
-    void saveProject (bool saveAs);
+    void saveProject (bool saveAs, std::function<void()> afterSave = {});
+    void confirmDiscard (std::function<void()> proceed);
+    void setClean();
+    TrackRow* rowFor (const Track*) const;
+    void setUndo (std::unique_ptr<Track>, std::unique_ptr<PluginSlot>, Track* owner, int index, const juce::String& message);
+    void clearUndo();
     bool loadFromFile (const juce::File&, bool showErrors);
     bool saveToFile (const juce::File&);
     juce::PluginDescription resolveDescription (const juce::PluginDescription&) const;
@@ -519,13 +718,47 @@ private:
     juce::AudioDeviceManager deviceManager;
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPlugins;
+
+    /** Modifiche fatte dentro i plugin (parametri, programmi): segnano il progetto come modificato.
+        Dichiarato prima del motore, cosi' vive piu' a lungo dei plugin che lo usano. */
+    struct PluginChangeWatcher : juce::AudioProcessorListener
+    {
+        std::atomic<bool> changed { false };
+        void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override { changed = true; }
+        void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& d) override
+        {
+            if (d.programChanged || d.nonParameterStateChanged) changed = true;
+        }
+    } pluginWatcher;
+
+    /** Tasti senza Ctrl (frecce, M, S, Canc, Esc) per la traccia selezionata: un KeyListener sul viewport
+        li riceve prima che il viewport li usi per scorrere. */
+    struct ShortcutKeys : juce::KeyListener
+    {
+        explicit ShortcutKeys (MainComponent& m) : mc (m) {}
+        bool keyPressed (const juce::KeyPress& k, juce::Component*) override { return mc.handleShortcut (k); }
+        MainComponent& mc;
+    } shortcutKeys { *this };
+
     AudioEngine engine { formatManager };
 
-    juce::TextButton newButton { "Nuovo" }, openButton { "Apri" }, saveButton { "Salva" }, saveAsButton { "Salva con nome" },
-                     addTrackButton { "+ Traccia" }, audioButton { "Audio..." }, pluginsButton { "Plugin..." },
-                     presetButton { "Preset..." }, testButton { "Test L/R" }, apoButton { "EQ APO..." }, zoomButton { "100%" };
-    juce::Label statusLabel, cpuLabel, titleLabel;
-    juce::Image logo, watermark;
+    juce::TextButton newButton { "Nuovo" }, openButton { "Apri" }, saveButton { "Salva" }, saveAsButton { "Salva come" },
+                     addTrackButton { "Traccia" }, audioButton { "Audio" }, pluginsButton { "Plugin" },
+                     presetButton { "Preset" }, testButton { "Test L/R" }, zoomButton { "100%" };
+    int statusCounter = 0;
+    static constexpr int toolbarHeight = 38;
+    std::vector<int> toolbarSeparators;   // x dei separatori tra i gruppi della barra (calcolate in resized)
+    juce::Rectangle<int> statusBarArea;
+    juce::Label statusLabel, titleLabel;
+    StatusPills cpuLabel;
+    juce::TextButton configureAudioButton { "Configura audio" };
+    juce::Rectangle<int> noDeviceArea;
+    bool showNoDeviceBanner = false;
+    juce::TextButton addRowButton { "Aggiungi traccia" };
+    juce::Image logo, watermark, watermarkScaled;   // filigrana gia' alla dimensione di disegno
+    juce::Rectangle<float> watermarkDest;
+    float watermarkScale = 0.0f;
+    juce::Path titlePath;                          // titolo "BACKQUALIZER" come tracciato, creato una volta
 
     juce::Viewport viewport;
     juce::Component trackList;
@@ -539,6 +772,45 @@ private:
 
     juce::File currentFile;
     int trackCounter = 0;
+    bool dirty = false;                 // modifiche non salvate nel file del progetto
+    juce::Label projectLabel;           // nome del progetto nella barra di stato
+    Track* selectedTrack = nullptr;
+
+    // "Annulla" dopo l'eliminazione di una traccia o di un effetto: l'oggetto resta vivo per qualche secondo
+    struct PendingUndo
+    {
+        std::unique_ptr<Track> track;
+        std::unique_ptr<PluginSlot> slot;
+        Track* owner = nullptr;
+        int index = 0;
+    } pendingUndo;
+    juce::uint32 undoUntil = 0;
+    struct UndoToast : juce::Component
+    {
+        UndoToast()
+        {
+            addAndMakeVisible (text);
+            addAndMakeVisible (button);
+            text.setFont (juce::FontOptions (13.0f));
+            text.setColour (juce::Label::textColourId, Palette::text);
+            Ui::style (button, "primary");
+            button.setColour (juce::TextButton::textColourOffId, juce::Colours::black);
+        }
+        void paint (juce::Graphics& g) override
+        {
+            g.fillAll (Palette::panelLight);
+            g.setColour (Palette::text);
+            g.drawRect (getLocalBounds(), 1);
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (6, 5);
+            button.setBounds (r.removeFromRight (150));
+            text.setBounds (r);
+        }
+        juce::Label text;
+        juce::TextButton button { "Annulla (Ctrl+Z)" };
+    } undoToast;
 
     std::vector<std::unique_ptr<AuxDevice>> auxDevices;
     double lastSampleRate = 0.0;

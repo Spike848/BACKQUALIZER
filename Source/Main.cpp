@@ -4,15 +4,19 @@
  #pragma comment(lib, "shell32.lib")
 #endif
 #include "MainComponent.h"
-#include "MainComponent.cpp.inc"
 #include "PresetIO.h"
+#include "Autostart.h"
+#include "DspSelfTest.h"
+#include "UiSelfTest.h"
+#include "StartupTest.h"
 
 class BackqualizerApp : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override    { return "BACKQUALIZER"; }
     const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
-    bool moreThanOneInstanceAllowed() override          { return false; }
+    // le modalita' di test girano anche con il programma gia' aperto
+    bool moreThanOneInstanceAllowed() override          { return getCommandLineParameters().trimStart().startsWith ("--test-"); }
 
     void initialise (const juce::String& commandLine) override
     {
@@ -43,7 +47,7 @@ public:
                 {
                     auto inst = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));
                     inst->prepareToPlay (48000.0, 256);
-                    auto* ed = inst->createEditorIfNeeded();
+                    auto* ed = inst->createEditorAndMakeActive();
                     inst->editorBeingDeleted (ed);   // l'editor sara' distrutto dal contenitore
                     const int w = ed->getWidth(), h = ed->getHeight();
                     {
@@ -108,6 +112,32 @@ public:
             quit();
             return;
         }
+        if (args[0] == "--test-startup")
+        {
+            juce::File (args[2].unquoted()).replaceWithText (StartupTest::run (juce::File (args[1].unquoted())));
+            quit();
+            return;
+        }
+        if (args[0] == "--test-screens")
+        {
+            UiSelfTest::screens (juce::File (args[1].unquoted()));
+            quit();
+            return;
+        }
+        if (args[0] == "--test-ui")
+        {
+            const juce::File dir (args[1].unquoted());
+            const auto log = UiSelfTest::run (dir, args.size() > 2 ? juce::File (args[2].unquoted()) : juce::File());
+            dir.getChildFile ("risultato.txt").replaceWithText (log);
+            quit();
+            return;
+        }
+        if (args[0] == "--test-dsp")
+        {
+            juce::File (args[1].unquoted()).replaceWithText (DspSelfTest::run());
+            quit();
+            return;
+        }
         if (args[0] == "--test-plugin")
         {
             runPluginTest (args[1].unquoted(), juce::File (args[2].unquoted()));
@@ -117,7 +147,9 @@ public:
         // identità propria nella barra delle applicazioni (evita icone vecchie in cache di Windows)
         SetCurrentProcessExplicitAppUserModelID (L"BACKQUALIZER.App");
        #endif
-        mainWindow = std::make_unique<MainWindow>();
+        Autostart::refreshPath();
+        // avviato da Windows con "--tray": resta nascosto nella tray, l'audio parte comunque
+        mainWindow = std::make_unique<MainWindow> (! commandLine.contains ("--tray"));
         trayIcon = std::make_unique<TrayIcon> (*mainWindow);
         mainWindow->onHiddenToTray = [this]
         {
@@ -215,11 +247,14 @@ public:
             juce::PopupMenu m;
             m.addItem (1, window.isVisible() && ! window.isMinimised() ? "Nascondi finestra" : "Mostra finestra");
             m.addSeparator();
+            m.addItem (3, "Avvia con Windows (nella tray)", true, Autostart::isEnabled());
+            m.addSeparator();
             m.addItem (2, "Esci (ferma l'audio)");
             m.showMenuAsync (juce::PopupMenu::Options(), [this] (int r)
             {
                 if (r == 1) toggle();
                 if (r == 2) juce::JUCEApplication::getInstance()->systemRequestedQuit();
+                if (r == 3) Autostart::setEnabled (! Autostart::isEnabled());
             });
         }
 
@@ -234,6 +269,8 @@ public:
             {
                 window.setVisible (true);
                 window.setMinimised (false);
+                if (auto* peer = window.getPeer())
+                    peer->setIcon (juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize));
                 window.toFront (true);
             }
         }
@@ -537,22 +574,23 @@ public:
     class MainWindow : public juce::DocumentWindow
     {
     public:
-        MainWindow()
+        explicit MainWindow (bool startVisible = true)
             : DocumentWindow ("BACKQUALIZER", Palette::background, DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
             // il contenuto ha una dimensione minima di progetto: sotto quella si rimpicciolisce tutto in proporzione
             auto* mc = new MainComponent();
-            auto* sc = new ScaledContent (mc, 1410, 560, ScaledContent::Mode::fill);
+            auto* sc = new ScaledContent (mc, 1100, 560, ScaledContent::Mode::fill);
             sc->onZoomChanged = [mc] (float z) { mc->saveZoom (z); };
+            sc->onKey = [mc] (const juce::KeyPress& k) { return mc->handleShortcut (k); };
             sc->setZoom (mc->getSavedZoom());
             setContentOwned (sc, false);
-            setSize (juce::jmin (1500, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea.getWidth() - 40),
-                     juce::jmin (860, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea.getHeight() - 60));
+            setSize (juce::jmin (1500, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.toNearestInt().getWidth() - 40),
+                     juce::jmin (860, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.toNearestInt().getHeight() - 60));
             setResizable (true, false);
             setResizeLimits (480, 260, 10000, 10000);
             centreWithSize (getWidth(), getHeight());
-            setVisible (true);
+            if (startVisible) setVisible (true);
             applyIcon();
         }
 
@@ -573,6 +611,13 @@ public:
                     mc->saveSessionOnExit();
             setVisible (false);
             if (onHiddenToTray) onHiddenToTray();
+        }
+
+        // tasti premuti senza nessun controllo attivo: vanno comunque al contenuto (scorciatoie e zoom)
+        bool keyPressed (const juce::KeyPress& k) override
+        {
+            if (auto* sc = dynamic_cast<ScaledContent*> (getContentComponent())) return sc->keyPressed (k);
+            return false;
         }
 
         void showAndFocus()

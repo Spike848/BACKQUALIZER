@@ -1,0 +1,2369 @@
+// Implementazione di MainComponent e TrackRow (unita' di compilazione separata da Main.cpp)
+#include "MainComponent.h"
+#include "ApoImportPanel.h"
+
+using namespace juce;
+
+//==============================================================================
+//  TrackRow
+//==============================================================================
+TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
+    : track (trackIn), owner (ownerIn)
+{
+    nameLabel.setText (track.name, dontSendNotification);
+    nameLabel.setFont (FontOptions (14.0f, Font::bold));
+    nameLabel.setEditable (! track.isMaster, ! track.isMaster, false);
+    nameLabel.setTooltip (track.isMaster ? "Bus master" : "Doppio clic per rinominare");
+    nameLabel.onTextChange = [this] { track.name = nameLabel.getText(); owner.markDirty(); };
+    nameLabel.setInterceptsMouseClicks (! track.isMaster, false);
+    addAndMakeVisible (nameLabel);
+
+    inBox.setTooltip ("Ingresso della traccia (dispositivo e canale)");
+    inBox.onChange = [this]
+    {
+        const int i = inBox.getSelectedId() - 1;
+        if (i >= 0 && i < (int) inOptions.size()) owner.setRoute (track, true, inOptions[(size_t) i]);
+    };
+    outBox.setTooltip (track.isMaster ? "Uscita del master (es. il tuo cavo virtuale)" : "Uscita della traccia: Master oppure direttamente un dispositivo");
+    outBox.onChange = [this]
+    {
+        const int i = outBox.getSelectedId() - 1;
+        if (i >= 0 && i < (int) outOptions.size()) owner.setRoute (track, false, outOptions[(size_t) i]);
+    };
+    if (! track.isMaster) addAndMakeVisible (inBox);
+    addAndMakeVisible (outBox);
+
+    Ui::style (muteButton, "pill");
+    Ui::style (soloButton, "pill");
+    Ui::style (monoButton, "pill");
+    muteButton.setClickingTogglesState (true);
+    muteButton.setColour (TextButton::buttonOnColourId, Palette::mute);
+    muteButton.setColour (TextButton::textColourOnId, Colours::white);
+    muteButton.setToggleState (track.mute, dontSendNotification);
+    muteButton.setTooltip ("Mute");
+    muteButton.onClick = [this] { track.mute = muteButton.getToggleState(); owner.markDirty(); };
+    addAndMakeVisible (muteButton);
+
+    if (! track.isMaster)
+    {
+        soloButton.setClickingTogglesState (true);
+        soloButton.setColour (TextButton::buttonOnColourId, Palette::solo);
+        soloButton.setColour (TextButton::textColourOnId, Colours::black);
+        soloButton.setToggleState (track.solo, dontSendNotification);
+        soloButton.setTooltip ("Solo");
+        soloButton.onClick = [this] { track.solo = soloButton.getToggleState(); owner.markDirty(); };
+        addAndMakeVisible (soloButton);
+
+        monoButton.setClickingTogglesState (true);
+        monoButton.setColour (TextButton::buttonOnColourId, Palette::fireRed);
+        monoButton.setColour (TextButton::textColourOnId, Colours::white);
+        monoButton.setToggleState (track.monoToStereo, dontSendNotification);
+        monoButton.setTooltip ("MONO: il segnale in ingresso (es. microfono che entra solo da sinistra)\narriva identico su entrambe le orecchie");
+        monoButton.onClick = [this] { track.monoToStereo = monoButton.getToggleState(); owner.markDirty(); };
+        addAndMakeVisible (monoButton);
+
+        Ui::style (removeButton, "ghost");
+        Ui::icon (removeButton, "trash");
+        removeButton.setColour (TextButton::textColourOffId, Palette::textDim);
+        removeButton.getProperties().set ("bq.hover", (juce::int64) Palette::mute.getARGB());
+        removeButton.setTooltip ("Elimina traccia");
+        removeButton.setColour (TextButton::textColourOffId, Palette::textDim);
+        removeButton.onClick = [this] { owner.removeTrack (track); };
+        addAndMakeVisible (removeButton);
+    }
+
+    fader.setSliderStyle (Slider::LinearHorizontal);
+    fader.setTextBoxStyle (Slider::TextBoxRight, false, 64, 20);
+    fader.setRange (-60.0, 12.0, 0.1);
+    fader.setSkewFactorFromMidPoint (-12.0);
+    fader.setDoubleClickReturnValue (true, 0.0);
+    fader.textFromValueFunction = [] (double v) { return v <= -60.0 ? String ("-inf dB") : String (v, 1) + " dB"; };
+    fader.valueFromTextFunction = [] (const String& s) { return s.retainCharacters ("-0123456789.").getDoubleValue(); };
+    fader.setValue (track.gainDb, dontSendNotification);
+    fader.updateText();
+    fader.setTooltip ("Volume (doppio clic = 0 dB)");
+    fader.onValueChange = [this] { track.gainDb = (float) fader.getValue(); owner.markDirty(); };
+    fader.setTitle ("Volume " + track.name);
+    muteButton.setTitle ("Mute " + track.name);
+    soloButton.setTitle ("Solo " + track.name);
+    monoButton.setTitle ("Mono " + track.name);
+    removeButton.setTitle ("Elimina traccia " + track.name);
+    inBox.setTitle ("Ingresso " + track.name);
+    outBox.setTitle ("Uscita " + track.name);
+    addAndMakeVisible (fader);
+
+    panKnob.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+    panKnob.setTextBoxStyle (Slider::TextBoxLeft, false, 36, 16);
+    panKnob.setRange (-1.0, 1.0, 0.01);
+    panKnob.setDoubleClickReturnValue (true, 0.0);
+    panKnob.setTitle ("Bilanciamento " + track.name);
+    panKnob.textFromValueFunction = [] (double v)
+    {
+        const int p = roundToInt (v * 100.0);
+        return p == 0 ? String ("C") : (p < 0 ? "L" + String (-p) : "R" + String (p));
+    };
+    panKnob.valueFromTextFunction = [] (const String& s)
+    {
+        auto v = s.retainCharacters ("0123456789").getDoubleValue() / 100.0;
+        return s.containsIgnoreCase ("L") ? -v : v;
+    };
+    panKnob.setValue (track.pan, dontSendNotification);
+    panKnob.updateText();
+    panKnob.setTooltip ("Pan (doppio clic = centro)");
+    panKnob.onValueChange = [this] { track.pan = (float) panKnob.getValue(); owner.markDirty(); };
+    addAndMakeVisible (panKnob);
+
+    // un solo meter, orizzontale sotto il fader (con scala e picco): quello verticale era un doppione
+    dbMeter.setTooltip ("Livello in dB (il numero e' il picco: clic per azzerarlo)");
+    addAndMakeVisible (dbMeter);
+
+    addFxButton.setButtonText ("Effetto");
+    Ui::icon (addFxButton, "plus");
+    addFxButton.setTooltip ("Aggiungi un effetto: plugin VST/VST3 o effetti integrati");
+    Ui::style (addFxButton, "ghost");
+    addFxButton.setColour (TextButton::textColourOffId, Palette::textDim);
+    addFxButton.getProperties().set ("bq.hover", (juce::int64) Palette::text.getARGB());
+    addFxButton.onClick = [this] { owner.showAddPluginMenu (track, addFxButton); };
+    addAndMakeVisible (addFxButton);
+    presetBox.setTooltip ("Preset: scegline uno per cambiare al volo tutta la catena effetti della traccia.\n"
+                          "La libreria dei preset e' comune a tutte le tracce e a tutti i progetti.\n"
+                          "Importa .bmfx, tracce da sessioni Audition (.sesx) o preset Equalizer APO (.txt), anche piu' file insieme.\n"
+                          "Le modifiche fatte agli effetti restano nel preset quando passi a un altro.");
+    presetBox.setTitle ("Preset " + track.name);
+    presetBox.onChange = [this]
+    {
+        const int id = presetBox.getSelectedId();
+        if (id <= 0) return;
+        presetBox.setSelectedId (presetActiveId, dontSendNotification);   // le azioni non restano selezionate
+        auto* o = &owner;
+        auto* t = &track;
+        // asincrono: cambiare preset ricostruisce le righe (e quindi questa ComboBox)
+        MessageManager::callAsync ([o, t, id] { if (o->trackExists (t)) o->handlePresetAction (*t, id); });
+    };
+    addAndMakeVisible (presetBox);
+
+    fxToggle.setTooltip ("Apri/chiudi l'elenco degli effetti (accensione, ordine, rimozione)");
+    Ui::style (fxToggle, "ghost");
+    fxToggle.setColour (TextButton::textColourOffId, Palette::textDim);
+    Ui::style (moreChip, "chip");
+    moreChip.setColour (TextButton::buttonColourId, Palette::panelLight);
+    moreChip.setColour (TextButton::textColourOffId, Palette::textDim);
+    moreChip.setTooltip ("Mostra tutti gli effetti");
+    moreChip.onLeftClick = moreChip.onRightClick = [this] { fxToggle.triggerClick(); };
+    addChildComponent (moreChip);
+    setRepaintsOnMouseActivity (true);
+    fxToggle.onClick = [this]
+    {
+        track.fxExpanded = ! track.fxExpanded;
+        rebuildFx();
+        owner.resized();
+    };
+    addAndMakeVisible (fxToggle);
+
+    refreshRouting();
+    rebuildFx();
+
+    // i clic sui controlli della riga non rubano la tastiera: frecce, M, S, Canc restano scorciatoie
+    // (un menu a tendina selezionato cambierebbe l'instradamento con le frecce)
+    for (auto* ch : getChildren())
+        if (ch != &nameLabel) ch->setMouseClickGrabsKeyboardFocus (false);
+    setMouseClickGrabsKeyboardFocus (false);
+    addMouseListener (&selector, true);
+}
+
+void TrackRow::SelectOnClick::mouseDown (const MouseEvent& e)
+{
+    if (! e.mods.isPopupMenu() || e.eventComponent == &row)
+        row.owner.selectTrack (&row.track);
+}
+
+void TrackRow::openAddFx()
+{
+    owner.showAddPluginMenu (track, addFxButton);
+}
+
+void TrackRow::refreshRouting()
+{
+    auto select = [] (juce::ComboBox& box, std::vector<Route>& opts, Route current, const String& mainName)
+    {
+        if (current.device == mainName && mainName.isNotEmpty()) current.device = {};
+        for (size_t i = 0; i < opts.size(); ++i)
+        {
+            auto o = opts[i];
+            if (o == current || (o.channel < 0 && current.channel < 0 && o.device == current.device))
+            {
+                box.setSelectedId ((int) i + 1, dontSendNotification);
+                return;
+            }
+        }
+        opts.push_back (current);
+        box.addItem ("(non disponibile) " + current.device + " " + String (current.channel + 1), (int) opts.size());
+        box.setSelectedId ((int) opts.size(), dontSendNotification);
+    };
+
+    auto setup = owner.getDeviceSetup();
+    if (! track.isMaster)
+    {
+        inOptions = owner.fillRouteBox (inBox, MainComponent::RouteKind::input);
+        select (inBox, inOptions, track.inRoute, setup.inputDeviceName);
+    }
+    outOptions = owner.fillRouteBox (outBox, track.isMaster ? MainComponent::RouteKind::masterOutput : MainComponent::RouteKind::trackOutput);
+    select (outBox, outOptions, track.outRoute, setup.outputDeviceName);
+    // il nome completo resta leggibile nel tooltip anche quando il menu e' stretto
+    inBox.setTooltip ("Ingresso: " + inBox.getText());
+    outBox.setTooltip ("Uscita: " + outBox.getText());
+}
+
+void TrackRow::rebuildFx()
+{
+    fxRows.clear();
+    chips.clear();
+    const int n = (int) track.plugins.size();
+    fxToggle.setButtonText ("Effetti  " + String (n));
+    Ui::icon (fxToggle, track.fxExpanded ? "chev-down" : "chev-right");
+    const double sr = owner.getEngine().getSampleRate();
+
+    auto describeSlot = [sr] (PluginSlot& slot)
+    {
+        const int lat = slot.instance != nullptr ? slot.instance->getLatencySamples() : 0;
+        return slot.description.name + " (" + slot.description.manufacturerName + ", " + slot.description.pluginFormatName + ")"
+             + (lat > 0 && sr > 0 ? "\nLatenza " + String (lat * 1000.0 / sr, 1) + " ms" : String())
+             + (slot.bypassed.load() ? "\nSpento (bypass)" : String())
+             + "\nClic: apri  -  Clic destro: opzioni";
+    };
+    // chip neutri con un punto del colore della traccia: leggibili e coerenti (spenti = punto e testo grigi)
+    auto chipColour = [] (bool byp) { return byp ? Palette::panel : Palette::panelLight.brighter (0.06f); };
+    auto chipDot = [this] (Component& c, bool byp)
+    {
+        const auto col = byp ? Palette::outline.brighter (0.6f) : Colour (0xff3dd68c);   // verde = acceso, grigio = spento
+        c.getProperties().set ("bq.dot", (juce::int64) col.getARGB());
+    };
+
+    int index = 0;
+    for (auto& s : track.plugins)
+    {
+        auto* slot = s.get();
+        const bool byp = slot->bypassed.load();
+        const int lat = slot->instance != nullptr ? slot->instance->getLatencySamples() : 0;
+        const String latText = lat > 0 && sr > 0 ? "   " + String (lat * 1000.0 / sr, 1) + " ms" : String();
+
+        if (track.fxExpanded)
+        {
+            auto* row = fxRows.add (new FxSlotRow());
+            row->name.setButtonText (String (++index) + "   " + slot->description.name + latText);
+            row->name.setTooltip (describeSlot (*slot));
+            Ui::style (row->name, "chip");
+            row->name.setColour (TextButton::buttonColourId, chipColour (byp));
+            row->name.setColour (TextButton::textColourOffId, byp ? Palette::textDim : Palette::text);
+            chipDot (row->name, byp);
+            row->name.onLeftClick  = [this, slot] { owner.openPluginWindow (*slot, track.name); };
+            row->name.onRightClick = [this, slot, row] { owner.showSlotMenu (track, *slot, row->name); };
+            row->power.setButtonText (byp ? "OFF" : "ON");
+            Ui::style (row->power, "pill");
+            row->power.setToggleState (! byp, dontSendNotification);
+            row->power.setColour (TextButton::buttonOnColourId, Palette::panelLight);
+            row->power.setColour (TextButton::textColourOnId, Colour (0xff3dd68c));
+            row->power.setColour (TextButton::textColourOffId, Palette::textDim);
+            row->power.setTooltip ("Accendi/spegni l'effetto (bypass)");
+            row->name.setTooltip (row->name.getTooltip() + "\nTrascina in su o in giu' per cambiare l'ordine");
+            const int myIndex = index - 1;
+            row->name.onDragMove = [row] (int dy)
+            {
+                row->setTransform (AffineTransform::translation (0.0f, (float) dy));
+                row->toFront (false);
+            };
+            row->name.onDragEnd = [this, slot, myIndex] (int dy)
+            {
+                const int target = myIndex + roundToInt ((float) dy / 24.0f);
+                MessageManager::callAsync ([safe = Component::SafePointer<TrackRow> (this), slot, target]
+                {
+                    if (safe != nullptr) safe->owner.movePluginTo (safe->track, slot, target);
+                });
+            };
+            row->power.onClick = [this, slot]
+            {
+                slot->bypassed = ! slot->bypassed.load();
+                owner.markDirty();
+                MessageManager::callAsync ([safe = Component::SafePointer<TrackRow> (this)] { if (safe != nullptr) safe->rebuildFx(); });
+            };
+            Ui::style (row->remove, "ghost");
+            Ui::icon (row->remove, "close");
+            row->remove.setButtonText ({});
+            row->remove.setTooltip ("Rimuovi l'effetto");
+            row->remove.setColour (TextButton::textColourOffId, Palette::textDim);
+            row->remove.onClick = [this, slot]
+            {
+                auto* t = &track;
+                auto* o = &owner;
+                MessageManager::callAsync ([o, t, slot] { o->removeSlot (*t, slot); });
+            };
+            for (auto* ch : row->getChildren()) ch->setMouseClickGrabsKeyboardFocus (false);
+            addAndMakeVisible (row);
+        }
+        else
+        {
+            // chiuso: ogni effetto e' un "chip" cliccabile, senza dover aprire l'elenco
+            auto* chip = chips.add (new FxSlotButton());
+            chip->setButtonText (slot->description.name);
+            chip->setTooltip (describeSlot (*slot));
+            Ui::style (*chip, "chip");
+            chip->setColour (TextButton::buttonColourId, chipColour (byp));
+            chip->setColour (TextButton::textColourOffId, byp ? Palette::textDim : Palette::text);
+            chipDot (*chip, byp);
+            chip->onLeftClick  = [this, slot] { owner.openPluginWindow (*slot, track.name); };
+            chip->onRightClick = [this, slot, chip] { owner.showSlotMenu (track, *slot, *chip); };
+            chip->setMouseClickGrabsKeyboardFocus (false);
+            addChildComponent (chip);
+        }
+    }
+    refreshPresets();
+    resized();
+}
+
+void TrackRow::refreshPresets()
+{
+    presetBox.clear (dontSendNotification);
+    presetActiveId = 0;
+    const auto list = owner.getLibraryPresets();
+    for (int i = 0; i < list.size(); ++i)
+    {
+        const auto name = list[i].getFileNameWithoutExtension();
+        presetBox.addItem (name, i + 1);
+        if (name == track.activePreset) presetActiveId = i + 1;
+    }
+    if (! list.isEmpty()) presetBox.addSeparator();
+    presetBox.addItem ("Importa preset (.bmfx / .sesx / .txt)...", MainComponent::presetImport);
+    presetBox.addItem ("Salva la catena attuale come nuovo preset...", MainComponent::presetSaveNew);
+    if (presetActiveId > 0)
+    {
+        const auto& name = track.activePreset;
+        presetBox.addItem ("Sovrascrivi \"" + name + "\" con la catena attuale", MainComponent::presetUpdate);
+        presetBox.addItem ("Rinomina \"" + name + "\"...", MainComponent::presetRename);
+        presetBox.addItem ("Elimina \"" + name + "\" (va nel Cestino)", MainComponent::presetRemove);
+    }
+    presetBox.addItem ("Apri la cartella dei preset", MainComponent::presetOpenFolder);
+    presetBox.setTextWhenNothingSelected (list.isEmpty() ? "Preset: nessuno" : "Preset: -");
+    presetBox.setSelectedId (presetActiveId, dontSendNotification);
+}
+
+void TrackRow::paint (Graphics& g)
+{
+    auto r = getLocalBounds().toFloat().reduced (2.0f, 1.0f);
+    const bool hover = isMouseOver (true);
+    g.setColour (track.isMaster ? Palette::panelLight : Palette::panel);
+    g.fillRect (r);
+    const bool selected = owner.isSelected (&track);
+    g.setColour (selected ? Palette::text : (hover ? Palette::textDim : (track.isMaster ? Palette::outline.brighter (0.5f) : Palette::outline)));
+    g.drawRect (r, selected ? 2.0f : 1.0f);
+
+    // striscia sottile col colore della traccia (bianca per il master)
+    g.setColour (track.isMaster ? Palette::text : track.colour);
+    g.fillRect (r.removeFromLeft (3.0f));
+
+    // etichette piccole delle colonne
+    g.setFont (FontOptions (11.0f));
+    g.setColour (Palette::textDim);
+    if (! track.isMaster) g.drawText ("IN", inCaption, Justification::centredLeft, false);
+    g.drawText ("OUT", outCaption, Justification::centredLeft, false);
+    g.drawText ("PAN", panCaption, Justification::centred, false);
+}
+
+void TrackRow::setSilenced (bool s)
+{
+    if (s == silenced) return;
+    silenced = s;
+    repaint();
+}
+
+void TrackRow::paintOverChildren (Graphics& g)
+{
+    if (! silenced) return;
+    // traccia muta (o esclusa dal solo): velo scuro su tutto tranne M/S, e un'etichetta accanto al nome
+    Graphics::ScopedSaveState ss (g);
+    g.excludeClipRegion (muteButton.getBounds());   // M e S restano leggibili per riattivare la traccia
+    if (! track.isMaster) g.excludeClipRegion (soloButton.getBounds());
+    g.setColour (Palette::background.withAlpha (0.5f));
+    g.fillRect (getLocalBounds().toFloat().reduced (2.0f, 1.0f));
+    const String badge = track.mute.load() ? "MUTA" : "ESCLUSA (SOLO)";
+    const Font f (FontOptions (10.5f, Font::bold));
+    const float w = GlyphArrangement::getStringWidth (f, badge) + 14.0f;
+    auto nb = nameLabel.getBounds().toFloat();
+    juce::Rectangle<float> pill (nb.getRight() - w, nb.getCentreY() - 8.0f, w, 16.0f);
+    g.setColour (track.mute.load() ? Palette::mute : Palette::solo.darker (0.3f));
+    g.fillRect (pill);
+    g.setColour (track.mute.load() ? Colours::white : Colours::black);
+    g.setFont (f);
+    g.drawText (badge, pill, Justification::centred, false);
+}
+
+void TrackRow::mouseDown (const MouseEvent& e)
+{
+    if (e.mods.isPopupMenu() && ! track.isMaster)
+        showTrackMenu();
+}
+
+void TrackRow::showTrackMenu()
+{
+    PopupMenu m;
+    m.addItem (1, "Rinomina");
+    m.addItem (2, "Sposta su");
+    m.addItem (3, "Sposta giu'");
+    m.addSeparator();
+    m.addItem (5, "Preset catena effetti...");
+    m.addItem (6, "Importa preset Equalizer APO (.txt)...");
+    m.addItem (7, "Importa preset da alternare (menu Preset della traccia)...");
+    m.addSeparator();
+    m.addItem (4, "Elimina traccia");
+    m.showMenuAsync (PopupMenu::Options(), [this, safe = Component::SafePointer<TrackRow> (this)] (int r)
+    {
+        if (safe == nullptr) return;
+        if (r == 1) nameLabel.showEditor();
+        if (r == 2) owner.moveTrack (track, -1);
+        if (r == 3) owner.moveTrack (track, 1);
+        if (r == 4) owner.removeTrack (track);
+        if (r == 5) owner.showChainPresetMenu (track, nameLabel);
+        if (r == 6) owner.importApoInto (track);
+        if (r == 7) owner.importTrackPresets (track);
+    });
+}
+
+void TrackRow::resized()
+{
+    // riga compatta su due livelli:
+    //   nome            | M S MONO | fader       | pan | Effetti N  [chip...]     + Effetto  preset | elimina
+    //   IN [..] OUT [..] |          | meter       |     | (seconda riga dei chip)
+    auto card = getLocalBounds().reduced (2, 1);
+    auto r = card.withHeight (rowHeight() - 2);
+    r.removeFromLeft (3 + 9);
+    r.removeFromRight (6);
+    r.reduce (0, 4);   // altezza utile 44
+
+    auto removeArea = r.removeFromRight (22).removeFromTop (22);
+    if (! track.isMaster) removeButton.setBounds (removeArea);
+    r.removeFromRight (6);
+
+    const bool narrow = getWidth() < 1250;
+    auto id = r.removeFromLeft (narrow ? 250 : 320);
+    nameLabel.setBounds (id.removeFromTop (20).translated (-4, 0));
+    id.removeFromTop (2);
+    auto route = id.removeFromTop (22);
+    if (! track.isMaster)
+    {
+        auto half = route.removeFromLeft ((route.getWidth() - 6) / 2);
+        inCaption = half.removeFromLeft (24);
+        inBox.setBounds (half);
+        route.removeFromLeft (6);
+    }
+    else inCaption = {};
+    outCaption = route.removeFromLeft (30);
+    outBox.setBounds (route);
+
+    r.removeFromLeft (12);
+    auto pills = r.removeFromLeft (track.isMaster ? 30 : 108).withSizeKeepingCentre (track.isMaster ? 30 : 108, 22);
+    muteButton.setBounds (pills.removeFromLeft (30));
+    if (! track.isMaster)
+    {
+        pills.removeFromLeft (3);
+        soloButton.setBounds (pills.removeFromLeft (30));
+        pills.removeFromLeft (3);
+        monoButton.setBounds (pills);
+    }
+    else r.removeFromLeft (78);   // colonne allineate con le tracce
+
+    r.removeFromLeft (12);
+    const int faderW = narrow ? 200 : 260;
+    auto fcol = r.removeFromLeft (faderW);
+    fader.setBounds (fcol.removeFromTop (18));
+    fcol.removeFromTop (1);
+    dbMeter.setBounds (fcol.removeFromTop (track.isMaster ? 37 : 25).withTrimmedRight (64));
+
+    r.removeFromLeft (6);
+    auto pan = r.removeFromLeft (80);
+    panCaption = pan.withWidth (36).removeFromTop (12);
+    panKnob.setBounds (pan);
+
+    r.removeFromLeft (12);
+
+    // effetti
+    auto col = r.withBottom (card.getBottom() - 4);
+    auto header = col.removeFromTop (22);
+    presetBox.setBounds (header.removeFromRight (narrow ? 140 : 180));
+    header.removeFromRight (4);
+    addFxButton.setBounds (header.removeFromRight (92));
+    header.removeFromRight (4);
+    fxToggle.setBounds (header.removeFromLeft (124));
+    header.removeFromLeft (4);
+
+    for (auto* c : chips) c->setVisible (false);
+    moreChip.setVisible (false);
+    if (! track.fxExpanded)
+    {
+        // chip in fila sotto l'intestazione finche' c'e' spazio; quelli in piu' diventano "+N"
+        const Font f (FontOptions (13.0f));
+        col.removeFromTop (2);
+        auto area = col.removeFromTop (20);
+        for (int i = 0; i < chips.size(); ++i)
+        {
+            auto* c = chips[i];
+            const int w = jmin (220, (int) GlyphArrangement::getStringWidth (f, c->getButtonText()) + 32);
+            const int reserve = i < chips.size() - 1 ? 44 : 0;
+            if (w + reserve > area.getWidth())
+            {
+                moreChip.setButtonText ("+" + String (chips.size() - i));
+                moreChip.setBounds (area.removeFromLeft (jmin (40, area.getWidth())));
+                moreChip.setVisible (true);
+                break;
+            }
+            c->setBounds (area.removeFromLeft (w));
+            c->setVisible (true);
+            area.removeFromLeft (4);
+        }
+    }
+    else
+    {
+        col.removeFromTop (3);
+        for (auto* row : fxRows)
+        {
+            row->setBounds (col.removeFromTop (22));
+            col.removeFromTop (2);
+        }
+    }
+}
+
+//==============================================================================
+//  MainComponent
+//==============================================================================
+MainComponent::MainComponent()
+{
+    LookAndFeel::setDefaultLookAndFeel (&lnf);
+
+    // nuovo nome: porta con sé impostazioni, lista plugin e ultima sessione del vecchio "BackMultitrack LIVE"
+    if (! previewMode)
+    {
+        auto base = File::getSpecialLocation (File::userApplicationDataDirectory);
+        auto oldDir = base.getChildFile ("BackMultitrackLIVE"), newDir = base.getChildFile ("BACKQUALIZER");
+        if (! newDir.exists() && oldDir.isDirectory())
+        {
+            oldDir.copyDirectoryTo (newDir);
+            auto oldSettings = newDir.getChildFile ("BackMultitrackLIVE.settings");
+            if (oldSettings.existsAsFile()) oldSettings.moveFileTo (newDir.getChildFile ("BACKQUALIZER.settings"));
+        }
+    }
+
+    PropertiesFile::Options opts;
+    opts.applicationName = "BACKQUALIZER";
+    opts.filenameSuffix = ".settings";
+    opts.folderName = previewMode ? "BACKQUALIZER-anteprima" : "BACKQUALIZER";
+    opts.osxLibrarySubFolder = "Application Support";
+    appProperties.setStorageParameters (opts);
+
+    addDefaultFormatsToManager (formatManager);
+
+    auto* settings = appProperties.getUserSettings();
+
+    // cartelle di scansione predefinite (modificabili da Gestione plugin > Opzioni)
+    if (! settings->containsKey ("lastPluginScanPath_VST"))
+        settings->setValue ("lastPluginScanPath_VST", "C:\\Program Files\\Steinberg\\Vstplugins;C:\\Program Files\\VstPlugins");
+    if (! settings->containsKey ("lastPluginScanPath_VST3"))
+        settings->setValue ("lastPluginScanPath_VST3", "C:\\Program Files\\Common Files\\VST3;C:\\Program Files\\VstPlugins;C:\\Program Files\\Steinberg\\Vstplugins");
+
+    if (auto xml = settings->getXmlValue ("knownPlugins"))
+        knownPlugins.recreateFromXml (*xml);
+    knownPlugins.addChangeListener (this);
+
+    // dispositivo audio
+    if (! previewMode)   // l'anteprima non tocca la scheda audio (il programma vero puo' essere aperto)
+    {
+        auto savedAudio = settings->getXmlValue ("audioDevice");
+        deviceManager.initialise (16, 16, savedAudio.get(), true);
+        deviceManager.addAudioCallback (&engine);
+    }
+    deviceManager.addChangeListener (this);
+
+    // toolbar
+    for (auto* b : { &newButton, &openButton, &saveButton, &saveAsButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &zoomButton })
+        addAndMakeVisible (b);
+    zoomButton.onClick = [this] { showZoomMenu(); };
+    zoomButton.setTooltip ("Dimensione dell'interfaccia (anche Ctrl + / Ctrl - / Ctrl 0)");
+    presetButton.onClick = [this] { showPresetMenu(); };
+    presetButton.setTooltip ("Preset e sessioni: Adobe Audition (.sesx), Equalizer APO (.txt), progetti BACKQUALIZER");
+    testButton.onClick = [this] { engine.testSamplesRemaining = (int) (engine.getSampleRate() * 2.0); };
+    testButton.setTooltip ("Manda 2 secondi di click identici su L e R:\nse li senti al centro, il programma e' perfettamente sincronizzato");
+
+    newButton.onClick      = [this] { newProject(); };
+    openButton.onClick     = [this] { openProject(); };
+    saveButton.onClick     = [this] { saveProject (false); };
+    saveAsButton.onClick   = [this] { saveProject (true); };
+    addTrackButton.onClick = [this] { addTrack(); };
+    audioButton.onClick    = [this] { showAudioSettings(); };
+    pluginsButton.onClick  = [this] { showPluginManager(); };
+    // barra degli strumenti: azione principale in evidenza, il resto con icone e senza bordi
+    Ui::style (addTrackButton, "primary");  Ui::icon (addTrackButton, "plus");
+    addTrackButton.setColour (TextButton::textColourOffId, Colours::black);
+    addTrackButton.setTooltip ("Aggiungi una traccia: ingresso -> effetti -> master (Ctrl+T)");
+    for (auto [b, ic, tip] : { std::tuple { &newButton, "new", "Nuovo progetto (Ctrl+N)" }, std::tuple { &openButton, "open", "Apri un progetto .bmlive (Ctrl+O)" },
+                               std::tuple { &saveButton, "save", "Salva il progetto (Ctrl+S)" }, std::tuple { &saveAsButton, "saveas", "Salva con un altro nome (Ctrl+Maiusc+S)" },
+                               std::tuple { &audioButton, "audio", "Scheda audio: driver, ingressi, uscite, buffer" },
+                               std::tuple { &pluginsButton, "plug", "Gestione plugin: cerca VST/VST3 installati" },
+                               std::tuple { &presetButton, "preset", "" }, std::tuple { &testButton, "test", "" } })
+    {
+        Ui::style (*b, "ghost");
+        Ui::icon (*b, ic);
+        if (String (tip).isNotEmpty()) b->setTooltip (tip);
+    }
+    Ui::style (zoomButton, "ghost");
+    Ui::icon (zoomButton, "zoom");
+    Ui::style (configureAudioButton, "primary");
+    Ui::icon (configureAudioButton, "audio");
+    configureAudioButton.setColour (TextButton::textColourOffId, Colours::black);
+    configureAudioButton.onClick = [this] { audioButton.triggerClick(); };
+    addChildComponent (configureAudioButton);
+
+    {
+        // il logo ha fondo nero: rendi trasparenti i pixel scuri, con bordo morbido
+        auto src = ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+        if (src.isValid())
+        {
+            logo = Image (Image::ARGB, src.getWidth(), src.getHeight(), true);
+            for (int y = 0; y < src.getHeight(); ++y)
+                for (int x = 0; x < src.getWidth(); ++x)
+                {
+                    auto c = src.getPixelAt (x, y);
+                    logo.setPixelAt (x, y, c);   // il PNG ha già la trasparenza
+                }
+
+            // filigrana opaca già miscelata con lo sfondo (niente alpha parziale = niente artefatti)
+            watermark = Image (Image::RGB, src.getWidth(), src.getHeight(), false);
+            for (int y = 0; y < src.getHeight(); ++y)
+                for (int x = 0; x < src.getWidth(); ++x)
+                {
+                    auto c = src.getPixelAt (x, y);
+                    auto m = jmax (c.getFloatRed(), c.getFloatGreen(), c.getFloatBlue());
+                    auto a = jlimit (0.0f, 1.0f, (m - 0.04f) / 0.16f) * 0.08f;
+                    watermark.setPixelAt (x, y, Palette::background.interpolatedWith (c.withAlpha (1.0f), a));
+                }
+        }
+    }
+
+    statusLabel.setColour (Label::textColourId, Palette::textDim);
+    statusLabel.setFont (FontOptions (12.0f));
+    statusLabel.setJustificationType (Justification::centredLeft);
+    statusLabel.setMinimumHorizontalScale (1.0f);
+    addAndMakeVisible (statusLabel);
+    addAndMakeVisible (cpuLabel);
+    cpuLabel.addMouseListener (this, false);
+    cpuLabel.setMouseCursor (MouseCursor::PointingHandCursor);
+    cpuLabel.setTitle ("CPU e latenza");
+    cpuLabel.setDescription ("Clic per vedere la latenza di ogni plugin");
+
+    Ui::style (addRowButton, "dashed");
+    Ui::icon (addRowButton, "plus");
+    addRowButton.setColour (TextButton::textColourOffId, Palette::textDim);
+    addRowButton.setTooltip ("Aggiungi una traccia (Ctrl+T)");
+    addRowButton.onClick = [this] { addTrack(); };
+    trackList.addAndMakeVisible (addRowButton);
+    viewport.setViewedComponent (&trackList, false);
+    // le scorciatoie arrivano prima dello scorrimento con le frecce del viewport
+    viewport.setWantsKeyboardFocus (false);
+    viewport.setMouseClickGrabsKeyboardFocus (false);
+    trackList.setMouseClickGrabsKeyboardFocus (false);
+    viewport.addKeyListener (&shortcutKeys);
+    viewport.setScrollBarsShown (true, true);
+    addAndMakeVisible (viewport);
+
+    // sessione precedente
+    if (previewMode)
+        buildPreviewSession();
+    else if (! loadFromFile (getSessionFile(), false))
+    {
+        addTrack();
+    }
+    if (auto last = settings->getValue ("currentFile"); last.isNotEmpty() && File (last).existsAsFile())
+        currentFile = File (last);
+
+    projectLabel.setFont (FontOptions (12.0f, Font::bold));
+    projectLabel.setMinimumHorizontalScale (1.0f);
+    addAndMakeVisible (projectLabel);
+    undoToast.button.onClick = [this] { undoLast(); };
+    addChildComponent (undoToast);
+
+    rebuildRows();
+    // la sessione ripristinata puo' avere modifiche non ancora salvate nel progetto
+    dirty = ! previewMode && settings->getBoolValue ("sessionDirty", false);
+    pluginWatcher.changed = false;
+    updateTitle();
+    changeListenerCallback (&deviceManager);
+    setSize (1280, 720);
+    startTimerHz (30);
+    showWatcher = std::make_unique<ShowWatcher> (this, [this] { if (isShowing()) startTimerHz (30); });
+
+    if (knownPlugins.getNumTypes() == 0 && ! previewMode)
+        MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)]
+        {
+            if (safe != nullptr) safe->showPluginManager();
+        });
+}
+
+MainComponent::~MainComponent()
+{
+    stopTimer();
+    pluginWindows.clear();
+    pluginManagerWindow.reset();
+    audioSettingsWindow.reset();
+    deviceManager.removeAudioCallback (&engine);
+    deviceManager.closeAudioDevice();
+    clearUndo();
+    knownPlugins.removeChangeListener (this);
+    deviceManager.removeChangeListener (this);
+    rows.clear();
+    masterRow.reset();
+    LookAndFeel::setDefaultLookAndFeel (nullptr);
+}
+
+File MainComponent::getAppDataFolder() const
+{
+    auto f = previewMode ? File::getSpecialLocation (File::tempDirectory).getChildFile ("BACKQUALIZER-anteprima")
+                         : File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("BACKQUALIZER");
+    f.createDirectory();
+    return f;
+}
+
+void MainComponent::saveSessionOnExit()
+{
+    if (previewMode) return;
+    saveToFile (getSessionFile());
+    appProperties.getUserSettings()->setValue ("currentFile", currentFile.getFullPathName());
+    appProperties.getUserSettings()->setValue ("sessionDirty", dirty);
+    appProperties.saveIfNeeded();
+}
+
+//==============================================================================
+void MainComponent::paint (Graphics& g)
+{
+    g.fillAll (Palette::background);
+
+    // filigrana del logo nell'area tracce (gia' ridimensionata in resized: qui solo una copia)
+    // pixel fisici reali (zoom, DPI del monitor): se cambiano si rifa' l'immagine alla nuova risoluzione
+    if (const float px = g.getInternalContext().getPhysicalPixelScaleFactor(); px != watermarkScale)
+        updateWatermark (px);
+    if (watermarkScaled.isValid())
+    {
+        g.setOpacity (0.18f);   // appena accennata: il fondo resta nero
+        g.drawImage (watermarkScaled, watermarkDest);
+        g.setOpacity (1.0f);
+    }
+
+    auto top = getLocalBounds().removeFromTop (toolbarHeight);
+    g.setColour (Palette::background);
+    g.fillRect (top);
+    g.setColour (Palette::outline);
+    g.fillRect (top.withTop (top.getBottom() - 1));
+
+    if (logo.isValid())
+        g.drawImage (logo, Rectangle<float> (6.0f, 4.0f, 30.0f, 30.0f), RectanglePlacement::centred);
+
+    if (titlePath.isEmpty())   // il titolo non cambia: il tracciato si crea una volta sola
+    {
+        GlyphArrangement ga;
+        ga.addFittedText (Font (FontOptions (15.0f, Font::bold)), "BACKQUALIZER", 42.0f, 11.0f, 130.0f, 18.0f, Justification::left, 1, 1.0f);
+        ga.createPath (titlePath);
+    }
+    g.setColour (Palette::text);
+    g.fillPath (titlePath);
+
+    for (int x : toolbarSeparators)
+    {
+        g.setColour (Palette::outline);
+        g.drawVerticalLine (x, 9.0f, (float) toolbarHeight - 9.0f);
+    }
+    if (! noDeviceArea.isEmpty())
+    {
+        auto b = noDeviceArea.toFloat();
+        g.setColour (Palette::fireYellow);
+        g.drawRect (b, 1.0f);
+        g.setFont (FontOptions (13.0f, Font::bold));
+        g.drawText ("! Nessuna scheda audio attiva: l'audio e' fermo.", b.withTrimmedLeft (10.0f).withTrimmedRight (150.0f), Justification::centredLeft, true);
+    }
+    g.setColour (Palette::panel);
+    g.fillRect (statusBarArea);
+    g.setColour (Palette::outline);
+    g.drawHorizontalLine (statusBarArea.getY(), 0.0f, (float) getWidth());
+
+    if (engine.getTracks().empty())
+    {
+        g.setColour (Palette::textDim);
+        g.setFont (FontOptions (16.0f));
+        g.drawText ("Nessuna traccia - premi \"+ Traccia\" per iniziare",
+                    viewport.getBounds(), Justification::centred);
+    }
+}
+
+void MainComponent::resized()
+{
+    auto r = getLocalBounds();
+    auto top = r.removeFromTop (toolbarHeight).reduced (6, 6);
+
+    // barra in alto: [logo] | file | + Traccia | impostazioni ............ test, zoom
+    toolbarSeparators.clear();
+    top.removeFromLeft (170);
+    const Font bf (FontOptions (14.0f));
+    // larghezza dal testo (carattere monospazio) + icona
+    auto widthOf = [&bf] (TextButton& b) { return (int) GlyphArrangement::getStringWidth (bf, b.getButtonText()) + (b.getButtonText().isEmpty() ? 28 : 40); };
+    auto place = [&] (TextButton& b) { b.setBounds (top.removeFromLeft (widthOf (b))); top.removeFromLeft (2); };
+    auto separator = [&] { top.removeFromLeft (6); toolbarSeparators.push_back (top.getX()); top.removeFromLeft (8); };
+    // finestra stretta: i pulsanti dei file mostrano solo l'icona (il nome resta nel tooltip)
+    const bool compact = getWidth() < 1260;
+    const std::pair<TextButton*, const char*> fileButtons[] = { { &newButton, "Nuovo" }, { &openButton, "Apri" }, { &saveButton, "Salva" }, { &saveAsButton, "Salva come" } };
+    for (auto& [b, text] : fileButtons) b->setButtonText (compact ? String() : String (text));
+    for (auto& fb : fileButtons) place (*fb.first);
+    separator();
+    place (addTrackButton);
+    separator();
+    place (audioButton); place (pluginsButton); place (presetButton);
+    zoomButton.setBounds (top.removeFromRight (widthOf (zoomButton)));
+    top.removeFromRight (2);
+    testButton.setBounds (top.removeFromRight (widthOf (testButton)));
+
+    // barra di stato in basso: dispositivo a sinistra, CPU / latenza / L-R a destra
+    statusBarArea = r.removeFromBottom (22);
+    noDeviceArea = {};
+    if (showNoDeviceBanner)
+    {
+        noDeviceArea = r.removeFromTop (30).reduced (4, 3);
+        configureAudioButton.setBounds (noDeviceArea.reduced (3, 2).removeFromRight (140));
+    }
+    configureAudioButton.setVisible (showNoDeviceBanner);
+    {
+        auto sb = statusBarArea.reduced (8, 2);
+        cpuLabel.setBounds (sb.removeFromRight (jmin (420, sb.getWidth() / 2)));
+        const int pw = jmin (sb.getWidth() / 2, (int) GlyphArrangement::getStringWidth (Font (FontOptions (12.0f, Font::bold)), projectLabel.getText()) + 16);
+        projectLabel.setBounds (sb.removeFromLeft (pw));
+        statusLabel.setBounds (sb);
+    }
+
+    if (masterRow != nullptr)
+        masterRow->setBounds (r.removeFromBottom (jmin (masterRow->getPreferredHeight(), r.getHeight() / 2)).reduced (2, 0));
+
+    viewport.setBounds (r.reduced (2, 2));
+    undoToast.setBounds (Rectangle<int> (jmin (560, r.getWidth() - 20), 34).withCentre ({ r.getCentreX(), r.getBottom() - 30 }));
+    {
+        const auto vb = viewport.getBounds().toFloat();
+        const auto s = jmin (vb.getWidth(), vb.getHeight()) * 0.8f;
+        watermarkDest = watermark.isValid() ? RectanglePlacement (RectanglePlacement::centred)
+                            .appliedTo (watermark.getBounds().toFloat(), Rectangle<float> (s, s).withCentre (vb.getCentre()))
+                                            : Rectangle<float>();
+        watermarkScale = 0.0f;   // la filigrana si rifa' al prossimo paint, alla risoluzione giusta
+    }
+    repaint();
+
+    const int minW = 1060;
+    const int contentW = jmax (minW, viewport.getMaximumVisibleWidth());
+    int y = 0;
+    for (auto* row : rows)
+    {
+        const int h = row->getPreferredHeight();
+        row->setBounds (0, y, contentW, h);
+        y += h;
+    }
+    addRowButton.setBounds (2, y + 3, contentW - 4, 26);
+    y += 34;
+    trackList.setSize (contentW, y);
+}
+
+//==============================================================================
+void MainComponent::rebuildRows()
+{
+    // ogni plugin avvisa quando cambiano i suoi parametri (progetto modificato); aggiungerlo due volte non conta
+    for (auto& t : engine.getTracks())
+        for (auto& p : t->plugins) if (p->instance != nullptr) p->instance->addListener (&pluginWatcher);
+    for (auto& p : engine.getMaster().plugins) if (p->instance != nullptr) p->instance->addListener (&pluginWatcher);
+
+    rows.clear();
+    for (auto& t : engine.getTracks())
+        trackList.addAndMakeVisible (rows.add (new TrackRow (*this, *t)));
+
+    if (masterRow == nullptr)
+    {
+        masterRow = std::make_unique<TrackRow> (*this, engine.getMaster());
+        addAndMakeVisible (*masterRow);
+    }
+    else
+    {
+        masterRow->refreshRouting();
+        masterRow->rebuildFx();
+    }
+
+    resized();
+    repaint();
+    updateTitle();
+}
+
+void MainComponent::refreshRouting()
+{
+    for (auto* r : rows) r->refreshRouting();
+    if (masterRow) masterRow->refreshRouting();
+}
+
+std::vector<Route> MainComponent::fillRouteBox (ComboBox& box, RouteKind kind)
+{
+    box.clear (dontSendNotification);
+    std::vector<Route> opts;
+    auto add = [&] (const String& text, Route r) { opts.push_back (r); box.addItem (text, (int) opts.size()); };
+
+    const bool input = kind == RouteKind::input;
+    if (input) add ("Nessun ingresso", { "", -1, false });
+    if (kind == RouteKind::trackOutput) add ("Master", { AudioEngine::masterBus, 0, true });
+
+    auto setup = deviceManager.getAudioDeviceSetup();
+    const String mainName = input ? setup.inputDeviceName : setup.outputDeviceName;
+    const String p = input ? "In " : "Out ";
+
+    if (auto* dev = deviceManager.getCurrentAudioDevice())
+    {
+        auto names  = input ? dev->getInputChannelNames() : dev->getOutputChannelNames();
+        auto active = input ? dev->getActiveInputChannels() : dev->getActiveOutputChannels();
+        if (! names.isEmpty())
+        {
+            box.addSectionHeading (mainName.isNotEmpty() ? mainName : String ("Dispositivo principale"));
+            for (int c = 0; c + 1 < names.size(); ++c)
+                if (active[c] && active[c + 1])
+                    add (p + String (c + 1) + "+" + String (c + 2) + " (stereo)", { "", c, true });
+            for (int c = 0; c < names.size(); ++c)
+                if (active[c])
+                    add (p + String (c + 1) + " (mono)" + (names[c].isNotEmpty() ? "  " + names[c] : String()), { "", c, false });
+        }
+    }
+
+    // tutti i dispositivi: prima quelli del driver attuale, poi quelli di Windows (es. il cavo virtuale VB-Audio
+    // quando la scheda principale usa ASIO)
+    StringArray listed;
+    listed.add (mainName);
+    for (auto* type : auxDeviceTypes())
+    {
+        for (auto& name : type->getDeviceNames (input))
+        {
+            if (listed.contains (name)) continue;
+            listed.add (name);
+            String shown = name;
+            if (! input && name.containsIgnoreCase ("CABLE Input"))
+            {
+                auto d = name.upToFirstOccurrenceOf (" (", false, false);
+                shown = name + "  ->  " + d.replace ("Input", "Output");
+            }
+            box.addSectionHeading (shown);
+            const String shortName = name.upToFirstOccurrenceOf (" (", false, false).replace ("(R)", "").replace ("(TM)", "").trim();
+            add (shortName + "  " + p + "1+2", { name, 0, true });
+            add (shortName + "  " + p + "1", { name, 0, false });
+            add (shortName + "  " + p + "2", { name, 1, false });
+        }
+    }
+    return opts;
+}
+
+juce::Array<juce::AudioIODeviceType*> MainComponent::auxDeviceTypes()
+{
+    Array<AudioIODeviceType*> result;
+    auto* current = deviceManager.getCurrentDeviceTypeObject();
+    if (current != nullptr) result.add (current);
+    // "Windows Audio" condiviso e' il modo piu' compatibile per affiancare un secondo dispositivo
+    // ordine di preferenza: bassa latenza condivisa, poi condivisa normale, DirectSound; l'esclusiva per ultima
+    // (bloccherebbe il dispositivo per gli altri programmi, es. Discord che legge CABLE Output)
+    for (auto* order : { "Windows Audio (Low Latency Mode)", "Windows Audio", "DirectSound", "Windows Audio (Exclusive Mode)", "ASIO" })
+        for (auto* t : deviceManager.getAvailableDeviceTypes())
+            if (t != current && t->getTypeName() == order && ! result.contains (t))
+            {
+                if (! scannedTypes.contains (t)) { t->scanForDevices(); scannedTypes.add (t); }
+                result.add (t);
+            }
+    return result;
+}
+
+juce::Array<juce::AudioIODeviceType*> MainComponent::findTypesFor (const String& name, bool input)
+{
+    Array<AudioIODeviceType*> r;
+    for (auto* t : auxDeviceTypes())
+        if (t->getDeviceNames (input).contains (name))
+            r.add (t);
+    return r;
+}
+
+void MainComponent::setRoute (Track& t, bool input, const Route& r)
+{
+    (input ? t.inRoute : t.outRoute) = r;
+    markDirty();
+    MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)]
+    {
+        if (safe != nullptr) safe->resolveRouting (false);
+    });
+}
+
+void MainComponent::resolveRouting (bool forceReopen)
+{
+    auto setup = deviceManager.getAudioDeviceSetup();
+    auto* type = deviceManager.getCurrentDeviceTypeObject();
+    auto* dev = deviceManager.getCurrentAudioDevice();
+    const double sr = dev != nullptr ? dev->getCurrentSampleRate() : 48000.0;
+    const int bs = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 512;
+
+    std::vector<std::unique_ptr<AuxDevice>> old = std::move (auxDevices);
+    auxDevices.clear();
+    StringArray errors;
+
+    auto getAux = [&] (const String& name, bool input) -> AuxDevice*
+    {
+        for (auto& a : auxDevices) if (a->name == name && a->isInput == input) return a.get();
+        if (! forceReopen)
+            for (auto& a : old)
+                if (a != nullptr && a->name == name && a->isInput == input && a->isOpen())
+                {
+                    auxDevices.push_back (std::move (a));
+                    return auxDevices.back().get();
+                }
+        if (type == nullptr || dev == nullptr) return nullptr;
+        auto a = std::make_unique<AuxDevice> (name, input);
+        String err = "dispositivo non trovato";
+        for (auto* devType : findTypesFor (name, input))   // se un driver rifiuta il dispositivo prova il successivo
+            if ((err = a->open (*devType, sr, bs)).isEmpty())
+                break;
+        if (err.isNotEmpty()) { errors.addIfNotAlreadyThere (name + ": " + err); return nullptr; }
+        auxDevices.push_back (std::move (a));
+        return auxDevices.back().get();
+    };
+
+    auto resolve = [&] (Track& t)
+    {
+        AuxDevice* ai = nullptr;
+        AuxDevice* ao = nullptr;
+        bool inMain = false, outMain = false;
+
+        if (! t.isMaster && t.inRoute.channel >= 0)
+        {
+            if (t.inRoute.device.isEmpty() || t.inRoute.device == setup.inputDeviceName) inMain = true;
+            else ai = getAux (t.inRoute.device, true);
+        }
+        if (t.isMaster || t.outRoute.device != AudioEngine::masterBus)
+        {
+            if (t.outRoute.device.isEmpty() || t.outRoute.device == setup.outputDeviceName) outMain = true;
+            else ao = getAux (t.outRoute.device, false);
+        }
+        engine.applyRouting (t, ai, ao, inMain, outMain);
+    };
+
+    for (auto& t : engine.getTracks()) resolve (*t);
+    resolve (engine.getMaster());
+
+    std::vector<AuxDevice*> raw;
+    for (auto& a : auxDevices) raw.push_back (a.get());
+    engine.setAuxDevices (raw);
+    old.clear();   // chiude i dispositivi non più usati (il motore non li referenzia più)
+
+    if (! errors.isEmpty())
+        showWarnings ("Dispositivo audio non disponibile", errors);
+}
+
+void MainComponent::buildPreviewSession()
+{
+    struct Demo { const char* name; std::initializer_list<int> fx; bool open; };
+    for (auto& d : { Demo { "Voce", { 1, 2, 3 }, true }, Demo { "Chitarra", { 0, 1 }, false }, Demo { "Synth", {}, false } })
+    {
+        auto* t = engine.addTrack (d.name, Palette::trackColour ((int) engine.getTracks().size()));
+        t->inRoute = { "", 0, d.open };
+        t->fxExpanded = d.open;
+        for (int k : d.fx)
+        {
+            String err;
+            engine.addPlugin (*t, AuditionFx::describe (AuditionFx::infos()[(size_t) k]), err);
+        }
+    }
+    engine.getTracks()[1]->mute = true;
+    engine.getTracks()[2]->gainDb = -6.0f;
+    engine.getTracks()[2]->pan = 0.3f;
+    String err;
+    engine.addPlugin (engine.getMaster(), AuditionFx::describe (AuditionFx::infos()[3]), err);
+    trackCounter = 3;
+}
+
+bool MainComponent::handleShortcut (const KeyPress& k)
+{
+    const auto mods = k.getModifiers();
+    const int code = k.getKeyCode();
+    if (mods.isAltDown()) return false;   // AltGr (= Ctrl+Alt su Windows) scrive caratteri come il simbolo dell'euro
+    if (mods.isCommandDown())
+    {
+        const auto key = CharacterFunctions::toLowerCase ((juce_wchar) code);
+        if (key == 'n') { newProject(); return true; }
+        if (key == 'o') { openProject(); return true; }
+        if (key == 's') { saveProject (mods.isShiftDown()); return true; }
+        if (key == 't') { addTrack(); return true; }
+        if (key == 'z') { undoLast(); return true; }
+        if (key == 'e') { if (auto* row = rowFor (selectedTrack)) row->openAddFx(); return true; }
+        return false;
+    }
+    if (mods.isAltDown()) return false;
+
+    // senza modificatori: lavorano sulla traccia selezionata (clic su una riga per sceglierla)
+    std::vector<Track*> order;
+    for (auto& t : engine.getTracks()) order.push_back (t.get());
+    order.push_back (&engine.getMaster());
+    const auto it = std::find (order.begin(), order.end(), selectedTrack);
+    const int pos = it == order.end() ? -1 : (int) (it - order.begin());
+
+    if (code == KeyPress::upKey || code == KeyPress::downKey)
+    {
+        const int next = pos < 0 ? 0 : jlimit (0, (int) order.size() - 1, pos + (code == KeyPress::upKey ? -1 : 1));
+        selectTrack (order[(size_t) next]);
+        return true;
+    }
+    auto* row = rowFor (selectedTrack);
+    if (row == nullptr) return false;
+    const auto ch = CharacterFunctions::toLowerCase (k.getTextCharacter());
+    if (ch == 'm') { row->toggleMute(); return true; }
+    if (ch == 's') { row->toggleSolo(); return true; }
+    if (code == KeyPress::deleteKey) { removeTrack (*selectedTrack); return true; }
+    if (code == KeyPress::escapeKey) { selectTrack (nullptr); return true; }
+    return false;
+}
+
+void MainComponent::addTrack()
+{
+    const int index = (int) engine.getTracks().size();
+    auto* t = engine.addTrack ("Traccia " + String (++trackCounter), Palette::trackColour (index));
+    resolveRouting (false);
+    rebuildRows();
+    viewport.setViewPosition (0, trackList.getHeight());
+    selectTrack (t);
+    markDirty();
+}
+
+bool MainComponent::trackExists (const Track* t) const
+{
+    if (t == &engine.getMaster()) return true;
+    for (auto& x : engine.getTracks())
+        if (x.get() == t) return true;
+    return false;
+}
+
+void MainComponent::removeTrack (Track& t)
+{
+    // niente conferma: c'e' "Annulla" per qualche secondo (piu' rapido durante un live)
+    if (! t.isMaster) removeTrackNow (t);
+}
+
+void MainComponent::removeTrackNow (Track& t)
+{
+    // asincrono: spesso parte da un pulsante della riga stessa, che verra' distrutta
+    MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this), tp = &t]
+    {
+        if (safe != nullptr) safe->removeTrackImmediately (tp);
+    });
+}
+
+void MainComponent::removeTrackImmediately (Track* tp)
+{
+    if (! trackExists (tp) || tp == &engine.getMaster()) return;
+    rows.clear();   // le righe fanno riferimento alla traccia: eliminale prima
+    closeWindowsFor (*tp);
+    if (selectedTrack == tp) selectedTrack = nullptr;
+    const String name = tp->name;
+    int index = 0;
+    auto detached = engine.detachTrack (tp, index);
+    setUndo (std::move (detached), nullptr, nullptr, index, "Traccia \"" + name + "\" eliminata");
+    rebuildRows();
+    markDirty();
+}
+
+void MainComponent::setUndo (std::unique_ptr<Track> t, std::unique_ptr<PluginSlot> s, Track* ownerTrack, int index, const String& message)
+{
+    clearUndo();
+    pendingUndo.track = std::move (t);
+    pendingUndo.slot = std::move (s);
+    pendingUndo.owner = ownerTrack;
+    pendingUndo.index = index;
+    undoUntil = Time::getMillisecondCounter() + 8000;
+    undoToast.text.setText (message, dontSendNotification);
+    undoToast.setVisible (true);
+    undoToast.toFront (false);
+    resized();
+}
+
+void MainComponent::clearUndo()
+{
+    if (pendingUndo.track != nullptr) AudioEngine::disposeTrack (std::move (pendingUndo.track));
+    if (pendingUndo.slot != nullptr && pendingUndo.slot->instance != nullptr) pendingUndo.slot->instance->releaseResources();
+    pendingUndo.slot.reset();
+    pendingUndo.owner = nullptr;
+    undoToast.setVisible (false);
+}
+
+void MainComponent::undoLast()
+{
+    if (pendingUndo.track != nullptr)
+    {
+        auto* t = engine.insertTrack (std::move (pendingUndo.track), pendingUndo.index);
+        selectedTrack = t;
+    }
+    else if (pendingUndo.slot != nullptr && trackExists (pendingUndo.owner))
+    {
+        engine.insertPlugin (*pendingUndo.owner, std::move (pendingUndo.slot), pendingUndo.index);
+    }
+    else return;
+    clearUndo();
+    resolveRouting (false);
+    rebuildRows();
+    markDirty();
+}
+
+void MainComponent::movePluginTo (Track& t, PluginSlot* slot, int newIndex)
+{
+    if (! trackExists (&t)) return;
+    if (! engine.movePluginTo (t, slot, newIndex)) { rebuildRows(); return; }   // stessa posizione: niente da salvare
+    rebuildRows();
+    markDirty();
+}
+
+void MainComponent::markDirty()
+{
+    if (dirty) return;
+    dirty = true;
+    updateTitle();
+}
+
+void MainComponent::setClean()
+{
+    dirty = false;
+    pluginWatcher.changed = false;
+    updateTitle();
+}
+
+void MainComponent::confirmDiscard (std::function<void()> proceed)
+{
+    if (! dirty) { proceed(); return; }
+    const String name = currentFile != File() ? currentFile.getFileNameWithoutExtension() : String ("il progetto");
+    AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
+                                               .withTitle ("Modifiche non salvate")
+                                               .withMessage ("Salvare le modifiche a " + name + "?")
+                                               .withButton ("Salva", 1)
+                                               .withButton ("Non salvare", 2)
+                                               .withButton ("Annulla", 0),
+        [safe = Component::SafePointer<MainComponent> (this), proceed] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            if (r == 1) safe->saveProject (false, proceed);
+            else        proceed();
+        });
+}
+
+void MainComponent::selectTrack (Track* t)
+{
+    if (t == selectedTrack) return;
+    if (auto* old = rowFor (selectedTrack)) old->repaint();
+    selectedTrack = t;
+    if (auto* row = rowFor (t))
+    {
+        row->repaint();
+        // tienila visibile nell'elenco (selezione da tastiera)
+        if (row != masterRow.get())
+        {
+            const auto b = row->getBounds();
+            auto view = viewport.getViewArea();
+            if (b.getY() < view.getY())               viewport.setViewPosition (view.getX(), b.getY());
+            else if (b.getBottom() > view.getBottom()) viewport.setViewPosition (view.getX(), b.getBottom() - view.getHeight());
+        }
+    }
+}
+
+TrackRow* MainComponent::rowFor (const Track* t) const
+{
+    if (t == nullptr) return nullptr;
+    for (auto* r : rows) if (&r->track == t) return r;
+    if (masterRow != nullptr && &masterRow->track == t) return masterRow.get();
+    return nullptr;
+}
+
+void MainComponent::moveTrack (Track& t, int delta)
+{
+    engine.moveTrack (&t, delta);
+    markDirty();
+    MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)]
+    {
+        if (safe != nullptr) safe->rebuildRows();
+    });
+}
+
+//==============================================================================
+void MainComponent::showAddPluginMenu (Track& track, Component& target)
+{
+    auto types = knownPlugins.getTypes();
+    types.removeIf ([] (const PluginDescription& d) { return d.isInstrument; });
+
+    PopupMenu m;
+    const auto internalFx = AuditionFx::allDescriptions();
+    {
+        PopupMenu sub;
+        for (int i = 0; i < internalFx.size(); ++i)
+            sub.addItem (1 + i, internalFx.getReference (i).name);
+        m.addSubMenu ("Effetti Audition (integrati)", sub);
+        m.addSeparator();
+    }
+    if (types.isEmpty())
+    {
+        m.addItem (-1, "Nessun plugin trovato: apri Gestione plugin e premi \"Scansiona\"", true);
+    }
+    else
+    {
+        KnownPluginList::addToMenu (m, types, KnownPluginList::sortByManufacturer);
+        m.addSeparator();
+        m.addItem (-1, "Gestione plugin...");
+    }
+
+    auto* trackPtr = &track;
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target),
+                     [this, types, internalFx, trackPtr] (int result)
+    {
+        if (result == -1) { showPluginManager(); return; }
+        PluginDescription chosen;
+        if (result >= 1 && result <= internalFx.size())
+            chosen = internalFx.getReference (result - 1);
+        else
+        {
+            const int index = KnownPluginList::getIndexChosenByMenu (types, result);
+            if (index < 0) return;
+            chosen = types.getReference (index);
+        }
+
+        if (! trackExists (trackPtr)) return;   // eliminata nel frattempo
+
+        String error;
+        auto* slot = engine.addPlugin (*trackPtr, chosen, error);
+        if (slot == nullptr)
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Plugin", "Impossibile caricare il plugin:\n" + error);
+            return;
+        }
+        rebuildRows();
+        markDirty();
+        openPluginWindow (*slot, trackPtr->name);
+    });
+}
+
+void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& target)
+{
+    PopupMenu m;
+    m.addItem (1, "Apri editor");
+    m.addItem (2, "Bypass", true, slot.bypassed.load());
+    m.addSeparator();
+    m.addItem (3, "Sposta su");
+    m.addItem (4, "Sposta giu'");
+    m.addSeparator();
+    m.addItem (6, "Importa preset (.fxp / .vstpreset / .bmpreset)...");
+    m.addItem (7, "Esporta preset...");
+    m.addSeparator();
+    m.addItem (5, "Rimuovi");
+
+    auto* trackPtr = &track;
+    auto* slotPtr = &slot;
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target), [this, trackPtr, slotPtr] (int r)
+    {
+        if (r == 0 || ! trackExists (trackPtr)) return;
+        if (r == 1) { openPluginWindow (*slotPtr, trackPtr->name); return; }
+        if (r == 5) { removeSlot (*trackPtr, slotPtr); return; }
+        markDirty();
+        if (r == 2) slotPtr->bypassed = ! slotPtr->bypassed.load();
+        if (r == 3) engine.movePlugin (*trackPtr, slotPtr, -1);
+        if (r == 4) engine.movePlugin (*trackPtr, slotPtr, 1);
+        if (r == 6)
+        {
+            launchChooser ("Importa preset plugin", "*.fxp;*.fxb;*.vstpreset;*.bmpreset;*.txt", false, {}, [this, trackPtr, slotPtr] (const File& f)
+            {
+                if (! trackExists (trackPtr) || slotPtr->instance == nullptr) return;
+                if (auto* apo = dynamic_cast<AuditionFx::ApoEQ*> (slotPtr->instance.get()))
+                {
+                    showWarnings ("Equalizer APO", apo->importFile (f));
+                    return;
+                }
+                if (! PresetIO::loadPluginPreset (*slotPtr->instance, f))
+                    showWarnings ("Preset", { "Impossibile caricare " + f.getFileName() + " in " + slotPtr->description.name });
+            });
+            return;
+        }
+        if (r == 7)
+        {
+            auto ext = PresetIO::presetExtensionFor (*slotPtr->instance);
+            launchChooser ("Esporta preset plugin", "*" + ext + ";*.bmpreset", true, slotPtr->description.name + ext, [this, trackPtr, slotPtr] (const File& f)
+            {
+                if (! trackExists (trackPtr) || slotPtr->instance == nullptr) return;
+                if (! PresetIO::savePluginPreset (*slotPtr->instance, f))
+                    showWarnings ("Preset", { "Impossibile salvare il preset di " + slotPtr->description.name });
+            });
+            return;
+        }
+        rebuildRows();
+    });
+}
+
+void MainComponent::mouseUp (const MouseEvent& e)
+{
+    if (e.eventComponent == &cpuLabel && ! e.mods.isPopupMenu())
+        showLatencyPanel();
+}
+
+void MainComponent::showLatencyPanel()
+{
+    auto* dev = deviceManager.getCurrentAudioDevice();
+    const double sr = dev != nullptr ? jmax (1.0, dev->getCurrentSampleRate()) : 48000.0;
+    auto ms = [sr] (int samples) { return String (samples * 1000.0 / sr, 1) + " ms"; };
+
+    PopupMenu m;
+    std::vector<std::pair<PluginSlot*, String>> targets;
+    if (dev != nullptr)
+    {
+        const int bs = dev->getCurrentBufferSizeSamples();
+        const int io = dev->getInputLatencyInSamples() + dev->getOutputLatencyInSamples();
+        m.addSectionHeader ("Scheda audio");
+        m.addItem (-1, "Driver + buffer da " + String (bs) + " campioni:  " + ms (io + bs), false);
+    }
+
+    bool anySolo = false;
+    for (auto& t : engine.getTracks()) anySolo = anySolo || t->solo.load();
+    auto addTrack = [&] (Track& t)
+    {
+        int total = 0;
+        const bool silent = t.mute.load() || (! t.isMaster && anySolo && ! t.solo.load());
+        m.addSectionHeader (t.name + (t.plugins.empty() ? String ("  (nessun effetto)") : String())
+                            + (silent ? String ("  (muta: non conta, plugin fermi)") : String()));
+        for (auto& s : t.plugins)
+        {
+            if (s->instance == nullptr) continue;
+            const bool byp = s->bypassed.load();
+            const int lat = byp ? 0 : s->instance->getLatencySamples();
+            total += lat;
+            targets.push_back ({ s.get(), t.name });
+            PopupMenu::Item it (s->instance->getName() + (byp ? "  (spento)" : String()) + ":  " + ms (lat));
+            it.itemID = (int) targets.size();
+            if (lat > 0) it.colour = lat * 1000.0 / sr >= 5.0 ? Palette::fireOrange : Palette::fireYellow;
+            m.addItem (it);
+        }
+        if (! t.plugins.empty())
+            m.addItem (-1, "Totale traccia:  " + ms (total), false);
+    };
+    for (auto& t : engine.getTracks()) addTrack (*t);
+    addTrack (engine.getMaster());
+    m.addSeparator();
+    m.addItem (-1, "Clic su un plugin per aprirlo. In arancione quelli che ritardano di 5 ms o piu'.", false);
+
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cpuLabel).withMinimumWidth (360),
+                     [this, targets] (int r)
+    {
+        if (r <= 0 || r > (int) targets.size()) return;
+        auto [slot, name] = targets[(size_t) r - 1];
+        for (auto& t : engine.getTracks())
+            for (auto& s : t->plugins) if (s.get() == slot) { openPluginWindow (*slot, name); return; }
+        for (auto& s : engine.getMaster().plugins) if (s.get() == slot) { openPluginWindow (*slot, name); return; }
+    });
+}
+
+void MainComponent::openPluginWindow (PluginSlot& slot, const String& trackName)
+{
+    for (auto* w : pluginWindows)
+    {
+        if (&w->slot == &slot)
+        {
+            w->setMinimised (false);
+            w->toFront (true);
+            return;
+        }
+    }
+
+    pluginWindows.add (new PluginWindow (slot, slot.description.name + "  -  " + trackName,
+                                         [this] (PluginWindow* w) { pluginWindows.removeObject (w); }));
+}
+
+void MainComponent::closeWindowFor (PluginSlot& slot)
+{
+    for (int i = pluginWindows.size(); --i >= 0;)
+        if (&pluginWindows[i]->slot == &slot)
+            pluginWindows.remove (i);
+}
+
+void MainComponent::closeWindowsFor (Track& t)
+{
+    for (auto& s : t.plugins)
+        closeWindowFor (*s);
+}
+
+//==============================================================================
+void MainComponent::showPluginManager()
+{
+    if (pluginManagerWindow != nullptr)
+    {
+        pluginManagerWindow->toFront (true);
+        return;
+    }
+
+    auto* list = new PluginManagerPanel (formatManager, knownPlugins,
+                                         getAppDataFolder().getChildFile ("ScanCrash.txt"),
+                                         appProperties.getUserSettings());
+    pluginManagerWindow = std::make_unique<SimpleWindow> ("Gestione plugin VST / VST3", list,
+        [this] { MessageManager::callAsync ([this] { pluginManagerWindow.reset(); }); });
+}
+
+void MainComponent::showAudioSettings()
+{
+    if (audioSettingsWindow != nullptr)
+    {
+        audioSettingsWindow->toFront (true);
+        return;
+    }
+
+    struct AudioPanel : public Component
+    {
+        explicit AudioPanel (AudioDeviceManager& dm) : sel (dm, 0, 16, 0, 16, false, false, true, false)
+        {
+            addAndMakeVisible (sel);
+            autostart.setToggleState (Autostart::isEnabled(), dontSendNotification);
+            autostart.setTooltip ("All'accensione del PC BACKQUALIZER parte da solo, nascosto nella tray, con l'ultima sessione");
+            autostart.onClick = [this] { Autostart::setEnabled (autostart.getToggleState()); };
+            addAndMakeVisible (autostart);
+            setSize (580, 520);
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds();
+            autostart.setBounds (r.removeFromBottom (40).reduced (16, 6));
+            sel.setBounds (r);
+        }
+        AudioDeviceSelectorComponent sel;
+        ToggleButton autostart { "Avvia BACKQUALIZER con Windows (nella tray)" };
+    };
+    auto* sel = new AudioPanel (deviceManager);
+    audioSettingsWindow = std::make_unique<SimpleWindow> ("Impostazioni audio", sel,
+        [this] { MessageManager::callAsync ([this] { audioSettingsWindow.reset(); }); });
+}
+
+//==============================================================================
+void MainComponent::changeListenerCallback (ChangeBroadcaster* source)
+{
+    auto* settings = appProperties.getUserSettings();
+
+    if (source == &knownPlugins)
+    {
+        if (auto xml = knownPlugins.createXml())
+            settings->setValue ("knownPlugins", xml.get());
+        appProperties.saveIfNeeded();
+        return;
+    }
+
+    if (source == &deviceManager)
+    {
+        if (auto xml = deviceManager.createStateXml())
+            settings->setValue ("audioDevice", xml.get());
+        appProperties.saveIfNeeded();
+
+        if (auto* d = deviceManager.getCurrentAudioDevice())
+        {
+            auto setup = deviceManager.getAudioDeviceSetup();
+            String in = setup.inputDeviceName.isNotEmpty() ? setup.inputDeviceName : String ("-");
+            String out = setup.outputDeviceName.isNotEmpty() ? setup.outputDeviceName : String ("-");
+            statusLabel.setText (d->getTypeName() + "  |  In: " + in + "  |  Out: " + out + "  |  "
+                                 + String (d->getCurrentSampleRate() / 1000.0, 1) + " kHz  "
+                                 + String (d->getCurrentBufferSizeSamples()) + " smp  ("
+                                 + String (1000.0 * (d->getInputLatencyInSamples() + d->getOutputLatencyInSamples()
+                                                     + d->getCurrentBufferSizeSamples())
+                                           / jmax (1.0, d->getCurrentSampleRate()), 1) + " ms)",
+                                 dontSendNotification);
+        }
+        else
+        {
+            statusLabel.setText ("Nessun dispositivo audio - clicca \"Audio...\"", dontSendNotification);
+        }
+
+        auto* d = deviceManager.getCurrentAudioDevice();
+        const double sr = d != nullptr ? d->getCurrentSampleRate() : 0.0;
+        const int bs = d != nullptr ? d->getCurrentBufferSizeSamples() : 0;
+        const String typeName = d != nullptr ? d->getTypeName() : String();
+        const bool changed = sr != lastSampleRate || bs != lastBlockSize || typeName != lastTypeName;
+        lastSampleRate = sr; lastBlockSize = bs; lastTypeName = typeName;
+        resolveRouting (changed);
+        refreshRouting();
+    }
+}
+
+void MainComponent::updateWatermark (float px)
+{
+    watermarkScaled = {};
+    watermarkScale = px;
+    if (! watermark.isValid()) return;
+    // ridimensionata ai pixel reali dello schermo (zoom e DPI compresi): il disegno e' quasi una copia
+    const int w = roundToInt (watermarkDest.getWidth() * px), h = roundToInt (watermarkDest.getHeight() * px);
+    if (w < 1 || h < 1) return;
+    watermarkScaled = watermark.rescaled (w, h, Graphics::highResamplingQuality);
+}
+
+void MainComponent::timerCallback()
+{
+    // finestra nascosta nella tray o ridotta a icona: niente meter, il timer rallenta
+    if (! isShowing() && ! previewMode)
+    {
+        if (getTimerInterval() != 500) startTimer (500);
+        for (auto& t : engine.getTracks()) { t->peakL = 0.0f; t->peakR = 0.0f; }
+        engine.getMaster().peakL = 0.0f;
+        engine.getMaster().peakR = 0.0f;
+        engine.lrMaxDiff = 0.0f;
+        engine.lrPeak = 0.0f;
+        return;
+    }
+    if (getTimerInterval() != 33) startTimerHz (30);
+
+    {
+        bool anySolo = false;
+        for (auto& t : engine.getTracks()) anySolo = anySolo || t->solo.load();
+        for (auto* row : rows) row->setSilenced (row->track.mute.load() || (anySolo && ! row->track.solo.load()));
+        if (masterRow != nullptr) masterRow->setSilenced (engine.getMaster().mute.load());
+    }
+
+    for (auto* r : rows) r->updateMeter();
+    if (masterRow) masterRow->updateMeter();
+
+    if (pluginWatcher.changed.exchange (false)) markDirty();
+    if (undoToast.isVisible() && Time::getMillisecondCounter() > undoUntil) clearUndo();   // scaduto: ora si libera davvero
+
+    if (statusCounter++ % 15 == 0)   // il primo giro aggiorna subito la barra di stato
+    {
+        if (const bool noDev = deviceManager.getCurrentAudioDevice() == nullptr; noDev != showNoDeviceBanner)
+        {
+            showNoDeviceBanner = noDev;
+            resized();
+            repaint();
+        }
+        const float d = engine.lrMaxDiff.exchange (0.0f);
+        const float p = engine.lrPeak.exchange (0.0f);
+        String lr;
+        Colour c = Palette::textDim;
+        if (p < 1.0e-4f)                { lr = "L/R: silenzio"; }
+        else if (d <= p * 1.0e-5f)      { lr = "L/R identici"; c = Colour (0xff5ad15a); }
+        else                            { lr = "L/R diversi (" + String (Decibels::gainToDecibels (d / p), 0) + " dB)"; c = Palette::fireOrange; }
+        String latText = "Latenza n/d";
+        Colour latColour = Palette::textDim;
+        if (auto* dev = deviceManager.getCurrentAudioDevice())
+        {
+            const double sr = dev->getCurrentSampleRate();
+            const int bs = dev->getCurrentBufferSizeSamples();
+            const int io = dev->getInputLatencyInSamples() + dev->getOutputLatencyInSamples();
+            int worst = 0;
+            bool anySolo = false;
+            for (auto& t : engine.getTracks()) anySolo = anySolo || t->solo.load();
+            for (auto& t : engine.getTracks())
+            {
+                // una traccia muta (o esclusa dal solo) non suona: non aggiunge latenza
+                if (t->mute.load() || (anySolo && ! t->solo.load())) continue;
+                int l = 0;
+                for (auto& s : t->plugins) if (s->instance != nullptr && ! s->bypassed.load()) l += s->instance->getLatencySamples();
+                worst = jmax (worst, l);
+            }
+            for (auto& s : engine.getMaster().plugins) if (s->instance != nullptr && ! s->bypassed.load()) worst += s->instance->getLatencySamples();
+            if (sr > 0)
+            {
+                const double ms = (io + bs + worst) * 1000.0 / sr;
+                latText = "Latenza " + String (ms, 1) + " ms";
+                latColour = ms <= 12.0 ? Colour (0xff5ad15a) : (ms <= 30.0 ? Palette::fireYellow : Palette::fireOrange);
+                cpuLabel.setTooltip (statusLabel.getText() + "\n\n" + "Latenza totale stimata (ingresso -> uscita): " + String (ms, 1) + " ms\n"
+                                     "  scheda audio (driver + buffer " + String (bs) + "): " + String ((io + bs) * 1000.0 / sr, 1) + " ms\n"
+                                     "  plugin (catena peggiore): " + String (worst * 1000.0 / sr, 1) + " ms\n"
+                                     "Per ridurla: driver ASIO con buffer piccolo (64-128) e plugin a latenza zero.\n\n"
+                                     "Clic qui per la latenza di ogni plugin.");
+            }
+        }
+        const double cpu = deviceManager.getCpuUsage() * 100.0;
+        const Colour cpuColour = cpu < 50.0 ? Colour (0xff5ad15a) : (cpu < 80.0 ? Palette::fireYellow : Palette::danger);
+        cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%", cpuColour }, { latText, latColour }, { lr, c } });
+    }
+}
+
+void MainComponent::updateTitle()
+{
+    const String name = currentFile != File() ? currentFile.getFileNameWithoutExtension() : String ("Senza nome");
+    if (auto* w = findParentComponentOfClass<DocumentWindow>())
+        w->setName ("BACKQUALIZER  -  " + name + (dirty ? " *" : ""));
+    projectLabel.setText (name + (dirty ? "  * modificato" : ""), dontSendNotification);
+    projectLabel.setColour (Label::textColourId, dirty ? Palette::fireYellow : Palette::text);
+    projectLabel.setTooltip (dirty ? "Ci sono modifiche non salvate nel progetto (Ctrl+S per salvare).\n"
+                                     "La sessione resta comunque ripristinata alla prossima apertura."
+                                   : (currentFile != File() ? currentFile.getFullPathName() : String ("Progetto non ancora salvato")));
+    resized();
+}
+
+//==============================================================================
+PluginDescription MainComponent::resolveDescription (const PluginDescription& d) const
+{
+    if (File (d.fileOrIdentifier).exists() || ! File::isAbsolutePath (d.fileOrIdentifier))
+        return d;
+
+    for (auto& k : knownPlugins.getTypes())
+        if (k.pluginFormatName == d.pluginFormatName && k.name == d.name && k.manufacturerName == d.manufacturerName)
+            return k;
+
+    return d;
+}
+
+bool MainComponent::loadFromFile (const File& f, bool showErrors)
+{
+    if (! f.existsAsFile()) return false;
+
+    auto xml = XmlDocument::parse (f);
+    if (xml == nullptr || ! xml->hasTagName ("BACKMULTITRACK_LIVE"))
+    {
+        if (showErrors)
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Apri", "File non valido:\n" + f.getFullPathName());
+        return false;
+    }
+
+    clearUndo();
+    selectedTrack = nullptr;
+    pluginWindows.clear();
+    auto errors = engine.loadState (*xml, [this] (const PluginDescription& d) { return resolveDescription (d); },
+                                    [] (int i) { return Palette::trackColour (i); });
+    migrateLegacyPresets();
+    trackCounter = (int) engine.getTracks().size();
+    resolveRouting (false);
+    rebuildRows();
+
+    if (! errors.isEmpty())
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Alcuni plugin non sono stati caricati",
+                                          errors.joinIntoString ("\n"));
+    return true;
+}
+
+bool MainComponent::saveToFile (const File& f)
+{
+    auto xml = engine.createState();
+    return xml->writeTo (f);
+}
+
+void MainComponent::newProject()
+{
+    confirmDiscard ([safe = Component::SafePointer<MainComponent> (this)]
+    {
+        if (safe == nullptr) return;
+        safe->clearUndo();
+        safe->pluginWindows.clear();
+        safe->selectedTrack = nullptr;
+        safe->engine.clearAll();
+        safe->trackCounter = 0;
+        safe->currentFile = File();
+        safe->addTrack();
+        safe->rebuildRows();
+        safe->setClean();
+    });
+}
+
+void MainComponent::openProject()
+{
+    confirmDiscard ([safe = Component::SafePointer<MainComponent> (this)]
+    {
+        if (safe == nullptr) return;
+        auto* self = safe.getComponent();
+        self->chooser = std::make_unique<FileChooser> ("Apri progetto", self->currentFile.existsAsFile() ? self->currentFile : File::getSpecialLocation (File::userDocumentsDirectory), "*.bmlive");
+        self->chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [safe] (const FileChooser& fc)
+        {
+            auto f = fc.getResult();
+            if (safe == nullptr || f == File()) return;
+            if (safe->loadFromFile (f, true))
+            {
+                safe->currentFile = f;
+                safe->setClean();
+            }
+        });
+    });
+}
+
+void MainComponent::saveProject (bool saveAs, std::function<void()> afterSave)
+{
+    if (! saveAs && currentFile != File())
+    {
+        if (! saveToFile (currentFile))
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Salva", "Impossibile salvare il file.");
+            return;
+        }
+        setClean();
+        if (afterSave) afterSave();
+        return;
+    }
+
+    chooser = std::make_unique<FileChooser> ("Salva progetto",
+                                             currentFile != File() ? currentFile : File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Progetto.bmlive"),
+                                             "*.bmlive");
+    chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting,
+                          [this, afterSave] (const FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (f == File()) return;
+        f = f.withFileExtension ("bmlive");
+        if (saveToFile (f))
+        {
+            currentFile = f;
+            setClean();
+            if (afterSave) afterSave();
+        }
+        else
+        {
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Salva", "Impossibile salvare il file.");
+        }
+    });
+}
+
+//==============================================================================
+//  Preset e compatibilità Adobe Audition
+//==============================================================================
+void MainComponent::launchChooser (const String& title, const String& patterns, bool save,
+                                   const String& defaultName, std::function<void (const File&)> onChosen)
+{
+    auto start = File::getSpecialLocation (File::userDocumentsDirectory);
+    if (defaultName.isNotEmpty()) start = start.getChildFile (File::createLegalFileName (defaultName));
+    chooser = std::make_unique<FileChooser> (title, start, patterns);
+    const auto chooserFlags = (save ? FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting
+                                    : FileBrowserComponent::openMode) | FileBrowserComponent::canSelectFiles;
+    chooser->launchAsync (chooserFlags, [onChosen] (const FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (f != File()) onChosen (f);
+    });
+}
+
+void MainComponent::showWarnings (const String& title, const StringArray& lines)
+{
+    if (lines.isEmpty()) return;
+    AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, title, lines.joinIntoString ("\n"));
+}
+
+void MainComponent::showPresetMenu()
+{
+    PopupMenu m;
+    m.addSectionHeader ("Adobe Audition");
+    m.addItem (1, "Importa sessione Audition (.sesx)...");
+    m.addItem (2, "Esporta progetto come sessione Audition (.sesx)...");
+    m.addSectionHeader ("Equalizer APO");
+    m.addItem (7, "Importa set Equalizer APO (.txt)...");
+    m.addSectionHeader ("BACKQUALIZER");
+    m.addItem (3, "Apri progetto (.bmlive)...");
+    m.addItem (4, "Salva progetto con nome (.bmlive)...");
+    m.addSeparator();
+    m.addItem (5, "Suggerimento: preset catena FX -> clic destro sul nome della traccia", false);
+    m.addItem (6, "Suggerimento: preset di un plugin -> clic destro sullo slot FX", false);
+
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&presetButton), [this] (int r)
+    {
+        if (r == 1) launchChooser ("Importa sessione Audition", "*.sesx", false, {}, [this] (const File& f) { importAuditionSession (f); });
+        if (r == 2) launchChooser ("Esporta per Audition", "*.sesx", true, "BACKQUALIZER.sesx", [this] (const File& f) { exportAuditionSession (f.withFileExtension ("sesx")); });
+        if (r == 3) openProject();
+        if (r == 4) saveProject (true);
+        if (r == 7) showApoPanel();
+    });
+}
+
+void MainComponent::showChainPresetMenu (Track& track, Component& target)
+{
+    PopupMenu m;
+    m.addItem (1, "Importa catena FX (.bmfx o traccia da sessione Audition .sesx)...");
+    m.addItem (2, "Esporta catena FX (.bmfx)...");
+    m.addItem (3, "Esporta catena FX per Audition (.sesx)...");
+    m.addSeparator();
+    m.addItem (5, "Importa preset Equalizer APO (.txt)...");
+    m.addSeparator();
+    m.addItem (4, "Svuota catena FX");
+
+    auto* tp = &track;
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target), [this, tp] (int r)
+    {
+        if (! trackExists (tp)) return;
+        if (r == 1) launchChooser ("Importa catena FX", "*.bmfx;*.sesx", false, {}, [this, tp] (const File& f) { if (trackExists (tp)) importChainInto (*tp, f); });
+        if (r == 2) launchChooser ("Esporta catena FX", "*.bmfx", true, tp->name + ".bmfx", [this, tp] (const File& f) { if (trackExists (tp)) exportChain (*tp, f.withFileExtension ("bmfx")); });
+        if (r == 3) launchChooser ("Esporta catena FX per Audition", "*.sesx", true, tp->name + ".sesx", [this, tp] (const File& f) { if (trackExists (tp)) exportChain (*tp, f.withFileExtension ("sesx")); });
+        if (r == 5) importApoInto (*tp);
+        if (r == 4)
+        {
+            closeWindowsFor (*tp);
+            std::vector<PluginSlot*> slots;
+            for (auto& s : tp->plugins) slots.push_back (s.get());
+            for (auto* s : slots) engine.removePlugin (*tp, s);
+            rebuildRows();
+            markDirty();
+        }
+    });
+}
+
+//==============================================================================
+//  Preset per traccia: un elenco di catene effetti tra cui passare al volo
+//==============================================================================
+static void askPresetName (const String& title, const String& initial, std::function<void (const String&)> onOk)
+{
+    auto* w = new AlertWindow (title, "Nome del preset:", MessageBoxIconType::NoIcon);
+    w->addTextEditor ("name", initial);
+    w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+    w->addButton ("Annulla", 0, KeyPress (KeyPress::escapeKey));
+    w->enterModalState (true, ModalCallbackFunction::create ([w, onOk] (int r)
+    {
+        const auto name = w->getTextEditorContents ("name").trim();
+        if (r == 1 && name.isNotEmpty()) onOk (name);
+    }), true);
+}
+
+std::unique_ptr<XmlElement> MainComponent::buildChain (const std::function<StringArray (Track&)>& load, StringArray& warnings)
+{
+    Track tmp;   // traccia d'appoggio fuori dall'engine: il thread audio non la vede
+    warnings.addArray (load (tmp));
+    if (tmp.plugins.empty()) return nullptr;
+    auto xml = PresetIO::chainToXml (tmp);
+    for (auto& s : tmp.plugins)
+        if (s->instance != nullptr) s->instance->releaseResources();
+    return xml;
+}
+
+File MainComponent::getPresetFolder() const
+{
+    auto f = getAppDataFolder().getChildFile ("Preset");
+    f.createDirectory();
+    return f;
+}
+
+Array<File> MainComponent::getLibraryPresets() const
+{
+    auto list = getPresetFolder().findChildFiles (File::findFiles, false, "*.bmfx");
+    std::sort (list.begin(), list.end(), [] (const File& x, const File& y)
+    {
+        return x.getFileNameWithoutExtension().compareNatural (y.getFileNameWithoutExtension()) < 0;
+    });
+    return list;
+}
+
+File MainComponent::presetFile (const String& name) const
+{
+    return getPresetFolder().getChildFile (File::createLegalFileName (name.trim()) + ".bmfx");
+}
+
+String MainComponent::storePreset (const String& wantedName, const XmlElement& chain)
+{
+    // nome libero: "Nome", poi "Nome (2)", "Nome (3)"...
+    const auto base = File::createLegalFileName (wantedName.trim()).isNotEmpty() ? File::createLegalFileName (wantedName.trim()) : String ("Preset");
+    auto f = presetFile (base);
+    for (int i = 2; f.exists(); ++i)
+        f = presetFile (base + " (" + String (i) + ")");
+    chain.writeTo (f);
+    return f.getFileNameWithoutExtension();
+}
+
+void MainComponent::migrateLegacyPresets()
+{
+    // progetti salvati con la prima versione: i preset stavano dentro il progetto, ora vanno nella libreria
+    auto migrate = [this] (Track& t)
+    {
+        for (auto& p : t.legacyPresets)
+        {
+            if (p.chain == nullptr) continue;
+            const auto existing = presetFile (p.name);
+            String name = existing.getFileNameWithoutExtension();
+            if (! existing.existsAsFile())
+                p.chain->writeTo (existing);
+            else if (auto old = XmlDocument::parse (existing); old == nullptr || ! old->isEquivalentTo (p.chain.get(), false))
+                name = storePreset (p.name, *p.chain);
+            if (t.activePreset == p.name) t.activePreset = name;
+        }
+        t.legacyPresets.clear();
+    };
+    for (auto& t : engine.getTracks()) migrate (*t);
+    migrate (engine.getMaster());
+}
+
+void MainComponent::snapshotActivePreset (Track& t)
+{
+    if (t.activePreset.isEmpty() || t.presetIncomplete) return;   // non rovinare un preset caricato a meta'
+    const auto f = presetFile (t.activePreset);
+    if (f.existsAsFile())
+        PresetIO::chainToXml (t)->writeTo (f);
+}
+
+void MainComponent::switchTrackPreset (Track& track, const File& f)
+{
+    markDirty();
+    const auto name = f.getFileNameWithoutExtension();
+    if (name == track.activePreset) return;
+    auto xml = XmlDocument::parse (f);
+    if (xml == nullptr || ! xml->hasTagName ("BMLIVE_FXCHAIN")) { showWarnings ("Preset", { f.getFileName() + ": file non valido" }); return; }
+
+    if (track.activePreset.isNotEmpty() && presetFile (track.activePreset).existsAsFile())
+        snapshotActivePreset (track);   // le modifiche fatte agli effetti restano nel preset che lasci
+    else if (! track.plugins.empty())
+        storePreset (track.name + " (precedente)", *PresetIO::chainToXml (track));   // catena non salvata: la conservo
+
+    // la nuova catena si prepara a parte e poi si scambia in un colpo solo: nessun buco nell'audio
+    Track tmp;
+    auto warnings = PresetIO::loadChainXml (engine, tmp, *xml, [this] (const PluginDescription& d) { return resolveDescription (d); });
+    closeWindowsFor (track);
+    engine.replacePlugins (track, std::move (tmp.plugins));
+    track.activePreset = name;
+    track.presetIncomplete = ! warnings.isEmpty();
+    rebuildRows();
+    saveSessionOnExit();   // salvato subito, non solo alla chiusura
+    showWarnings ("Preset \"" + name + "\" (avvisi)", warnings);
+}
+
+void MainComponent::handlePresetAction (Track& track, int action)
+{
+    markDirty();
+    auto* tp = &track;
+    const auto list = getLibraryPresets();
+    if (action >= 1 && action <= list.size()) { switchTrackPreset (track, list[action - 1]); return; }
+
+    const auto activeFile = track.activePreset.isNotEmpty() ? presetFile (track.activePreset) : File();
+    const bool hasActive = activeFile.existsAsFile();
+    switch (action)
+    {
+        case presetImport: importTrackPresets (track); break;
+
+        case presetSaveNew:
+            askPresetName ("Nuovo preset da " + track.name, track.name, [this, tp] (const String& name)
+            {
+                if (! trackExists (tp)) return;
+                snapshotActivePreset (*tp);
+                tp->activePreset = storePreset (name, *PresetIO::chainToXml (*tp));
+                tp->presetIncomplete = false;
+                rebuildRows();
+                saveSessionOnExit();
+            });
+            break;
+
+        case presetUpdate:
+            if (hasActive)
+            {
+                track.presetIncomplete = false;   // scelta esplicita: sovrascrivi comunque
+                snapshotActivePreset (track);
+            }
+            break;
+
+        case presetRename:
+            if (hasActive)
+                askPresetName ("Rinomina preset", track.activePreset, [this, tp, activeFile] (const String& name)
+                {
+                    const auto target = presetFile (name);
+                    if (target == activeFile || ! activeFile.existsAsFile()) return;
+                    if (target.exists()) { showWarnings ("Rinomina preset", { "Esiste gia' un preset con questo nome" }); return; }
+                    if (! activeFile.moveFileTo (target)) { showWarnings ("Rinomina preset", { "Impossibile rinominare il file" }); return; }
+                    const auto oldName = activeFile.getFileNameWithoutExtension(), newName = target.getFileNameWithoutExtension();
+                    for (auto& t : engine.getTracks()) if (t->activePreset == oldName) t->activePreset = newName;
+                    if (engine.getMaster().activePreset == oldName) engine.getMaster().activePreset = newName;
+                    ignoreUnused (tp);
+                    rebuildRows();
+                    saveSessionOnExit();
+                });
+            break;
+
+        case presetRemove:   // il file va nel Cestino; gli effetti caricati sulla traccia restano
+            if (hasActive && activeFile.moveToTrash())
+            {
+                const auto oldName = activeFile.getFileNameWithoutExtension();
+                for (auto& t : engine.getTracks()) if (t->activePreset == oldName) t->activePreset = {};
+                if (engine.getMaster().activePreset == oldName) engine.getMaster().activePreset = {};
+                rebuildRows();
+                saveSessionOnExit();
+            }
+            break;
+
+        case presetOpenFolder:
+            getPresetFolder().startAsProcess();
+            break;
+
+        default: break;
+    }
+}
+
+void MainComponent::importTrackPresets (Track& track)
+{
+    auto* tp = &track;
+    chooser = std::make_unique<FileChooser> ("Importa preset nella traccia " + track.name,
+                                             File::getSpecialLocation (File::userDocumentsDirectory), "*.bmfx;*.sesx;*.txt;*.cfg");
+    chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::canSelectMultipleItems,
+                          [this, tp] (const FileChooser& fc)
+    {
+        const auto files = fc.getResults();
+        if (files.isEmpty() || ! trackExists (tp)) return;
+
+        StringArray warnings;
+        StringArray added;
+        const auto known = knownPlugins.getTypes();
+        auto add = [&] (const String& name, std::unique_ptr<XmlElement> xml, const StringArray& w)
+        {
+            for (auto& s : w) warnings.add (name + ": " + s);
+            if (xml != nullptr) added.add (storePreset (name, *xml));
+            else if (w.isEmpty()) warnings.add (name + ": nessun effetto");
+        };
+
+        for (auto& f : files)
+        {
+            const auto stem = f.getFileNameWithoutExtension();
+            if (f.hasFileExtension ("bmfx"))
+            {
+                auto xml = XmlDocument::parse (f);
+                if (xml == nullptr || ! xml->hasTagName ("BMLIVE_FXCHAIN")) { warnings.add (f.getFileName() + ": file non valido"); continue; }
+                add (stem, std::move (xml), {});
+            }
+            else if (f.hasFileExtension ("sesx"))
+            {
+                // ogni traccia della sessione che ha effetti diventa un preset
+                String error;
+                const auto tracks = PresetIO::readAuditionSession (f, error);
+                int withFx = 0;
+                for (auto& at : tracks) if (! at.slots.empty()) ++withFx;
+                if (withFx == 0) { warnings.add (f.getFileName() + ": " + (error.isNotEmpty() ? error : String ("la sessione non contiene effetti"))); continue; }
+                for (auto& at : tracks)
+                {
+                    if (at.slots.empty()) continue;
+                    StringArray w;
+                    auto xml = buildChain ([&] (Track& t) { return PresetIO::loadAuditionRack (engine, t, at, known); }, w);
+                    add (withFx == 1 ? stem : stem + " - " + (at.isMaster ? String ("Mix") : at.name), std::move (xml), w);
+                }
+            }
+            else   // Equalizer APO (.txt / .cfg)
+            {
+                StringArray w;
+                auto xml = buildChain ([&] (Track& t) -> StringArray
+                {
+                    String err;
+                    auto* slot = engine.addPlugin (t, AuditionFx::describe (AuditionFx::infos()[4]), err);
+                    auto* apo = slot != nullptr ? dynamic_cast<AuditionFx::ApoEQ*> (slot->instance.get()) : nullptr;
+                    if (apo == nullptr) return StringArray (err.isNotEmpty() ? err : String ("Equalizer APO non disponibile"));
+                    return apo->importFile (f);
+                }, w);
+                add (stem, std::move (xml), w);
+            }
+        }
+
+        if (! added.isEmpty()) switchTrackPreset (*tp, presetFile (added[0]));   // passa subito al primo importato
+        else rebuildRows();
+        if (! warnings.isEmpty())
+            showWarnings ("Preset importati: " + String (added.size()) + " (avvisi)", warnings);
+    });
+}
+
+void MainComponent::importAuditionSession (const File& f)
+{
+    markDirty();
+    String error;
+    auto tracks = PresetIO::readAuditionSession (f, error);
+    if (tracks.empty()) { showWarnings ("Importa da Audition", { error.isNotEmpty() ? error : "Nessuna traccia trovata" }); return; }
+
+    clearUndo();
+    selectedTrack = nullptr;
+    pluginWindows.clear();
+    rows.clear();
+    engine.clearAll();
+    trackCounter = 0;
+    currentFile = File();   // una sessione importata non e' il progetto di prima: Ctrl+S chiede dove salvarla
+
+    StringArray warnings;
+    const auto known = knownPlugins.getTypes();
+    for (auto& at : tracks)
+    {
+        Track* t = nullptr;
+        if (at.isMaster) t = &engine.getMaster();
+        else
+        {
+            t = engine.addTrack (at.name.isNotEmpty() ? at.name : "Traccia " + String (trackCounter + 1), Palette::trackColour (trackCounter));
+            ++trackCounter;
+            t->solo = at.solo;
+        }
+        t->gainDb = at.gainDb;
+        t->pan = at.pan;
+        t->mute = at.mute;
+        for (auto& w : PresetIO::loadAuditionRack (engine, *t, at, known))
+            warnings.add ((at.isMaster ? String ("Master") : at.name) + " - " + w);
+    }
+
+    currentFile = File();
+    resolveRouting (false);
+    rebuildRows();
+    if (! warnings.isEmpty()) showWarnings ("Sessione Audition importata (con avvisi)", warnings);
+    else AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Importa da Audition",
+                                           "Importate " + String ((int) tracks.size()) + " tracce da " + f.getFileName()
+                                           + ".\nScegli ora gli ingressi e le uscite di ogni traccia.");
+}
+
+void MainComponent::importChainInto (Track& track, const File& f)
+{
+    markDirty();
+    if (f.hasFileExtension ("sesx"))
+    {
+        String error;
+        auto tracks = PresetIO::readAuditionSession (f, error);
+        std::vector<PresetIO::AuditionTrack> withFx;
+        for (auto& t : tracks) if (! t.slots.empty()) withFx.push_back (t);
+        if (withFx.empty()) { showWarnings ("Importa catena FX", { error.isNotEmpty() ? error : "La sessione non contiene effetti" }); return; }
+
+        auto apply = [this, tp = &track, withFx] (int index)
+        {
+            if (! trackExists (tp) || index < 0 || index >= (int) withFx.size()) return;
+            auto warnings = PresetIO::loadAuditionRack (engine, *tp, withFx[(size_t) index], knownPlugins.getTypes());
+            rebuildRows();
+            showWarnings ("Catena FX importata (con avvisi)", warnings);
+        };
+
+        if (withFx.size() == 1) { apply (0); return; }
+
+        PopupMenu m;
+        m.addSectionHeader ("Da quale traccia di Audition?");
+        for (size_t i = 0; i < withFx.size(); ++i)
+            m.addItem ((int) i + 1, (withFx[i].isMaster ? String ("Mix (master)") : withFx[i].name) + "  (" + String ((int) withFx[i].slots.size()) + " effetti)");
+        m.showMenuAsync (PopupMenu::Options(), [apply] (int r) { apply (r - 1); });
+        return;
+    }
+
+    auto xml = XmlDocument::parse (f);
+    if (xml == nullptr || ! xml->hasTagName ("BMLIVE_FXCHAIN")) { showWarnings ("Importa catena FX", { "File non valido" }); return; }
+    auto warnings = PresetIO::loadChainXml (engine, track, *xml, [this] (const PluginDescription& d) { return resolveDescription (d); });
+    rebuildRows();
+    showWarnings ("Catena FX importata (con avvisi)", warnings);
+}
+
+void MainComponent::exportChain (Track& track, const File& f)
+{
+    if (f.hasFileExtension ("sesx"))
+    {
+        StringArray warnings;
+        if (! PresetIO::writeAuditionSession (f, engine, { &track }, false, warnings))
+            warnings.insert (0, "Impossibile scrivere il file");
+        showWarnings ("Esporta per Audition", warnings);
+        return;
+    }
+    if (! PresetIO::chainToXml (track)->writeTo (f))
+        showWarnings ("Esporta catena FX", { "Impossibile scrivere il file" });
+}
+
+void MainComponent::exportAuditionSession (const File& f)
+{
+    std::vector<const Track*> list;
+    for (auto& t : engine.getTracks()) list.push_back (t.get());
+    StringArray warnings;
+    if (! PresetIO::writeAuditionSession (f, engine, list, true, warnings))
+        warnings.insert (0, "Impossibile scrivere il file");
+    if (warnings.isEmpty())
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Esporta per Audition", "Sessione salvata: " + f.getFullPathName());
+    else
+        showWarnings ("Esporta per Audition (con avvisi)", warnings);
+}
+
+void MainComponent::removeSlot (Track& track, PluginSlot* slot)
+{
+    if (! trackExists (&track)) return;
+    int index = 0;
+    auto detached = engine.detachPlugin (track, slot, index);   // prima si verifica che l'effetto ci sia ancora
+    if (detached == nullptr) return;
+    closeWindowFor (*detached);
+    setUndo (nullptr, std::move (detached), &track, index, "Effetto \"" + slot->description.name + "\" rimosso da " + track.name);
+    rebuildRows();
+    markDirty();
+}
+
+void MainComponent::importApoInto (Track& track)
+{
+    auto* tp = &track;
+    launchChooser ("Importa preset Equalizer APO", "*.txt;*.cfg", false, {}, [this, tp] (const File& f)
+    {
+        if (trackExists (tp)) importApoFile (*tp, f, false);
+    });
+}
+
+void MainComponent::importApoFile (Track& track, const File& f, bool replaceExisting)
+{
+    markDirty();
+    AuditionFx::ApoEQ* apo = nullptr;
+    if (replaceExisting)
+        for (auto& s : track.plugins)
+            if (auto* a = dynamic_cast<AuditionFx::ApoEQ*> (s->instance.get())) { apo = a; break; }
+
+    if (apo == nullptr)
+    {
+        String err;
+        auto* slot = engine.addPlugin (track, AuditionFx::describe (AuditionFx::infos()[4]), err);
+        if (slot == nullptr) { showWarnings ("Equalizer APO", { err }); return; }
+        apo = dynamic_cast<AuditionFx::ApoEQ*> (slot->instance.get());
+    }
+    auto warnings = apo->importFile (f);
+    track.fxExpanded = true;
+    rebuildRows();
+    showWarnings ("Equalizer APO: " + f.getFileName() + " (avvisi)", warnings);
+}
+
+void MainComponent::showApoPanel()
+{
+    if (apoWindow != nullptr) { apoWindow->toFront (true); return; }
+    apoWindow = std::make_unique<SimpleWindow> ("Importa da Equalizer APO", new ApoImportPanel (*this, appProperties.getUserSettings()),
+        [this] { MessageManager::callAsync ([this] { apoWindow.reset(); }); });
+}
+
+bool MainComponent::isInterestedInFileDrag (const StringArray& files)
+{
+    for (auto& f : files)
+        if (f.endsWithIgnoreCase (".txt") || f.endsWithIgnoreCase (".sesx") || f.endsWithIgnoreCase (".bmlive")) return true;
+    return false;
+}
+
+void MainComponent::filesDropped (const StringArray& files, int x, int y)
+{
+    // trova la traccia sotto il punto di rilascio
+    Track* target = nullptr;
+    const auto pos = Point<int> (x, y);
+    for (auto* row : rows)
+        if (row->getScreenBounds().contains (localPointToGlobal (pos))) target = &row->track;
+    if (masterRow != nullptr && masterRow->getScreenBounds().contains (localPointToGlobal (pos))) target = &masterRow->track;
+
+    for (auto& path : files)
+    {
+        File f (path);
+        if (f.hasFileExtension ("sesx") || f.hasFileExtension ("bmlive"))
+        {
+            confirmDiscard ([safe = Component::SafePointer<MainComponent> (this), f]
+            {
+                if (safe == nullptr) return;
+                if (f.hasFileExtension ("sesx")) { safe->importAuditionSession (f); return; }
+                if (safe->loadFromFile (f, true)) { safe->currentFile = f; safe->setClean(); }
+            });
+            return;
+        }
+        if (f.hasFileExtension ("txt"))
+        {
+            if (target == nullptr)
+            {
+                if (engine.getTracks().empty()) addTrack();
+                target = engine.getTracks().front().get();
+            }
+            importApoFile (*target, f, false);
+        }
+    }
+}
+
+float MainComponent::getSavedZoom()
+{
+    auto* s = appProperties.getUserSettings();
+    return s != nullptr ? (float) s->getDoubleValue ("uiZoom", 1.0) : 1.0f;
+}
+
+void MainComponent::saveZoom (float z)
+{
+    if (auto* s = appProperties.getUserSettings()) s->setValue ("uiZoom", (double) z);
+    zoomButton.setButtonText (String (roundToInt (z * 100.0f)) + "%");
+}
+
+void MainComponent::showZoomMenu()
+{
+    auto* sc = findParentComponentOfClass<ScaledContent>();
+    if (sc == nullptr) return;
+    PopupMenu m;
+    const int cur = roundToInt (sc->getZoom() * 100.0f);
+    for (int z : { 70, 80, 90, 100, 110, 125, 150, 175, 200 })
+        m.addItem (z, String (z) + "%", true, z == cur);
+    m.addSeparator();
+    m.addItem (1, "Scorciatoie: Ctrl +  /  Ctrl -  /  Ctrl 0", false);
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&zoomButton), [sc = Component::SafePointer<ScaledContent> (sc)] (int r)
+    {
+        if (sc != nullptr && r >= 50) sc->setZoom ((float) r / 100.0f);
+    });
+}

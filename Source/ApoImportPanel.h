@@ -43,6 +43,7 @@ public:
         replaceToggle.setTooltip ("Se la traccia ha gia' un Equalizer APO, sostituisce il suo set invece di aggiungerne un altro");
         addAndMakeVisible (replaceToggle);
 
+        setOpaque (true);   // paint() riempie tutto lo sfondo
         hint.setText ("Suggerimento: puoi anche trascinare i file .txt qui o direttamente su una traccia.", dontSendNotification);
         hint.setColour (Label::textColourId, Palette::textDim);
         addAndMakeVisible (hint);
@@ -76,19 +77,9 @@ public:
         g.setColour (Palette::outline);    g.drawRect (gr);
         if (program == nullptr) return;
 
-        double lo = -12, hi = 12;
-        std::vector<double> resp[2];
-        for (int c = 0; c < 2; ++c)
-            for (float x = gr.getX(); x <= gr.getRight(); x += 2.0f)
-            {
-                const double f = std::pow (10.0, jmap ((double) x, (double) gr.getX(), (double) gr.getRight(), std::log10 (20.0), std::log10 (20000.0)));
-                std::complex<double> h (1.0, 0.0);
-                for (auto& q : program->ch[c].filters) h *= q.response (MathConstants<double>::twoPi * f / 48000.0);
-                const double d = 20.0 * std::log10 (jmax (1.0e-9, std::abs (h))) + program->graphicDb (c, f) + program->ch[c].gainDb;
-                resp[c].push_back (d);
-                lo = jmin (lo, d - 3); hi = jmax (hi, d + 3);
-            }
-        lo = jmax (lo, -60.0); hi = jmin (hi, 30.0);
+        // curve in cache: ricalcolate solo se cambiano il set selezionato o l'area del grafico
+        curves.update (program, 0.0, graph);
+        const double lo = curves.lo, hi = curves.hi;
         g.setFont (FontOptions (10.0f));
         for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
         {
@@ -105,19 +96,7 @@ public:
             g.setColour (Palette::textDim);
             g.drawText (String (d), Rectangle<float> (gr.getRight() - 28, y - 6, 26, 12), Justification::centredRight);
         }
-        const Colour cols[2] = { Palette::fireOrange, Palette::fireYellow.withAlpha (0.8f) };
-        for (int c = 1; c >= 0; --c)
-        {
-            Path path;
-            for (size_t k = 0; k < resp[c].size(); ++k)
-            {
-                const float x = gr.getX() + (float) k * 2.0f;
-                const float y = (float) jmap (resp[c][k], lo, hi, (double) gr.getBottom(), (double) gr.getY());
-                if (k == 0) path.startNewSubPath (x, y); else path.lineTo (x, y);
-            }
-            g.setColour (cols[c]);
-            g.strokePath (path, PathStrokeType (c == 0 ? 2.0f : 1.2f));
-        }
+        curves.strokeCurves (g);
         g.setColour (Palette::textDim);
         g.drawText ("L arancio  -  R giallo", gr.reduced (6).removeFromTop (14), Justification::topLeft);
     }
@@ -150,14 +129,14 @@ public:
     }
 
     // trascina e rilascia
-    bool isInterestedInFileDrag (const juce::StringArray& files) override
+    bool isInterestedInFileDrag (const juce::StringArray& dropped) override
     {
-        for (auto& f : files) if (f.endsWithIgnoreCase (".txt") || juce::File (f).isDirectory()) return true;
+        for (auto& f : dropped) if (f.endsWithIgnoreCase (".txt") || juce::File (f).isDirectory()) return true;
         return false;
     }
-    void filesDropped (const juce::StringArray& files, int, int) override
+    void filesDropped (const juce::StringArray& dropped, int, int) override
     {
-        for (auto& f : files)
+        for (auto& f : dropped)
         {
             juce::File file (f);
             if (file.isDirectory()) { setFolder (file); return; }
@@ -267,6 +246,7 @@ private:
     juce::Array<juce::File> files, extraFiles;
     std::vector<Track*> tracks;
     std::shared_ptr<AuditionFx::ApoProgram> program;
+    AuditionFx::ApoCurveCache curves;
     juce::Rectangle<int> graph;
     std::unique_ptr<juce::FileChooser> chooser;
 };

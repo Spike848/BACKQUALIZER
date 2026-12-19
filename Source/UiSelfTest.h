@@ -1,0 +1,120 @@
+#pragma once
+
+#include "MainComponent.h"
+
+/** Autotest grafico senza scheda audio: disegna meter ed editor degli effetti integrati in PNG.
+    Con una cartella di riferimento confronta le immagini pixel per pixel.
+    Uso: BACKQUALIZER.exe --test-ui "cartella" ["cartella di riferimento"] */
+namespace UiSelfTest
+{
+    using namespace juce;
+
+    inline void save (Component& c, const File& f)
+    {
+        auto img = c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+        f.deleteFile();
+        FileOutputStream os (f);
+        PNGImageFormat().writeImageToStream (img, os);
+    }
+
+    inline String compare (const File& a, const File& b)
+    {
+        auto ia = ImageFileFormat::loadFrom (a), ib = ImageFileFormat::loadFrom (b);
+        if (! ia.isValid() || ! ib.isValid()) return "mancante";
+        if (ia.getBounds() != ib.getBounds()) return "dimensioni diverse";
+        int diffPx = 0, maxD = 0;
+        for (int y = 0; y < ia.getHeight(); ++y)
+            for (int x = 0; x < ia.getWidth(); ++x)
+            {
+                const auto p = ia.getPixelAt (x, y), q = ib.getPixelAt (x, y);
+                const int d = jmax (std::abs (p.getRed() - q.getRed()), std::abs (p.getGreen() - q.getGreen()), std::abs (p.getBlue() - q.getBlue()));
+                if (d > 0) ++diffPx;
+                maxD = jmax (maxD, d);
+            }
+        return String (diffPx) + " pixel diversi su " + String (ia.getWidth() * ia.getHeight()) + ", differenza massima " + String (maxD);
+    }
+
+    /** Finestra principale in modalita' anteprima, a varie dimensioni, con livelli finti sui meter. */
+    inline void screens (const File& dir)
+    {
+        dir.createDirectory();
+        MainComponent::previewMode = true;
+        auto* mc = new MainComponent();
+        ScaledContent sc (mc, 1100, 560, ScaledContent::Mode::fill);
+        float lv[] = { 0.5f, 0.0f, 0.12f };
+        auto pump = [&]
+        {
+            for (int k = 0; k < 8; ++k)
+            {
+                int i = 0;
+                for (auto& t : mc->getEngine().getTracks()) { t->peakL = lv[i % 3]; t->peakR = lv[i % 3] * 0.8f; ++i; }
+                mc->getEngine().getMaster().peakL = 0.45f; mc->getEngine().getMaster().peakR = 0.4f;
+                mc->refreshMetersNow();
+            }
+        };
+        for (auto [w, h] : { std::pair { 1500, 860 }, std::pair { 1150, 700 }, std::pair { 800, 500 } })
+        {
+            sc.setSize (w, h);
+            pump();
+            save (sc, dir.getChildFile ("main_" + String (w) + ".png"));
+        }
+
+        // azioni: traccia selezionata (tastiera), un clip sul master, una traccia eliminata con "Annulla" visibile
+        sc.setSize (1500, 860);
+        auto& tracks = mc->getEngine().getTracks();
+        mc->selectTrack (tracks.front().get());
+        mc->markDirty();
+        mc->getEngine().getMaster().peakL = 1.2f;
+        mc->refreshMetersNow();
+        mc->removeTrackImmediately (tracks.back().get());
+        pump();
+        save (sc, dir.getChildFile ("main_azioni.png"));
+        mc->undoLast();
+        pump();
+        save (sc, dir.getChildFile ("main_annullato.png"));
+    }
+
+    inline String run (const File& dir, const File& ref)
+    {
+        // stesso aspetto del programma (nel programma lo installa MainComponent)
+        StudioLookAndFeel lnf;
+        LookAndFeel::setDefaultLookAndFeel (&lnf);
+        struct Reset { ~Reset() { LookAndFeel::setDefaultLookAndFeel (nullptr); } } reset;
+        dir.createDirectory();
+        StringArray names;
+
+        for (auto [l, r, name] : { std::tuple { 0.02f, 0.05f, "meter_basso" }, std::tuple { 0.3f, 0.7f, "meter_medio" }, std::tuple { 1.2f, 0.9f, "meter_clip" } })
+        {
+            LevelMeter m; m.setSize (14, 100);
+            for (int k = 0; k < 3; ++k) m.setLevels (l, r);
+            save (m, dir.getChildFile (String (name) + "_level.png")); names.add (String (name) + "_level.png");
+            DbMeter d; d.setSize (200, 26);
+            for (int k = 0; k < 3; ++k) d.setLevels (l, r);
+            save (d, dir.getChildFile (String (name) + "_db.png")); names.add (String (name) + "_db.png");
+        }
+
+        for (int k = 0; k < (int) AuditionFx::infos().size(); ++k)
+        {
+            auto inst = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));
+            inst->setRateAndBufferSizeDetails (48000.0, 256);
+            inst->prepareToPlay (48000.0, 256);
+            if (auto* a = dynamic_cast<AuditionFx::ApoEQ*> (inst.get()))
+                a->setConfig ("Preamp: -4 dB\nGraphicEQ: 20 -3; 60 2; 200 -1; 1000 0; 3000 3; 8000 -2; 16000 1\nFilter: ON PK Fc 2500 Hz Gain 2 dB Q 1.4\n");
+            if (auto* eq = dynamic_cast<AuditionFx::ParametricEQ*> (inst.get()))
+            {
+                *eq->bOn[0] = true; eq->bGain[0]->setValueNotifyingHost (eq->bGain[0]->convertTo0to1 (6.0f));
+                *eq->hpOn = true;
+            }
+            std::unique_ptr<AudioProcessorEditor> ed (inst->createEditorAndMakeActive());
+            if (ed == nullptr) continue;
+            const auto name = "fx" + String (k) + ".png";
+            save (*ed, dir.getChildFile (name)); names.add (name);
+            inst->editorBeingDeleted (ed.get());
+        }
+
+        String log;
+        for (auto& n : names)
+            log << n << ": " << (ref.isDirectory() ? compare (dir.getChildFile (n), ref.getChildFile (n)) : String ("salvato")) << "\n";
+        return log;
+    }
+}

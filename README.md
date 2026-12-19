@@ -46,7 +46,8 @@
 - **Equalizer APO**: importa i tuoi set `.txt` (Preamp, Filter PK/LS/HS/LSC/HSC/LP/HP/BP/NO/AP, GraphicEQ, Channel, Include) con anteprima della curva. La GraphicEQ usa un filtro a fase minima, quindi **senza latenza**.
 - **Preset**: `.fxp` / `.fxb` (VST2), `.vstpreset` (VST3), catene di effetti `.bmfx`.
 - **Bassa latenza e poca CPU**: con il driver ASIO e un buffer piccolo il ritardo resta minimo; l'indicatore in alto mostra la latenza reale.
-- **Funziona in background**: chiudendo la finestra resta nella tray. Interfaccia ridimensionabile e con zoom.
+- **Funziona in background**: chiudendo la finestra resta nella tray, e può partire da solo con Windows. Interfaccia ridimensionabile e con zoom.
+- **Latenza sotto controllo**: clic sull'indicatore CPU/latenza per vedere quanto ritarda ogni plugin; il Limitatore rigido ha anche una modalità a latenza zero.
 
 ## Installazione
 
@@ -62,7 +63,7 @@
 1. **Audio...**: scegli la scheda audio (meglio il driver **ASIO** con buffer da 64-128 campioni).
 2. **Plugin...**: controlla le cartelle dei plugin e premi **Scansiona tutto**.
 3. **+ Traccia**: scegli l'ingresso (es. il microfono) e l'uscita (es. *CABLE Input* del cavo virtuale).
-4. **+ FX**: aggiungi i plugin. Per i set di Equalizer APO usa **EQ APO...**.
+4. **+ FX**: aggiungi i plugin. Per i set di Equalizer APO usa **Preset... → Equalizer APO**.
 
 ## Compilare dai sorgenti
 

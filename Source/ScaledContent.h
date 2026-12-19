@@ -7,7 +7,7 @@
     - Modalità "fill": il contenuto usa tutto lo spazio; se la finestra è più piccola del minimo
       di progetto, tutto viene rimpicciolito in proporzione invece di sovrapporsi. In più c'è lo zoom
       (Ctrl + / Ctrl - / Ctrl 0). */
-class ScaledContent : public juce::Component
+class ScaledContent : public juce::Component, private juce::ScrollBar::Listener
 {
 public:
     enum class Mode { fit, fill };
@@ -16,6 +16,9 @@ public:
         : content (contentToOwn), dw (juce::jmax (1, designW)), dh (juce::jmax (1, designH)), mode (m)
     {
         addAndMakeVisible (*content);
+        addChildComponent (hbar);
+        hbar.addListener (this);
+        hbar.setAutoHide (false);
         setWantsKeyboardFocus (false);
         setSize (dw, dh);
     }
@@ -30,6 +33,7 @@ public:
         if (onZoomChanged) onZoomChanged (zoom);
     }
     std::function<void (float)> onZoomChanged;
+    std::function<bool (const juce::KeyPress&)> onKey;   // scorciatoie del contenuto (es. Ctrl+S)
 
     void resized() override
     {
@@ -43,16 +47,43 @@ public:
         }
         else
         {
+            // sotto il minimo di progetto rimpicciolisce, ma non oltre l'85% dello zoom: i testi restano leggibili.
+            // Se ancora non ci sta, compare una barra di scorrimento orizzontale.
             float s = zoom;
-            s = juce::jmin (s, w / (float) dw, h / (float) dh);   // sotto il minimo: rimpicciolisce tutto in proporzione
-            s = juce::jmax (s, 0.3f);
-            content->setTransform (std::abs (s - 1.0f) < 0.001f ? juce::AffineTransform() : juce::AffineTransform::scale (s));
-            content->setBounds (0, 0, juce::roundToInt (w / s), juce::roundToInt (h / s));
+            s = juce::jmin (s, w / (float) dw, h / (float) dh);
+            s = juce::jmax (s, zoom * minScaleOfZoom, 0.3f);
+            const bool scroll = w / s < (float) dw - 0.5f;
+            hbar.setVisible (scroll);
+            const float barH = scroll ? (float) scrollBarHeight : 0.0f;
+            const int cw = scroll ? dw : juce::roundToInt (w / s);
+            const int ch = juce::roundToInt ((h - barH) / s);
+            const double visible = (double) w / s;
+            if (scroll)
+            {
+                hbar.setBounds (0, getHeight() - scrollBarHeight, getWidth(), scrollBarHeight);
+                hbar.setRangeLimits (0.0, (double) dw, juce::dontSendNotification);
+                hbar.setCurrentRange (juce::jlimit (0.0, juce::jmax (0.0, (double) dw - visible), offset), visible, juce::dontSendNotification);
+                offset = hbar.getCurrentRangeStart();
+            }
+            else offset = 0.0;
+            scale = s;
+            content->setBounds (0, 0, cw, ch);
+            applyTransform();
         }
+    }
+
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& d) override
+    {
+        // Maiusc + rotella (o rotella orizzontale) scorre di lato quando la finestra e' stretta
+        if (hbar.isVisible() && (d.deltaX != 0.0f || e.mods.isShiftDown()))
+            hbar.setCurrentRangeStart (hbar.getCurrentRangeStart() - (d.deltaX != 0.0f ? d.deltaX : d.deltaY) * 300.0);
+        else
+            juce::Component::mouseWheelMove (e, d);
     }
 
     bool keyPressed (const juce::KeyPress& k) override
     {
+        if (onKey && onKey (k)) return true;
         if (mode != Mode::fill || ! k.getModifiers().isCommandDown()) return false;
         const auto c = k.getTextCharacter();
         const int code = k.getKeyCode();
@@ -63,6 +94,18 @@ public:
     }
 
 private:
+    void scrollBarMoved (juce::ScrollBar*, double start) override { offset = start; applyTransform(); }
+    void applyTransform()
+    {
+        auto t = juce::AffineTransform::translation ((float) -offset, 0.0f).scaled (scale);
+        content->setTransform (t.isIdentity() ? juce::AffineTransform() : t);
+    }
+
+    static constexpr float minScaleOfZoom = 0.85f;
+    static constexpr int scrollBarHeight = 12;
+    juce::ScrollBar hbar { false };
+    double offset = 0.0;
+    float scale = 1.0f;
     std::unique_ptr<juce::Component> content;
     int dw, dh;
     Mode mode;

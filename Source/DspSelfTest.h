@@ -1,0 +1,274 @@
+#pragma once
+
+#include "AudioEngine.h"
+
+/** Autotest DSP senza dispositivi reali: deriva del cavo virtuale, click dell'EQ, CPU.
+    Uso: BACKQUALIZER.exe --test-dsp "log.txt" */
+namespace DspSelfTest
+{
+    using namespace juce;
+
+    template <typename A>
+    void configureAux (A& a, double sr, int mainBlock, int devBlock)
+    {
+        if constexpr (requires { a.configure (sr, mainBlock, devBlock); })
+            a.configure (sr, mainBlock, devBlock);
+    }
+
+    /** Simula due orologi indipendenti per "seconds" secondi. outputDir = true: il motore scrive nel cavo. */
+    inline String driftTest (double ppm, bool outputDir, double seconds = 1200.0, double stallAt = -1.0)
+    {
+        AuxDevice aux ("sim", ! outputDir);
+        const double mainRate = 48000.0, devRate = 48000.0 * (1.0 + ppm * 1.0e-6);
+        const int mainBlock = 256, devBlock = 480;
+        const double pRate = outputDir ? mainRate : devRate, cRate = outputDir ? devRate : mainRate;
+        const int pBlock = outputDir ? mainBlock : devBlock, cBlock = outputDir ? devBlock : mainBlock;
+        constexpr double wrap = 1048576.0;
+        configureAux (aux, mainRate, mainBlock, devBlock);
+
+        AudioBuffer<float> pBuf (2, 4096), cBuf (2, 4096);
+        Random rnd (42);
+        double tp = 0.0, tc = 0.0005, tpNom = 0.0, tcNom = 0.0005;   // jitter attorno a un orologio regolare (non cumulativo)
+        int64 produced = 0, consumed = 0;
+        float prev1 = 0.0f, prev2 = 0.0f;
+        int glitchBlocks = 0, silentBlocks = 0, nLat = 0, nLast = 0;
+        double sumLat = 0.0, maxLat = 0.0, sumLast = 0.0;
+
+        while (tc < seconds)
+        {
+            if (tp <= tc)
+            {
+                for (int i = 0; i < pBlock; ++i)
+                {
+                    const auto k = produced + i;
+                    pBuf.setSample (0, i, 0.5f * (float) std::sin (MathConstants<double>::twoPi * 440.0 * (double) k / pRate));
+                    pBuf.setSample (1, i, (float) (std::fmod ((double) k, wrap) / wrap));
+                }
+                produced += pBlock;
+                if (outputDir)
+                {
+                    aux.scratch.copyFrom (0, 0, pBuf, 0, 0, pBlock);
+                    aux.scratch.copyFrom (1, 0, pBuf, 1, 0, pBlock);
+                    aux.pushFromMain (pBlock);
+                }
+                else
+                {
+                    aux.audioDeviceIOCallbackWithContext (pBuf.getArrayOfReadPointers(), 2, nullptr, 0, pBlock, {});
+                }
+                tpNom += pBlock / pRate;
+                tp = tpNom + rnd.nextDouble() * 0.0005;   // callback in ritardo fino a 0,5 ms
+                continue;
+            }
+
+            if (stallAt > 0.0 && tc >= stallAt)   // il consumatore si blocca per 300 ms
+            {
+                stallAt = -1.0;
+                tcNom += 0.3;
+                tc = tcNom;
+                continue;
+            }
+
+            if (outputDir)
+                aux.audioDeviceIOCallbackWithContext (nullptr, 0, cBuf.getArrayOfWritePointers(), 2, cBlock, {});
+            else
+            {
+                aux.pullToMain (cBlock);
+                cBuf.copyFrom (0, 0, aux.scratch, 0, 0, cBlock);
+                cBuf.copyFrom (1, 0, aux.scratch, 1, 0, cBlock);
+            }
+            consumed += cBlock;
+            tcNom += cBlock / cRate;
+            tc = tcNom + rnd.nextDouble() * 0.0005;
+
+            if (tc < 2.0)   // avvio: non misurato, ma la storia del rilevatore di click resta valida
+            {
+                prev2 = cBuf.getSample (0, cBlock - 2); prev1 = cBuf.getSample (0, cBlock - 1);
+                continue;
+            }
+
+            const float* l = cBuf.getReadPointer (0);
+            const float* r = cBuf.getReadPointer (1);
+            bool glitch = false, silent = true;
+            for (int i = 0; i < cBlock; ++i)
+            {
+                if (l[i] != 0.0f) silent = false;
+                if (std::abs (l[i] - 2.0f * prev1 + prev2) > 0.02f) glitch = true;
+                prev2 = prev1; prev1 = l[i];
+            }
+            if (silent) { ++silentBlocks; continue; }
+            if (glitch) ++glitchBlocks;
+
+            // latenza: il canale R porta il numero del campione prodotto (modulo 2^20)
+            const double v = (double) r[cBlock - 1] * wrap;
+            const double src = v + std::round (((double) produced - v) / wrap) * wrap;
+            const double latMs = ((double) produced - src) / pRate * 1000.0;
+            if (r[cBlock - 1] == 0.0f || latMs < 0.0 || latMs > 1000.0) continue;   // lettura spuria (giro del contatore o blocco incompleto)
+            sumLat += latMs; ++nLat; maxLat = jmax (maxLat, latMs);
+            if (tc > seconds - 60.0) { sumLast += latMs; ++nLast; }
+        }
+
+        return String (outputDir ? "motore -> cavo" : "cavo -> motore") + ", deriva " + String (ppm, 0) + " ppm, "
+             + String ((int) (seconds / 60)) + " min: blocchi con click " + String (glitchBlocks)
+             + ", blocchi muti " + String (silentBlocks)
+             + ", latenza FIFO media " + String (nLat > 0 ? sumLat / nLat : 0.0, 2) + " ms"
+             + ", ultimo minuto " + String (nLast > 0 ? sumLast / nLast : 0.0, 2) + " ms"
+             + ", massima " + String (maxLat, 2) + " ms\n";
+    }
+
+    inline void setParam (AudioProcessor& p, const String& id, float realValue)
+    {
+        for (auto* q : p.getParameters())
+            if (auto* rp = dynamic_cast<RangedAudioParameter*> (q))
+                if (rp->getParameterID() == id)
+                    rp->setValueNotifyingHost (rp->convertTo0to1 (realValue));
+    }
+
+    inline std::unique_ptr<AudioPluginInstance> makeFx (int index, int bs)
+    {
+        auto p = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) index]));
+        p->setRateAndBufferSizeDetails (48000.0, bs);
+        p->prepareToPlay (48000.0, bs);
+        return p;
+    }
+
+    /** Accende una seconda banda lontana dal segnale: idealmente l'uscita non cambia. */
+    inline String eqClickTest()
+    {
+        auto eq = makeFx (1, 256);
+        setParam (*eq, "b1On", 1.0f); setParam (*eq, "b1Freq", 1000.0f); setParam (*eq, "b1Gain", 6.0f);
+        setParam (*eq, "hpOn", 1.0f); setParam (*eq, "hpFreq", 30.0f);
+        AudioBuffer<float> b (2, 256); MidiBuffer midi;
+        float p1 = 0, p2 = 0, steady = 0, atToggle = 0;
+        int64 k = 0;
+        for (int block = 0; block < 400; ++block)
+        {
+            if (block == 300) { setParam (*eq, "b2On", 1.0f); setParam (*eq, "b2Freq", 8000.0f); setParam (*eq, "b2Gain", 3.0f); }
+            for (int i = 0; i < 256; ++i, ++k)
+                for (int c = 0; c < 2; ++c) b.setSample (c, i, 0.5f * (float) std::sin (MathConstants<double>::twoPi * 200.0 * (double) k / 48000.0));
+            eq->processBlock (b, midi);
+            for (int i = 0; i < 256; ++i)
+            {
+                const float x = b.getSample (0, i), d = std::abs (x - 2.0f * p1 + p2);
+                p2 = p1; p1 = x;
+                if (block >= 100 && block < 300) steady = jmax (steady, d);
+                if (block >= 300 && block < 302) atToggle = jmax (atToggle, d);
+            }
+        }
+        return "EQ parametrico, accensione di una banda a 8 kHz con sinusoide a 200 Hz: salto massimo "
+             + String (atToggle, 5) + " (a regime " + String (steady, 5) + ", rapporto " + String (atToggle / jmax (1.0e-9f, steady), 1) + "x)\n";
+    }
+
+    /** Limitatore su una traccia: suona, viene mutata, poi riaccesa con ingresso muto.
+        Dopo la riaccensione non deve uscire l'audio rimasto nel look-ahead. */
+    inline String muteTailTest()
+    {
+        AudioPluginFormatManager fm;
+        AudioEngine engine (fm);
+        engine.prepareForTest (48000.0, 256, 2, 2);
+        auto* t = engine.addTrack ("T", Colours::white);
+        t->inRoute = { "", 0, true };
+        engine.applyRouting (*t, nullptr, nullptr, true, false);
+        String err;
+        auto* slot = engine.addPlugin (*t, AuditionFx::describe (AuditionFx::infos()[3]), err);
+        if (slot == nullptr) return "Coda dopo il mute: plugin non caricato\n";
+        setParam (*slot->instance, "lookahead", 20.0f);
+
+        AudioBuffer<float> in (2, 256), out (2, 256);
+        int64 k = 0;
+        auto run = [&] (int blocks, bool sine) -> float
+        {
+            float peak = 0.0f;
+            for (int bl = 0; bl < blocks; ++bl)
+            {
+                for (int i = 0; i < 256; ++i, ++k)
+                    for (int c = 0; c < 2; ++c) in.setSample (c, i, sine ? 0.5f * (float) std::sin ((double) k * 0.05) : 0.0f);
+                engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+                peak = jmax (peak, out.getMagnitude (0, 256));
+            }
+            return peak;
+        };
+        run (100, true);
+        t->mute = true;
+        run (200, true);
+        t->mute = false;
+        const float after = run (10, false);
+        return "Coda dopo il mute (limitatore, look-ahead 20 ms): picco riascoltato " + String (after, 5) + " (ideale 0)\n";
+    }
+
+    /** Percentuale di un core per elaborare 10 s di audio a 48 kHz. */
+    inline double cpu (AudioProcessor& p, int bs)
+    {
+        AudioBuffer<float> b (2, bs); MidiBuffer midi; Random rnd (1);
+        const int blocks = 48000 * 10 / bs;
+        double secs = 0;
+        for (int k = 0; k < blocks; ++k)
+        {
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < bs; ++i) b.setSample (c, i, (rnd.nextFloat() - 0.5f) * 0.5f);
+            const auto t0 = Time::getHighResolutionTicks();
+            p.processBlock (b, midi);
+            secs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+        }
+        return secs / 10.0 * 100.0;
+    }
+
+    inline String cpuTests()
+    {
+        String log;
+        for (int bs : { 64, 256 })
+        {
+            auto eq = makeFx (1, bs);
+            setParam (*eq, "hpOn", 1.0f); setParam (*eq, "lpOn", 1.0f); setParam (*eq, "lsGain", 3.0f); setParam (*eq, "hsGain", -2.0f);
+            for (int b = 1; b <= 5; ++b) { setParam (*eq, "b" + String (b) + "On", 1.0f); setParam (*eq, "b" + String (b) + "Gain", 2.0f); }
+            log << "  EQ parametrico (15 filtri), buffer " << bs << ": " << String (cpu (*eq, bs), 3) << " %\n";
+
+for (int fxIndex : { 0, 2, 3 })
+            {
+                auto fx = makeFx (fxIndex, bs);
+                if (fxIndex == 0) { setParam (*fx, "compOn", 1.0f); setParam (*fx, "gateOn", 1.0f); setParam (*fx, "expOn", 1.0f); setParam (*fx, "limOn", 1.0f); }
+                if (fxIndex == 3) setParam (*fx, "truePeak", 1.0f);
+                log << "  " << fx->getName() << ", buffer " << bs << ": " << String (cpu (*fx, bs), 3) << " %\n";
+            }
+
+            auto apo = makeFx (4, bs);
+            if (auto* a = dynamic_cast<AuditionFx::ApoEQ*> (apo.get()))
+                a->setConfig ("Preamp: -4 dB\nGraphicEQ: 20 -3; 60 2; 200 -1; 1000 0; 3000 3; 8000 -2; 16000 1\nFilter: ON PK Fc 2500 Hz Gain 2 dB Q 1.4\n");
+            { AudioBuffer<float> w (2, bs); MidiBuffer m; for (int i = 0; i < 200; ++i) { apo->processBlock (w, m); Thread::sleep (2); } }   // attende il caricamento dell'IR
+            log << "  Equalizer APO (GraphicEQ, FIR 4096), buffer " << bs << ": " << String (cpu (*apo, bs), 3) << " %\n";
+
+            AudioPluginFormatManager fm;
+            AudioEngine engine (fm);
+            engine.prepareForTest (48000.0, bs, 2, 2);
+            for (int t = 0; t < 16; ++t)
+            {
+                auto* tr = engine.addTrack ("T" + String (t), Colours::white);
+                tr->inRoute = { "", 0, true };
+                engine.applyRouting (*tr, nullptr, nullptr, true, false);
+            }
+            AudioBuffer<float> in (2, bs), out (2, bs);
+            in.clear();
+            const int blocks = 48000 * 10 / bs;
+            const auto t0 = Time::getHighResolutionTicks();
+            for (int k = 0; k < blocks; ++k)
+                engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, bs, {});
+            const double pct = Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0) / 10.0 * 100.0;
+            log << "  Motore, 16 tracce senza plugin, buffer " << bs << ": " << String (pct, 3) << " %\n";
+        }
+        return log;
+    }
+
+    inline String run()
+    {
+        String log;
+        log << "== Deriva cavo virtuale ==\n";
+        for (double ppm : { 150.0, -150.0 })
+            for (bool dir : { true, false })
+                log << driftTest (ppm, dir);
+        log << "con uno stallo di 300 ms al minuto 1:\n";
+        for (bool dir : { true, false })
+            log << "  " << driftTest (150.0, dir, 300.0, 60.0);
+        log << "\n== Click EQ ==\n" << eqClickTest();
+        log << "\n== Mute ==\n" << muteTailTest();
+        log << "\n== CPU (percentuale di un core) ==\n" << cpuTests();
+        return log;
+    }
+}

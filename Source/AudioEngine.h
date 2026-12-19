@@ -25,7 +25,10 @@ struct Route
 };
 
 //==============================================================================
-/** Dispositivo audio aggiuntivo (es. cavo virtuale) collegato al motore tramite un buffer FIFO. */
+/** Dispositivo audio aggiuntivo (es. cavo virtuale) collegato al motore tramite un buffer FIFO.
+    I due dispositivi hanno orologi indipendenti: chi legge dal FIFO ricampiona di pochissimo
+    (al massimo ±0,2%) per tenerne il riempimento fisso sul minimo. Cosi' la latenza resta bassa
+    e costante e non servono salti di blocchi (click) quando gli orologi si allontanano. */
 class AuxDevice : public juce::AudioIODeviceCallback
 {
 public:
@@ -34,6 +37,8 @@ public:
     {
         fifoBuffer.setSize (2, fifoSize);
         scratch.setSize (2, 8192);
+        lin.setSize (2, maxChunk * 2 + 64);
+        tmp.setSize (1, 8192);
     }
 
     ~AuxDevice() override { close(); }
@@ -57,12 +62,9 @@ public:
             return err;
         }
 
-        // latenza minima: parte con il buffer più grande + un margine e cresce solo se servono (niente click)
-        minTarget = juce::jmax (blockSize, device->getCurrentBufferSizeSamples()) + 32;
-        maxTarget = juce::jmax (blockSize, device->getCurrentBufferSizeSamples()) * 4;
-        target = minTarget;
-        fifo.reset();
-        primedConsumer = false;
+        const int devBlock = device->getCurrentBufferSizeSamples();
+        tmp.setSize (1, juce::jmax (8192, devBlock), false, false, true);
+        configure (sampleRate, blockSize, devBlock);
         device->start (this);
         return {};
     }
@@ -79,26 +81,29 @@ public:
 
     bool isOpen() const noexcept { return device != nullptr; }
 
+    /** Azzera il FIFO e fissa il riempimento obiettivo (chiamata da open, o dall'autotest senza dispositivo). */
+    void configure (double sampleRate, int mainBlock, int devBlock)
+    {
+        rate = sampleRate;
+        // i due lati scrivono e leggono a blocchi di dimensioni diverse: serve almeno la somma dei due
+        minTarget = mainBlock + devBlock + 64;
+        maxTarget = minTarget * 4;
+        target = minTarget;
+        fifo.reset();
+        primedConsumer = false;
+        samplesInWindow = 0;
+        windowMinSlack = std::numeric_limits<int>::max();
+    }
+
     // ---- lato motore (thread audio principale) ----
     void pushFromMain (int n)   // uscita: manda scratch al dispositivo
     {
-        if (fifo.getNumReady() > target * 4)   // il dispositivo consuma più lentamente: salta un blocco
-            return;
-        write (scratch.getReadPointer (0), scratch.getReadPointer (1), n);
+        write (scratch.getReadPointer (0), scratch.getReadPointer (1), juce::jmin (n, fifo.getFreeSpace()));
     }
 
     void pullToMain (int n)     // ingresso: riempie scratch dal dispositivo
     {
-        scratch.clear (0, n);
-        if (! primedConsumer)
-        {
-            if (fifo.getNumReady() < target) return;
-            primedConsumer = true;
-        }
-        if (fifo.getNumReady() > target * 4)   // troppo audio accumulato: scarta l'eccesso
-            fifo.finishedRead (fifo.getNumReady() - target);
-        if (read (scratch.getWritePointer (0), scratch.getWritePointer (1), n) < n)
-            underrun();
+        consume (scratch.getWritePointer (0), scratch.getWritePointer (1), n);
     }
 
     // ---- lato dispositivo aggiuntivo ----
@@ -116,23 +121,17 @@ public:
             return;
         }
 
-        if (! primedConsumer)
-        {
-            if (fifo.getNumReady() < target) return;
-            primedConsumer = true;
-        }
-
         float* l = numOut > 0 ? out[0] : nullptr;
         float* r = numOut > 1 ? out[1] : nullptr;
         if (l == nullptr) return;
         if (r != nullptr)
         {
-            if (read (l, r, n) < n) underrun();
+            consume (l, r, n);
         }
         else
         {
-            tmp.setSize (1, n, false, false, true);
-            if (read (l, tmp.getWritePointer (0), n) < n) underrun();
+            n = juce::jmin (n, tmp.getNumSamples());
+            consume (l, tmp.getWritePointer (0), n);
             juce::FloatVectorOperations::add (l, tmp.getReadPointer (0), n);
             juce::FloatVectorOperations::multiply (l, 0.5f, n);
         }
@@ -148,6 +147,7 @@ public:
 private:
     void write (const float* l, const float* r, int n)
     {
+        if (n <= 0) return;
         int s1, n1, s2, n2;
         fifo.prepareToWrite (n, s1, n1, s2, n2);
         if (n1 > 0) { fifoBuffer.copyFrom (0, s1, l, n1); fifoBuffer.copyFrom (1, s1, r, n1); }
@@ -155,23 +155,97 @@ private:
         fifo.finishedWrite (n1 + n2);
     }
 
-    int read (float* l, float* r, int n)
+    /** Lato consumatore: produce n campioni ricampionando leggermente per seguire l'orologio dell'altro lato. */
+    void consume (float* l, float* r, int n)
     {
+        for (int done = 0; done < n;)
+        {
+            const int k = juce::jmin (maxChunk, n - done);
+            if (! consumeChunk (l + done, r + done, k))
+            {
+                juce::FloatVectorOperations::clear (l + done, n - done);
+                juce::FloatVectorOperations::clear (r + done, n - done);
+                return;
+            }
+            done += k;
+        }
+    }
+
+    bool consumeChunk (float* l, float* r, int n)
+    {
+        int ready = fifo.getNumReady();
+
+        if (! primedConsumer)
+        {
+            if (ready < target) return false;
+            primedConsumer = true;
+            interp[0].reset(); interp[1].reset();
+            avgFill = (double) target;
+            if (ready > target) { fifo.finishedRead (ready - target); ready = target; }   // si parte gia' alla latenza minima
+        }
+
+        // stallo di uno dei due lati: il ricampionamento (max 0,2%) smaltirebbe l'eccesso in minuti,
+        // quindi oltre il doppio dell'obiettivo si scarta subito (sempre sotto la capacita' del FIFO)
+        if (ready > juce::jmin (target + juce::jmax (2048, target), fifoSize - 1 - maxChunk))
+        {
+            fifo.finishedRead (ready - target);
+            ready = target;
+            avgFill = (double) target;
+        }
+
+        // regolatore proporzionale sul riempimento medio (costante di tempo ~0,5 s)
+        const double alpha = juce::jmin (1.0, (double) n / (0.5 * rate));
+        avgFill += ((double) ready - avgFill) * alpha;
+        ratio = 1.0 + juce::jlimit (-maxDeviation, maxDeviation, (avgFill - (double) target) * gainPerSample);
+
+        const int need = (int) std::ceil ((double) n * ratio) + 4;
+        if (ready < need)
+        {
+            underrun();
+            return false;
+        }
+
         int s1, n1, s2, n2;
-        fifo.prepareToRead (juce::jmin (n, fifo.getNumReady()), s1, n1, s2, n2);
-        if (n1 > 0) { juce::FloatVectorOperations::copy (l, fifoBuffer.getReadPointer (0, s1), n1); juce::FloatVectorOperations::copy (r, fifoBuffer.getReadPointer (1, s1), n1); }
-        if (n2 > 0) { juce::FloatVectorOperations::copy (l + n1, fifoBuffer.getReadPointer (0, s2), n2); juce::FloatVectorOperations::copy (r + n1, fifoBuffer.getReadPointer (1, s2), n2); }
-        fifo.finishedRead (n1 + n2);
-        return n1 + n2;
+        fifo.prepareToRead (need, s1, n1, s2, n2);
+        for (int c = 0; c < 2; ++c)
+        {
+            auto* dst = lin.getWritePointer (c);
+            if (n1 > 0) juce::FloatVectorOperations::copy (dst, fifoBuffer.getReadPointer (c, s1), n1);
+            if (n2 > 0) juce::FloatVectorOperations::copy (dst + n1, fifoBuffer.getReadPointer (c, s2), n2);
+        }
+        const int used = interp[0].process (ratio, lin.getReadPointer (0), l, n, need, 0);
+        interp[1].process (ratio, lin.getReadPointer (1), r, n, need, 0);
+        fifo.finishedRead (juce::jlimit (0, need, used));
+
+        // ogni 10 s: se il margine minimo visto e' stato ampio, riavvicina l'obiettivo al minimo,
+        // ma solo di quanto il margine lo permette (cosi' non si rischia un nuovo underrun)
+        windowMinSlack = juce::jmin (windowMinSlack, ready - need);
+        samplesInWindow += n;
+        if (samplesInWindow > (int) (10.0 * rate))
+        {
+            if (windowMinSlack > 128 && target > minTarget)
+                target = juce::jmax (minTarget, target - juce::jmin (64, (windowMinSlack - 96) / 2));
+            samplesInWindow = 0;
+            windowMinSlack = std::numeric_limits<int>::max();
+        }
+        return true;
     }
 
     static constexpr int fifoSize = 32768;
+    static constexpr int maxChunk = 4096;
+    static constexpr double maxDeviation = 0.002;    // ±2000 ppm: molto oltre la deriva tipica, inudibile
+    static constexpr double gainPerSample = 4.0e-6;  // 100 campioni di scarto -> 400 ppm di correzione
     juce::AbstractFifo fifo { fifoSize };
-    juce::AudioBuffer<float> fifoBuffer, tmp;
+    juce::AudioBuffer<float> fifoBuffer, lin, tmp;
+    juce::LagrangeInterpolator interp[2];
     std::unique_ptr<juce::AudioIODevice> device;
-    int target = 1024, minTarget = 256, maxTarget = 4096;
-    void underrun() { primedConsumer = false; target = juce::jmin (maxTarget, target + 64); }
-    bool primedConsumer = false;   // toccato solo dal thread che consuma
+    double rate = 48000.0;
+
+    // stato del consumatore: toccato solo dal thread che legge dal FIFO
+    int target = 1024, minTarget = 1024, maxTarget = 4096, samplesInWindow = 0, windowMinSlack = 0;
+    double avgFill = 0.0, ratio = 1.0;
+    void underrun() { primedConsumer = false; samplesInWindow = 0; windowMinSlack = std::numeric_limits<int>::max(); target = juce::jmin (maxTarget, target + 64); }
+    bool primedConsumer = false;
 
     JUCE_DECLARE_NON_COPYABLE (AuxDevice)
 };
@@ -207,9 +281,17 @@ struct Track
     // modificato solo dal message thread sotto il lock dell'engine
     std::vector<std::unique_ptr<PluginSlot>> plugins;
 
+    // preset della libreria comune caricato ora su questa traccia (nome del file .bmfx, vuoto = nessuno)
+    juce::String activePreset;
+    bool presetIncomplete = false;   // qualche plugin del preset non si e' caricato: non sovrascriverlo
+    // preset salvati dentro progetti vecchi: al caricamento vengono spostati nella libreria
+    struct ChainPreset { juce::String name; std::unique_ptr<juce::XmlElement> chain; };
+    std::vector<ChainPreset> legacyPresets;
+
     // stato usato solo dal thread audio
     juce::AudioBuffer<float> buffer;
     float lastGainL = 0.0f, lastGainR = 0.0f;
+    int flushSamplesLeft = 0, quietSamples = 0;   // traccia muta: svuotamento delle code dei plugin
 };
 
 //==============================================================================
@@ -286,6 +368,100 @@ public:
             releasePlugins (*dead);
     }
 
+    /** Toglie la traccia dal mix senza distruggerla (per "Annulla"): plugin e stato restano intatti. */
+    std::unique_ptr<Track> detachTrack (Track* track, int& index)
+    {
+        const juce::ScopedLock sl (lock);
+        for (auto it = tracks.begin(); it != tracks.end(); ++it)
+        {
+            if (it->get() == track)
+            {
+                index = (int) (it - tracks.begin());
+                auto t = std::move (*it);
+                tracks.erase (it);
+                clearResolvedRouting (*t);   // i dispositivi aggiuntivi possono sparire mentre e' staccata
+                return t;
+            }
+        }
+        return {};
+    }
+
+    /** Rimette una traccia staccata con detachTrack (riprepara i plugin: la scheda puo' essere cambiata). */
+    Track* insertTrack (std::unique_ptr<Track> t, int index)
+    {
+        clearResolvedRouting (*t);   // resolveRouting la ricollega subito dopo
+        prepareTrack (*t);
+        for (auto& p : t->plugins)
+            if (p->instance != nullptr)
+            {
+                p->instance->setRateAndBufferSizeDetails (sampleRate, blockSize);
+                p->instance->prepareToPlay (sampleRate, blockSize);
+            }
+        auto* raw = t.get();
+        const juce::ScopedLock sl (lock);
+        tracks.insert (tracks.begin() + juce::jlimit (0, (int) tracks.size(), index), std::move (t));
+        return raw;
+    }
+
+    static void clearResolvedRouting (Track& t)
+    {
+        t.inAux = nullptr;
+        t.outAux = nullptr;
+        t.inCh = -1;
+        t.outKind = Track::OutNone;
+    }
+
+    /** Distrugge una traccia staccata (fuori dal thread audio). */
+    static void disposeTrack (std::unique_ptr<Track> t) { if (t != nullptr) releasePlugins (*t); }
+
+    std::unique_ptr<PluginSlot> detachPlugin (Track& track, PluginSlot* slot, int& index)
+    {
+        const juce::ScopedLock sl (lock);
+        for (auto it = track.plugins.begin(); it != track.plugins.end(); ++it)
+        {
+            if (it->get() == slot)
+            {
+                index = (int) (it - track.plugins.begin());
+                auto s = std::move (*it);
+                track.plugins.erase (it);
+                return s;
+            }
+        }
+        return {};
+    }
+
+    PluginSlot* insertPlugin (Track& track, std::unique_ptr<PluginSlot> s, int index)
+    {
+        if (s->instance != nullptr)
+        {
+            s->instance->setRateAndBufferSizeDetails (sampleRate, blockSize);
+            s->instance->prepareToPlay (sampleRate, blockSize);
+        }
+        auto* raw = s.get();
+        const juce::ScopedLock sl (lock);
+        track.plugins.insert (track.plugins.begin() + juce::jlimit (0, (int) track.plugins.size(), index), std::move (s));
+        return raw;
+    }
+
+    /** Sposta un effetto alla posizione indicata (trascinamento nell'elenco). */
+    bool movePluginTo (Track& track, PluginSlot* slot, int newIndex)
+    {
+        const juce::ScopedLock sl (lock);
+        for (size_t i = 0; i < track.plugins.size(); ++i)
+        {
+            if (track.plugins[i].get() == slot)
+            {
+                newIndex = juce::jlimit (0, (int) track.plugins.size() - 1, newIndex);
+                if (newIndex == (int) i) return false;
+                auto s = std::move (track.plugins[i]);
+                track.plugins.erase (track.plugins.begin() + (long) i);
+                track.plugins.insert (track.plugins.begin() + newIndex, std::move (s));
+                return true;
+            }
+        }
+        return false;
+    }
+
     void moveTrack (Track* track, int delta)
     {
         const juce::ScopedLock sl (lock);
@@ -342,6 +518,20 @@ public:
         master->gainDb = 0.0f;
         master->pan = 0.0f;
         master->mute = false;
+        master->legacyPresets.clear();
+        master->activePreset = {};
+        master->presetIncomplete = false;
+    }
+
+    /** Sostituisce in un colpo solo tutta la catena di una traccia (niente buchi nell'audio). */
+    void replacePlugins (Track& track, std::vector<std::unique_ptr<PluginSlot>> newPlugins)
+    {
+        {
+            const juce::ScopedLock sl (lock);
+            std::swap (track.plugins, newPlugins);
+        }
+        for (auto& p : newPlugins)   // ora contiene la catena vecchia
+            if (p->instance != nullptr) p->instance->releaseResources();
     }
 
     //==============================================================================
@@ -541,7 +731,9 @@ private:
         if (n > mb.getNumSamples() || n > 8192)
             return;
 
-        mb.clear (0, n);
+        // solo L/R: i canali in piu' li azzera processPlugins quando un plugin li usa
+        mb.clear (0, 0, n);
+        mb.clear (1, 0, n);
 
         for (auto* a : auxDevices)
         {
@@ -560,7 +752,27 @@ private:
             if (n > b.getNumSamples())
                 continue;
 
-            b.clear (0, n);
+            b.clear (0, 0, n);
+            b.clear (1, 0, n);
+
+            // traccia muta (o esclusa dal solo) e gia' sfumata a zero: niente plugin, niente CPU.
+            // Il blocco in cui la muti passa ancora dai plugin, cosi' la sfumata in uscita non fa click.
+            const bool audible = ! t.mute.load() && (! anySolo || t.solo.load());
+            if (! audible && t.lastGainL == 0.0f && t.lastGainR == 0.0f)
+            {
+                // i plugin ricevono silenzio finche' le loro code (riverberi, delay, look-ahead) non si
+                // esauriscono: togliendo il mute non riparte un pezzo di audio vecchio. Poi niente CPU.
+                if (t.flushSamplesLeft > 0)
+                {
+                    processPlugins (t, n);
+                    const float m = juce::jmax (b.getMagnitude (0, 0, n), b.getMagnitude (1, 0, n));
+                    t.quietSamples = m < 1.0e-5f ? t.quietSamples + n : 0;
+                    t.flushSamplesLeft = t.quietSamples >= (int) (0.25 * sampleRate) ? 0 : t.flushSamplesLeft - n;
+                }
+                continue;
+            }
+            t.flushSamplesLeft = (int) (10.0 * sampleRate);
+            t.quietSamples = 0;
 
             const int ch = t.inCh;
             if (ch >= 0)
@@ -600,7 +812,6 @@ private:
                 b.copyFrom (1, 0, b, 0, 0, n);
             }
 
-            const bool audible = ! t.mute.load() && (! anySolo || t.solo.load());
             applyFader (t, n, audible);
 
             routeOutput (t, b, out, numOut, n);
@@ -814,6 +1025,9 @@ private:
         e->setAttribute ("mute", t.mute.load());
         e->setAttribute ("solo", t.solo.load());
 
+        if (t.activePreset.isNotEmpty())
+            e->setAttribute ("preset", t.activePreset);
+
         for (auto& p : t.plugins)
         {
             auto* s = e->createNewChildElement ("SLOT");
@@ -840,6 +1054,19 @@ private:
         t.pan    = (float) e.getDoubleAttribute ("pan", 0.0);
         t.mute   = e.getBoolAttribute ("mute", false);
         t.solo   = e.getBoolAttribute ("solo", false);
+
+        t.legacyPresets.clear();
+        t.presetIncomplete = false;
+        t.activePreset = e.getStringAttribute ("preset");
+        if (auto* ps = e.getChildByName ("PRESETS"))   // formato vecchio: preset dentro il progetto
+        {
+            for (auto* pe : ps->getChildWithTagNameIterator ("PRESET"))
+                if (auto* c = pe->getChildByName ("BMLIVE_FXCHAIN"))
+                    t.legacyPresets.push_back ({ pe->getStringAttribute ("name", "Preset"), std::make_unique<juce::XmlElement> (*c) });
+            const int a = ps->getIntAttribute ("active", -1);
+            if (t.activePreset.isEmpty() && a >= 0 && a < (int) t.legacyPresets.size())
+                t.activePreset = t.legacyPresets[(size_t) a].name;
+        }
 
         for (auto* s : e.getChildWithTagNameIterator ("SLOT"))
         {

@@ -41,6 +41,12 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 
   Sull'EQ puoi trascinare i punti nel grafico; la rotella del mouse sopra un punto cambia la Q.
 
+- **Preset delle tracce** (menu "Preset" accanto a "+ FX" su ogni traccia, master compreso):
+  - I preset stanno in una libreria comune (cartella `%APPDATA%\BACKQUALIZER\Preset`, un file .bmfx per preset): ogni traccia li vede tutti, in qualsiasi progetto.
+  - "Importa preset..." accetta più file insieme: .bmfx, sessioni Audition .sesx (ogni traccia con effetti diventa un preset) e preset Equalizer APO .txt.
+  - Scegli un preset dal menu per cambiare al volo tutta la catena effetti, senza interruzioni nell'audio.
+  - Le modifiche fatte agli effetti restano nel preset quando passi a un altro. Una catena non salvata viene conservata come "<traccia> (precedente)".
+  - Puoi salvare la catena attuale come nuovo preset, sovrascrivere, rinominare o eliminare un preset (va nel Cestino). Tutto viene salvato subito.
 - **Effetti a tendina**: su ogni traccia clicca "Effetti (n)" per aprire o chiudere l'elenco. Gli effetti stanno uno sotto l'altro, ognuno con ON/OFF, nome (clic apre, clic destro dà le opzioni) e x per rimuoverlo.
 - **Equalizer APO**: clic destro sul nome della traccia -> "Importa preset Equalizer APO (.txt)". Supporta:
   - Preamp
@@ -55,7 +61,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
   - doppio clic su un punto accende o spegne la banda;
   - rotella del mouse sopra un punto cambia la Q.
 
-- **Importa da Equalizer APO**: pulsante "EQ APO..." nella barra in alto.
+- **Importa da Equalizer APO**: pulsante "Preset... → Equalizer APO" nella barra in alto.
   - Scegli la cartella con i tuoi set .txt (viene ricordata) o aggiungi file singoli.
   - Clicca un set per vedere la curva L/R e il testo, scegli la traccia e premi "Importa nella traccia" (doppio clic fa lo stesso).
   - Puoi trascinare i .txt nella finestra o direttamente su una traccia; trascinando un .sesx o un .bmlive sulla finestra principale lo apri.
@@ -73,3 +79,46 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 
 - Il cavo virtuale VB-Audio compare tra le uscite anche quando la scheda principale usa ASIO: scegli "CABLE Input -> CABLE Output" e l'audio arriva su CABLE Output (da usare come microfono in Discord, OBS...).
 - Tutti i dispositivi di Windows sono disponibili come ingressi/uscite aggiuntivi; se un driver rifiuta il dispositivo viene provato il successivo (prima la modalita' a bassa latenza).
+
+## Novita' 1.0.2
+
+- Grafica piu' moderna e leggibile (carattere Segoe UI, contrasti piu' alti, anello giallo sul controllo selezionato da tastiera, nomi leggibili dai lettori di schermo).
+- Equalizer APO si trova ora in Preset... -> Equalizer APO.
+- Clic sull'indicatore CPU/latenza: latenza di ogni plugin (clic su un plugin per aprirlo).
+- Limitatore rigido: opzione "Latenza zero".
+- Avvio con Windows (nella tray): dal menu dell'icona nella tray o in Audio...
+- Un progetto nuovo parte con una sola traccia.
+- Cavo virtuale e dispositivi aggiuntivi: l'audio viene ricampionato di pochissimo per seguire l'orologio dell'altra scheda. La latenza resta bassa e costante (nei test circa 6-12 ms invece di 13-65) e non si sentono piu' click quando gli orologi si allontanano.
+- EQ parametrico: accendere una banda o trascinare un punto non fa piu' click.
+- Equalizer APO: mentre cambi la configurazione l'EQ non salta piu' nessun blocco.
+- Motore: meno lavoro per ogni traccia a ogni blocco.
+- Autotest DSP senza scheda audio: `"BACKQUALIZER.exe" --test-dsp "log.txt"` (deriva del cavo, click dell'EQ, CPU). Le modalita' `--test-...` funzionano anche con il programma gia' aperto.
+- Tracce mute: gli effetti finiscono di svuotarsi (riverberi, delay, look-ahead) e poi si fermano. Togliendo il mute non riparte un pezzo di audio vecchio.
+- Interfaccia piu' leggera:
+  - meter e finestre degli effetti integrati si ridisegnano solo quando cambia qualcosa di visibile;
+  - con la finestra nella tray l'interfaccia quasi non lavora.
+- Equalizer APO: "Importa..." apre di nuovo la cartella `C:\Program Files\EqualizerAPO\config` (prima il percorso era sbagliato).
+- Autotest grafico: `"BACKQUALIZER.exe" --test-ui "cartella" ["riferimento"]` salva meter ed editor in PNG e, se indichi una cartella di riferimento, li confronta pixel per pixel.
+- Aspetto "terminale": fondo nero, testi bianchi in carattere monospazio (Consolas), angoli vivi, bordi sottili grigi. Vale anche per le finestre degli effetti integrati.
+- Finestra principale piu' compatta: barra in alto da 38 pixel, tracce alte 54 invece di 100 (circa il doppio delle tracce visibili), barra di stato da 22.
+- Finestra principale ridisegnata:
+  - barra in alto a gruppi con icone: file | "+ Traccia" in evidenza | Audio, Plugin, Preset | Test L/R e zoom. Nelle finestre strette i pulsanti dei file mostrano solo l'icona;
+  - barra di stato in basso: scheda audio a sinistra; CPU, latenza e controllo L/R a destra, con un pallino colorato (verde/giallo/rosso). Il clic apre ancora il dettaglio della latenza;
+  - se non c'e' una scheda audio attiva compare una striscia di avviso con "Configura audio";
+  - tracce piu' ordinate: nome con IN e OUT affiancati sotto, M / S / MONO in fila (M rosso, S giallo), un solo meter sotto il fader;
+  - tracce mute (o escluse dal solo): oscurate, con l'etichetta MUTA o ESCLUSA accanto al nome;
+  - effetti visibili anche con l'elenco chiuso, come "chip" cliccabili. Clic apre l'effetto, clic destro le opzioni, pallino verde se acceso e grigio se spento, "+N" se non ci stanno tutti;
+  - "Aggiungi traccia" in fondo all'elenco;
+  - l'icona per eliminare la traccia e' un cestino e diventa rossa al passaggio del mouse;
+  - scorciatoie: Ctrl+N nuovo, Ctrl+O apri, Ctrl+S salva, Ctrl+Maiusc+S salva come, Ctrl+T nuova traccia, Ctrl+Z annulla, Ctrl+E nuovo effetto sulla traccia selezionata.
+- Anteprima della finestra principale senza scheda audio: `"BACKQUALIZER.exe" --test-screens "cartella"` salva i PNG a 1500, 1150 e 800 pixel di larghezza.
+- Eliminare una traccia o un effetto non chiede piu' conferma: per 8 secondi compare "Annulla" (anche Ctrl+Z). La traccia o l'effetto tornano esattamente com'erano, senza ricaricare i plugin.
+- Progetto modificato: nella barra di stato il nome del progetto con "* modificato" (anche nel titolo della finestra). Nuovo e Apri chiedono se salvare solo se ci sono modifiche. Contano anche i parametri cambiati dentro i plugin.
+- Tastiera: clic su una traccia per selezionarla (bordo bianco), poi frecce su/giu' per cambiare traccia, M mute, S solo, Canc elimina, Esc toglie la selezione, Ctrl+E aggiunge un effetto, Ctrl+Z annulla. I clic su pulsanti e menu della traccia non "rubano" piu' la tastiera (le frecce non cambiano per sbaglio l'ingresso o l'uscita).
+- Effetti: nell'elenco aperto si riordinano trascinandoli in su o in giu'.
+- Menu ingresso/uscita stretti: il nome finisce con "..." invece di essere schiacciato; il nome completo e' nel tooltip.
+- Meter: se un segnale tocca 0 dB il valore resta su sfondo rosso finche' non ci clicchi (cosi' vedi anche un clip avvenuto mentre non guardavi). Il meter del master e' piu' grande.
+- Finestre piccole: l'interfaccia non scende sotto l'85% dello zoom; se non ci sta compare una barra di scorrimento orizzontale (anche Maiusc + rotella).
+- Sorgente: MainComponent e' ora un file di compilazione separato (MainComponent.cpp), compilato in parallelo con Main.cpp.
+- Misura dell'avvio: `"BACKQUALIZER.exe" --test-startup "progetto.bmlive" "risultato.txt"` dice quanto impiega ogni plugin a caricarsi (senza aprire la scheda audio).
+- Riferimenti del test grafico nella cartella `Test/riferimenti-ui`: `"BACKQUALIZER.exe" --test-ui "cartella" "Test/riferimenti-ui"` confronta pixel per pixel. `--test-screens` salva anche `main_azioni.png` e `main_annullato.png` (selezione, clip, Annulla).

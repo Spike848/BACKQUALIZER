@@ -497,6 +497,7 @@ namespace AuditionFx
             link      = addBool  ("link", "Collega canali", true);
             relToCeil = addBool  ("relToCeiling", "Decadimento rispetto al valore ceiling", true);
             truePeak  = addBool  ("truePeak", "Limita picco effettivo", false);
+            zeroLat   = addBool  ("zeroLatency", "Latenza zero", false);   // solo BACKQUALIZER (non esiste in Audition)
         }
 
         void prepareToPlay (double sr, int) override
@@ -590,12 +591,14 @@ namespace AuditionFx
         AudioProcessorEditor* createEditor() override;
 
         AudioParameterFloat *ceiling, *boost, *lookahead, *release;
-        AudioParameterBool *link, *relToCeil, *truePeak;
+        AudioParameterBool *link, *relToCeil, *truePeak, *zeroLat;
 
     private:
         int updateLatency()
         {
-            const int L = jlimit (1, capacity - 2, (int) std::round (lookahead->get() * 0.001 * sampleRate));
+            // latenza zero: niente look-ahead, il guadagno scende all'istante sul campione stesso
+            // (il picco resta sempre sotto il ceiling; sui transitori molto forti suona un po' piu' duro)
+            const int L = zeroLat->get() ? 1 : jlimit (1, capacity - 2, (int) std::round (lookahead->get() * 0.001 * sampleRate));
             if (getLatencySamples() != L - 1) setLatencySamples (L - 1);
             return L;
         }
@@ -650,7 +653,14 @@ namespace AuditionFx
 
         std::complex<double> response (double w) const
         {
-            const std::complex<double> z1 = std::polar (1.0, -w), z2 = z1 * z1;
+            const std::complex<double> z1 = std::polar (1.0, -w);
+            return response (z1, z1 * z1);
+        }
+
+        /** Come response (w), con z1 = e^(-jw) e z2 = z1^2 gia' calcolati: nelle curve si calcolano una volta
+            per frequenza invece che per ogni filtro. */
+        std::complex<double> response (std::complex<double> z1, std::complex<double> z2) const
+        {
             return (b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2);
         }
 
@@ -810,16 +820,23 @@ namespace AuditionFx
             return constQ->get() ? (double) bQ[b]->get() : jmax (0.05, (double) bFreq[b]->get() / jmax (1.0f, bWidth[b]->get()));
         }
 
-        void prepareToPlay (double sr, int) override
+        void prepareToPlay (double sr, int bs) override
         {
             sampleRate = sr;
             lastSnapshot.assign ((size_t) getParameters().size(), -1.0f);
-            filters.reserve (64);
+            sections.reserve (16);
+            fadeBuf.setSize (2, jmax (4096, bs));
             for (auto& s : state) std::fill (std::begin (s), std::end (s), 0.0);
+            slotOn.fill (false);
+            numActive = 0;
+            curGain = 1.0;
+            hasRun = false;
         }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
+            const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
+
             // ricalcola i filtri solo se un parametro è cambiato (nessuna allocazione nel thread audio)
             bool changed = false;
             auto& ps = getParameters();
@@ -828,34 +845,41 @@ namespace AuditionFx
                 const float v = ps.getUnchecked (k)->getValue();
                 if (v != lastSnapshot[(size_t) k]) { lastSnapshot[(size_t) k] = v; changed = true; }
             }
+
+            // a ogni modifica, per un blocco suonano insieme la catena vecchia e la nuova in dissolvenza:
+            // niente click quando si accende una banda o si trascina un punto
+            const bool fade = changed && hasRun && n <= fadeBuf.getNumSamples();
+            if (fade)
+            {
+                prevCount = numActive;
+                for (int a = 0; a < numActive; ++a) { prevIdx[a] = activeIdx[a]; prevQ[a] = slots[(size_t) activeIdx[a]]; }
+                std::memcpy (prevState, state, sizeof (state));
+                for (int c = 0; c < nc; ++c) fadeBuf.copyFrom (c, 0, b, c, 0, n);
+            }
+            const double prevGain = curGain;
             if (changed)
             {
-                const auto before = filters.size();
-                design (sampleRate, filters);
-                if (filters.size() != before)
-                    for (auto& s : state) std::fill (std::begin (s), std::end (s), 0.0);
+                designSlots();
+                curGain = fromDb (masterGain->get());
             }
-            if (filters.empty() && masterGain->get() == 0.0f) return;   // EQ piatto: nessun calcolo
+            hasRun = true;
 
-            const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
-            const double g = fromDb (masterGain->get());
-            const size_t nfil = jmin (filters.size(), (size_t) maxFilters);
+            if (! fade && numActive == 0 && curGain == 1.0) return;   // EQ piatto: nessun calcolo
+
             for (int c = 0; c < nc; ++c)
             {
-                auto* d = b.getWritePointer (c);
-                auto* s = state[c];
-                for (int i = 0; i < n; ++i)
+                runChain (b.getWritePointer (c), n, state[c], activeIdx, numActive, curGain);
+                if (fade)
                 {
-                    double x = d[i];
-                    for (size_t k = 0; k < nfil; ++k)
+                    runChain (fadeBuf.getWritePointer (c), n, prevState[c], prevIdx, prevCount, prevGain, prevQ);
+                    auto* d = b.getWritePointer (c);
+                    const auto* o = fadeBuf.getReadPointer (c);
+                    const float step = 1.0f / (float) jmax (1, n);
+                    for (int i = 0; i < n; ++i)
                     {
-                        const auto& q = filters[k];
-                        const double y = q.b0 * x + s[2 * k];
-                        s[2 * k]     = q.b1 * x - q.a1 * y + s[2 * k + 1];
-                        s[2 * k + 1] = q.b2 * x - q.a2 * y;
-                        x = y;
+                        const float t = (float) (i + 1) * step;
+                        d[i] = o[i] + t * (d[i] - o[i]);
                     }
-                    d[i] = (float) (x * g);
                 }
             }
         }
@@ -949,8 +973,91 @@ namespace AuditionFx
 
     private:
         static constexpr int maxFilters = 20;
-        double sampleRate = 48000.0;
-        std::vector<Biquad> filters;
+        // posizioni fisse dei filtri: ogni sezione conserva il proprio stato quando un'altra banda
+        // si accende o si spegne (prima si azzerava tutto e si sentiva un click)
+        static constexpr int hpBase = 0, lsSlot = 4, bandBase = 5, hsSlot = 10, lpBase = 11;
+
+        void designSlots()
+        {
+            std::array<bool, maxFilters> on {};
+            const double sr = sampleRate, nyq = sr * 0.49;
+            auto fr = [nyq] (AudioParameterFloat* p) { return jlimit (10.0, nyq, (double) p->get()); };
+            auto put = [&] (int base, int maxN)
+            {
+                for (int k = 0; k < (int) sections.size() && k < maxN; ++k) { slots[(size_t) (base + k)] = sections[(size_t) k]; on[(size_t) (base + k)] = true; }
+            };
+            if (hpOn->get()) { sections.clear(); Biquad::butterworth (sections, sr, fr (hpFreq), hpSlope->getIndex() + 1, true); put (hpBase, 4); }
+            if (lsOn->get() && lsGain->get() != 0.0f)
+            {
+                slots[lsSlot] = lsOrder->getIndex() == 1 ? Biquad::lowShelf2 (sr, fr (lsFreq), lsGain->get()) : Biquad::lowShelf1 (sr, fr (lsFreq), lsGain->get());
+                on[lsSlot] = true;
+            }
+            for (int b = 0; b < numBands; ++b)
+                if (bOn[b]->get() && bGain[b]->get() != 0.0f)
+                {
+                    slots[(size_t) (bandBase + b)] = Biquad::peak (sr, fr (bFreq[b]), bandQ (b), bGain[b]->get());
+                    on[(size_t) (bandBase + b)] = true;
+                }
+            if (hsOn->get() && hsGain->get() != 0.0f)
+            {
+                slots[hsSlot] = hsOrder->getIndex() == 1 ? Biquad::highShelf2 (sr, fr (hsFreq), hsGain->get()) : Biquad::highShelf1 (sr, fr (hsFreq), hsGain->get());
+                on[hsSlot] = true;
+            }
+            if (lpOn->get()) { sections.clear(); Biquad::butterworth (sections, sr, fr (lpFreq), lpSlope->getIndex() + 1, false); put (lpBase, 4); }
+
+            numActive = 0;
+            for (int k = 0; k < maxFilters; ++k)
+            {
+                if (on[(size_t) k] && ! slotOn[(size_t) k])   // sezione appena accesa: parte da stato pulito
+                    for (auto& s : state) s[2 * k] = s[2 * k + 1] = 0.0;
+                slotOn[(size_t) k] = on[(size_t) k];
+                if (on[(size_t) k]) activeIdx[numActive++] = k;
+            }
+        }
+
+        /** Catena di biquad sulle sezioni attive. Stato e coefficienti vengono raccolti in array
+            contigui per il ciclo interno (veloce come una catena senza buchi). */
+        void runChain (float* d, int n, double* slotState, const int* idx, int count, double g, const Biquad* q = nullptr) const
+        {
+            if (count == 0)
+            {
+                if (g != 1.0) FloatVectorOperations::multiply (d, (float) g, n);
+                return;
+            }
+            Biquad cq[maxFilters];
+            double cs[maxFilters * 2];
+            for (int a = 0; a < count; ++a)
+            {
+                cq[a] = q != nullptr ? q[a] : slots[(size_t) idx[a]];
+                cs[2 * a] = slotState[2 * idx[a]]; cs[2 * a + 1] = slotState[2 * idx[a] + 1];
+            }
+            for (int i = 0; i < n; ++i)
+            {
+                double x = d[i];
+                for (int a = 0; a < count; ++a)
+                {
+                    const auto& f = cq[a];
+                    const double y = f.b0 * x + cs[2 * a];
+                    cs[2 * a]     = f.b1 * x - f.a1 * y + cs[2 * a + 1];
+                    cs[2 * a + 1] = f.b2 * x - f.a2 * y;
+                    x = y;
+                }
+                d[i] = (float) (x * g);
+            }
+            for (int a = 0; a < count; ++a) { slotState[2 * idx[a]] = cs[2 * a]; slotState[2 * idx[a] + 1] = cs[2 * a + 1]; }
+        }
+
+        double sampleRate = 48000.0, curGain = 1.0;
+        bool hasRun = false;
+        AudioBuffer<float> fadeBuf;
+        Biquad prevQ[maxFilters];
+        int prevIdx[maxFilters] {}, prevCount = 0;
+        double prevState[2][maxFilters * 2] {};
+        std::vector<Biquad> sections;
+        std::array<Biquad, maxFilters> slots {};
+        std::array<bool, maxFilters> slotOn {};
+        int activeIdx[maxFilters] {};
+        int numActive = 0;
         std::vector<float> lastSnapshot;
         double state[2][maxFilters * 2] {};
     };
