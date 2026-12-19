@@ -33,7 +33,8 @@ juce_generate_juce_header(Backqualizer)
 
 target_sources(Backqualizer PRIVATE
     Source/Main.cpp
-    Source/MainComponent.cpp)
+    Source/MainComponent.cpp
+    Source/DarkTitleBar.cpp)
 
 # Header VST2 open-source (FST, GPLv3) per ospitare plugin VST2
 target_include_directories(Backqualizer PRIVATE ThirdParty/FST)

@@ -268,6 +268,7 @@ public:
             else
             {
                 window.setVisible (true);
+                DarkTitleBar::apply (window);
                 window.setMinimised (false);
                 if (auto* peer = window.getPeer())
                     peer->setIcon (juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize));
@@ -580,7 +581,7 @@ public:
             setUsingNativeTitleBar (true);
             // il contenuto ha una dimensione minima di progetto: sotto quella si rimpicciolisce tutto in proporzione
             auto* mc = new MainComponent();
-            auto* sc = new ScaledContent (mc, 1100, 560, ScaledContent::Mode::fill);
+            auto* sc = new ScaledContent (mc, 760, 520, ScaledContent::Mode::fill);
             sc->onZoomChanged = [mc] (float z) { mc->saveZoom (z); };
             sc->onKey = [mc] (const juce::KeyPress& k) { return mc->handleShortcut (k); };
             sc->setZoom (mc->getSavedZoom());
@@ -592,6 +593,7 @@ public:
             centreWithSize (getWidth(), getHeight());
             if (startVisible) setVisible (true);
             applyIcon();
+            DarkTitleBar::apply (*this);
         }
 
         void applyIcon()
@@ -623,6 +625,7 @@ public:
         void showAndFocus()
         {
             setVisible (true);
+            DarkTitleBar::apply (*this);
             applyIcon();
             setMinimised (false);
             toFront (true);

@@ -93,8 +93,8 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         addAndMakeVisible (removeButton);
     }
 
-    fader.setSliderStyle (Slider::LinearHorizontal);
-    fader.setTextBoxStyle (Slider::TextBoxRight, false, 64, 20);
+    fader.setSliderStyle (Slider::LinearVertical);
+    fader.setTextBoxStyle (Slider::TextBoxBelow, false, 58, 18);
     fader.setRange (-60.0, 12.0, 0.1);
     fader.setSkewFactorFromMidPoint (-12.0);
     fader.setDoubleClickReturnValue (true, 0.0);
@@ -134,11 +134,12 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     panKnob.onValueChange = [this] { const float b = track.pan; track.pan = (float) panKnob.getValue(); owner.recordValue (track, 1, b, track.pan); };
     addAndMakeVisible (panKnob);
 
-    // un solo meter, orizzontale sotto il fader (con scala e picco): quello verticale era un doppione
+    // meter verticale accanto al fader (con scala e picco)
+    dbMeter.setVertical (true);
     dbMeter.setTooltip ("Livello in dB: barre = picco, linea bianca = livello medio (RMS).\nIl numero e' il picco degli ultimi secondi (clic per azzerarlo).");
     addAndMakeVisible (dbMeter);
 
-    addFxButton.setButtonText ("Effetto");
+    addFxButton.setButtonText ({});
     Ui::icon (addFxButton, "plus");
     addFxButton.setTooltip ("Aggiungi un effetto: plugin VST/VST3 o effetti integrati");
     Ui::style (addFxButton, "ghost");
@@ -271,7 +272,8 @@ void TrackRow::rebuildFx()
         if (track.fxExpanded)
         {
             auto* row = fxRows.add (new FxSlotRow());
-            row->name.setButtonText (String (++index) + "   " + slot->description.name + latText);
+            ++index;
+            row->name.setButtonText (slot->description.name + latText);
             row->name.setTooltip (describeSlot (*slot));
             Ui::style (row->name, "chip");
             row->name.setColour (TextButton::buttonColourId, chipColour (byp));
@@ -381,14 +383,14 @@ void TrackRow::paint (Graphics& g)
 
     // striscia sottile col colore della traccia (bianca per il master)
     g.setColour (track.isMaster ? Palette::text : track.colour);
-    g.fillRect (r.removeFromLeft (3.0f));
+    g.fillRect (r.removeFromTop (3.0f));
 
     // etichette piccole delle colonne
     g.setFont (FontOptions (11.0f));
     g.setColour (Palette::textDim);
     if (! track.isMaster) g.drawText ("IN", inCaption, Justification::centredLeft, false);
     g.drawText ("OUT", outCaption, Justification::centredLeft, false);
-    g.drawText ("PAN", panCaption, Justification::centred, false);
+    g.drawText ("PAN", panCaption, Justification::centredLeft, false);
 }
 
 void TrackRow::setSilenced (bool s)
@@ -441,8 +443,8 @@ void TrackRow::showTrackMenu()
 {
     PopupMenu m;
     m.addItem (1, "Rinomina");
-    m.addItem (2, "Sposta su");
-    m.addItem (3, "Sposta giu'");
+    m.addItem (2, "Sposta a sinistra");
+    m.addItem (3, "Sposta a destra");
     m.addSeparator();
     m.addItem (5, "Preset catena effetti...");
     m.addItem (6, "Importa preset Equalizer APO (.txt)...");
@@ -464,104 +466,83 @@ void TrackRow::showTrackMenu()
 
 void TrackRow::resized()
 {
-    // riga compatta su due livelli:
-    //   nome            | M S MONO | fader       | pan | Effetti N  [chip...]     + Effetto  preset | elimina
-    //   IN [..] OUT [..] |          | meter       |     | (seconda riga dei chip)
-    auto card = getLocalBounds().reduced (2, 1);
-    auto r = card.withHeight (rowHeight() - 2);
-    r.removeFromLeft (3 + 9);
-    r.removeFromRight (6);
-    r.reduce (0, 4);   // altezza utile 44
+    // colonna verticale, dall'alto:
+    //   nome [elimina] / IN / OUT / M S MONO / preset / Effetti N [+ FX] / effetti... / PAN / fader + meter
+    auto r = getLocalBounds().reduced (2, 1);
+    r.removeFromTop (3);   // striscia col colore della traccia
+    r.reduce (5, 4);
 
-    auto removeArea = r.removeFromRight (22).removeFromTop (22);
-    if (! track.isMaster) removeButton.setBounds (removeArea);
-    r.removeFromRight (6);
+    auto head = r.removeFromTop (20);
+    if (! track.isMaster) { removeButton.setBounds (head.removeFromRight (20)); head.removeFromRight (2); }
+    nameLabel.setBounds (head.translated (-4, 0));
+    r.removeFromTop (4);
+    auto line = [&r] { auto a = r.removeFromTop (22); r.removeFromTop (3); return a; };
 
-    const bool narrow = getWidth() < 1250;
-    auto id = r.removeFromLeft (narrow ? 250 : 320);
-    nameLabel.setBounds (id.removeFromTop (20).translated (-4, 0));
-    id.removeFromTop (2);
-    auto route = id.removeFromTop (22);
-    if (! track.isMaster)
-    {
-        auto half = route.removeFromLeft ((route.getWidth() - 6) / 2);
-        inCaption = half.removeFromLeft (24);
-        inBox.setBounds (half);
-        route.removeFromLeft (6);
-    }
+    if (! track.isMaster) { auto a = line(); inCaption = a.removeFromLeft (28); inBox.setBounds (a); }
     else inCaption = {};
-    outCaption = route.removeFromLeft (30);
-    outBox.setBounds (route);
-
-    r.removeFromLeft (12);
-    auto pills = r.removeFromLeft (track.isMaster ? 30 : 108).withSizeKeepingCentre (track.isMaster ? 30 : 108, 22);
-    muteButton.setBounds (pills.removeFromLeft (30));
-    if (! track.isMaster)
+    { auto a = line(); outCaption = a.removeFromLeft (28); outBox.setBounds (a); }
     {
-        pills.removeFromLeft (3);
-        soloButton.setBounds (pills.removeFromLeft (30));
-        pills.removeFromLeft (3);
-        monoButton.setBounds (pills);
+        auto a = line();
+        if (track.isMaster) muteButton.setBounds (a.removeFromLeft (30));
+        else
+        {
+            muteButton.setBounds (a.removeFromLeft (30)); a.removeFromLeft (3);
+            soloButton.setBounds (a.removeFromLeft (30)); a.removeFromLeft (3);
+            monoButton.setBounds (a);
+        }
     }
-    else r.removeFromLeft (78);   // colonne allineate con le tracce
+    presetBox.setBounds (line());
+    {
+        auto a = line();
+        addFxButton.setBounds (a.removeFromRight (26));
+        a.removeFromRight (3);
+        fxToggle.setBounds (a);
+    }
 
-    r.removeFromLeft (12);
-    const int faderW = narrow ? 200 : 260;
-    auto fcol = r.removeFromLeft (faderW);
-    fader.setBounds (fcol.removeFromTop (18));
-    fcol.removeFromTop (1);
-    dbMeter.setBounds (fcol.removeFromTop (track.isMaster ? 37 : 25).withTrimmedRight (64));
-
-    r.removeFromLeft (6);
-    auto pan = r.removeFromLeft (80);
-    panCaption = pan.withWidth (36).removeFromTop (12);
+    // in basso: fader e meter affiancati, sopra il pan; gli effetti prendono lo spazio che resta
+    const int n = (int) track.plugins.size();
+    const int panH = 40;
+    const int fxWanted = jmax (1, n) * (track.fxExpanded ? 24 : 22);
+    const int faderH = jlimit (130, 260, r.getHeight() - panH - 6 - fxWanted);
+    auto strip = r.removeFromBottom (faderH);
+    fader.setBounds (strip.removeFromLeft (58));
+    strip.removeFromLeft (4);
+    dbMeter.setBounds (strip);
+    r.removeFromBottom (6);
+    auto pan = r.removeFromBottom (panH);
+    panCaption = pan.removeFromLeft (30).withSizeKeepingCentre (30, 14);
     panKnob.setBounds (pan);
+    r.removeFromBottom (4);
 
-    r.removeFromLeft (12);
-
-    // effetti
-    auto col = r.withBottom (card.getBottom() - 4);
-    auto header = col.removeFromTop (22);
-    presetBox.setBounds (header.removeFromRight (narrow ? 140 : 180));
-    header.removeFromRight (4);
-    addFxButton.setBounds (header.removeFromRight (92));
-    header.removeFromRight (4);
-    fxToggle.setBounds (header.removeFromLeft (124));
-    header.removeFromLeft (4);
-
+    // effetti: uno per riga finche' c'e' spazio, quelli in piu' diventano "+N"
+    auto col = r;
     for (auto* c : chips) c->setVisible (false);
     moreChip.setVisible (false);
+    auto place = [&] (Component& c, int i, int count, int h, int gap)
+    {
+        const int reserve = i < count - 1 ? h + gap : 0;
+        if (h + reserve > col.getHeight())
+        {
+            moreChip.setButtonText ("+" + String (count - i) + " effetti");
+            moreChip.setBounds (col.removeFromTop (jmin (h, col.getHeight())));
+            moreChip.setVisible (col.getHeight() >= 0);
+            return false;
+        }
+        c.setBounds (col.removeFromTop (h));
+        c.setVisible (true);
+        col.removeFromTop (gap);
+        return true;
+    };
     if (! track.fxExpanded)
     {
-        // chip in fila sotto l'intestazione finche' c'e' spazio; quelli in piu' diventano "+N"
-        const Font f (FontOptions (13.0f));
-        col.removeFromTop (2);
-        auto area = col.removeFromTop (20);
         for (int i = 0; i < chips.size(); ++i)
-        {
-            auto* c = chips[i];
-            const int w = jmin (220, (int) GlyphArrangement::getStringWidth (f, c->getButtonText()) + 32);
-            const int reserve = i < chips.size() - 1 ? 44 : 0;
-            if (w + reserve > area.getWidth())
-            {
-                moreChip.setButtonText ("+" + String (chips.size() - i));
-                moreChip.setBounds (area.removeFromLeft (jmin (40, area.getWidth())));
-                moreChip.setVisible (true);
-                break;
-            }
-            c->setBounds (area.removeFromLeft (w));
-            c->setVisible (true);
-            area.removeFromLeft (4);
-        }
+            if (! place (*chips[i], i, chips.size(), 20, 2)) break;
     }
     else
     {
-        col.removeFromTop (3);
-        for (auto* row : fxRows)
-        {
-            row->setBounds (col.removeFromTop (22));
-            col.removeFromTop (2);
-        }
+        for (auto* row : fxRows) row->setVisible (false);
+        for (int i = 0; i < fxRows.size(); ++i)
+            if (! place (*fxRows[i], i, fxRows.size(), 22, 2)) break;
     }
 }
 
@@ -695,6 +676,7 @@ MainComponent::MainComponent()
     cpuLabel.setDescription ("Clic per vedere la latenza di ogni plugin");
 
     Ui::style (addRowButton, "dashed");
+    addRowButton.setButtonText ({});
     Ui::icon (addRowButton, "plus");
     addRowButton.setColour (TextButton::textColourOffId, Palette::textDim);
     addRowButton.setTooltip ("Aggiungi una traccia (Ctrl+T)");
@@ -706,7 +688,7 @@ MainComponent::MainComponent()
     viewport.setMouseClickGrabsKeyboardFocus (false);
     trackList.setMouseClickGrabsKeyboardFocus (false);
     viewport.addKeyListener (&shortcutKeys);
-    viewport.setScrollBarsShown (true, true);
+    viewport.setScrollBarsShown (false, true);
     addAndMakeVisible (viewport);
 
     // sessione precedente
@@ -810,7 +792,7 @@ void MainComponent::paint (Graphics& g)
         ga.createPath (titlePath);
     }
     g.setColour (Palette::text);
-    g.fillPath (titlePath);
+    if (logoTextVisible) g.fillPath (titlePath);
 
     for (int x : toolbarSeparators)
     {
@@ -846,7 +828,9 @@ void MainComponent::resized()
 
     // barra in alto: [logo] | file | + Traccia | impostazioni ............ test, zoom
     toolbarSeparators.clear();
-    top.removeFromLeft (170);
+    const bool tiny = getWidth() < 980;   // finestra stretta: solo icone e logo senza nome
+    logoTextVisible = ! tiny;
+    top.removeFromLeft (tiny ? 40 : 170);
     const Font bf (FontOptions (14.0f));
     // larghezza dal testo (carattere monospazio) + icona
     auto widthOf = [&bf] (TextButton& b) { return (int) GlyphArrangement::getStringWidth (bf, b.getButtonText()) + (b.getButtonText().isEmpty() ? 28 : 40); };
@@ -857,6 +841,11 @@ void MainComponent::resized()
     const std::pair<TextButton*, const char*> fileButtons[] = { { &newButton, "Nuovo" }, { &openButton, "Apri" }, { &saveButton, "Salva" }, { &saveAsButton, "Salva come" } };
     for (auto& [b, text] : fileButtons) b->setButtonText (compact ? String() : String (text));
     for (auto& fb : fileButtons) place (*fb.first);
+    {
+        static const char* const names[] = { "Audio", "Plugin", "Preset", "Test L/R" };
+        TextButton* bs[] = { &audioButton, &pluginsButton, &presetButton, &testButton };
+        for (int i = 0; i < 4; ++i) bs[i]->setButtonText (tiny ? String() : String (names[i]));
+    }
     separator();
     place (addTrackButton);
     separator();
@@ -884,8 +873,12 @@ void MainComponent::resized()
         statusLabel.setBounds (sb);
     }
 
+    // master: colonna fissa a destra, separata dalle tracce
     if (masterRow != nullptr)
-        masterRow->setBounds (r.removeFromBottom (jmin (masterRow->getPreferredHeight(), r.getHeight() / 2)).reduced (2, 0));
+    {
+        masterRow->setBounds (r.removeFromRight (TrackRow::stripWidth + 4).reduced (2, 2));
+        r.removeFromRight (2);
+    }
 
     viewport.setBounds (r.reduced (2, 2));
     undoToast.setBounds (Rectangle<int> (jmin (560, r.getWidth() - 20), 34).withCentre ({ r.getCentreX(), r.getBottom() - 30 }));
@@ -899,18 +892,18 @@ void MainComponent::resized()
     }
     repaint();
 
-    const int minW = 1060;
-    const int contentW = jmax (minW, viewport.getMaximumVisibleWidth());
-    int y = 0;
+    // tracce in colonne affiancate; se non ci stanno, si scorre in orizzontale
+    const int addW = 40;
+    const int totalW = rows.size() * TrackRow::stripWidth + addW + 4;
+    const int contentH = viewport.getHeight() - (totalW > viewport.getWidth() ? viewport.getScrollBarThickness() : 0);
+    int x = 0;
     for (auto* row : rows)
     {
-        const int h = row->getPreferredHeight();
-        row->setBounds (0, y, contentW, h);
-        y += h;
+        row->setBounds (x, 0, TrackRow::stripWidth, contentH);
+        x += TrackRow::stripWidth;
     }
-    addRowButton.setBounds (2, y + 3, contentW - 4, 26);
-    y += 34;
-    trackList.setSize (contentW, y);
+    addRowButton.setBounds (x + 3, 2, addW - 6, contentH - 4);
+    trackList.setSize (x + addW + 4, contentH);
 }
 
 //==============================================================================
@@ -1196,7 +1189,7 @@ void MainComponent::addTrack()
     auto* t = engine.addTrack ("Traccia " + String (++trackCounter), Palette::trackColour (index));
     resolveRouting (false);
     rebuildRows();
-    viewport.setViewPosition (0, trackList.getHeight());
+    viewport.setViewPosition (trackList.getWidth(), 0);
     selectTrack (t);
     auto held = std::make_shared<HeldTrack>();
     UndoStep s;
@@ -1551,8 +1544,8 @@ void MainComponent::selectTrack (Track* t)
         {
             const auto b = row->getBounds();
             auto view = viewport.getViewArea();
-            if (b.getY() < view.getY())               viewport.setViewPosition (view.getX(), b.getY());
-            else if (b.getBottom() > view.getBottom()) viewport.setViewPosition (view.getX(), b.getBottom() - view.getHeight());
+            if (b.getX() < view.getX())              viewport.setViewPosition (b.getX(), view.getY());
+            else if (b.getRight() > view.getRight()) viewport.setViewPosition (b.getRight() - view.getWidth(), view.getY());
         }
     }
 }
@@ -1673,8 +1666,8 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
     m.addItem (1, "Apri editor");
     m.addItem (2, "Bypass", true, slot.bypassed.load());
     m.addSeparator();
-    m.addItem (3, "Sposta su");
-    m.addItem (4, "Sposta giu'");
+    m.addItem (3, "Sposta in alto");
+    m.addItem (4, "Sposta in basso");
     m.addSeparator();
     m.addItem (6, "Importa preset (.fxp / .vstpreset / .bmpreset)...");
     m.addItem (7, "Esporta preset...");

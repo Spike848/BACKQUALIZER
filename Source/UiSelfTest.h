@@ -40,7 +40,7 @@ namespace UiSelfTest
         dir.createDirectory();
         MainComponent::previewMode = true;
         auto* mc = new MainComponent();
-        ScaledContent sc (mc, 1100, 560, ScaledContent::Mode::fill);
+        ScaledContent sc (mc, 760, 520, ScaledContent::Mode::fill);
         float lv[] = { 0.5f, 0.0f, 0.12f };
         auto pump = [&]
         {

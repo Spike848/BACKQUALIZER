@@ -391,6 +391,30 @@ public:
     void drawLinearSlider (juce::Graphics& g, int x, int y, int width, int height,
                            float sliderPos, float, float, const juce::Slider::SliderStyle style, juce::Slider& s) override
     {
+        if (style == juce::Slider::LinearVertical)
+        {
+            // fader verticale: stessa grafica di quello orizzontale, ruotata
+            auto bounds = juce::Rectangle<float> ((float) x, (float) y, (float) width, (float) height);
+            auto track = bounds.withSizeKeepingCentre (4.0f, bounds.getHeight());
+            g.setColour (Palette::panelLight);
+            g.fillRect (track);
+            g.setColour (Palette::outline);
+            g.drawRect (track, 1.0f);
+            g.setColour (Palette::textDim);
+            g.fillRect (track.withTop (sliderPos));
+            const auto zeroY = (float) s.getPositionOfValue (0.0);
+            g.setColour (Palette::textDim.withAlpha (0.6f));
+            g.drawHorizontalLine ((int) zeroY, track.getX() - 6.0f, track.getRight() + 6.0f);
+            auto thumb = juce::Rectangle<float> (22.0f, 8.0f).withCentre ({ track.getCentreX(), sliderPos });
+            g.setColour (Palette::text);
+            g.fillRect (thumb);
+            if (s.hasKeyboardFocus (false))
+            {
+                g.setColour (Palette::focus);
+                g.drawRect (thumb.expanded (3.0f), 2.0f);
+            }
+            return;
+        }
         if (style != juce::Slider::LinearHorizontal)
         {
             LookAndFeel_V4::drawLinearSlider (g, x, y, width, height, sliderPos, 0, 0, style, s);

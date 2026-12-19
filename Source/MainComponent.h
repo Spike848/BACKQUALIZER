@@ -6,6 +6,7 @@
 #include "LookAndFeel.h"
 #include "PresetIO.h"
 #include "ScaledContent.h"
+#include "DarkTitleBar.h"
 #include "Autostart.h"
 
 class MainComponent;
@@ -92,25 +93,53 @@ public:
         if (pk >= hold) { hold = pk; holdFrames = 90; }
         else if (--holdFrames <= 0) hold *= 0.959f;
         // ridisegna solo se cambia cio' che si vede: segmenti accesi e numero del picco (0,1 dB)
-        const auto bar = barArea();
+        const auto bar = vertical ? vBars() : barArea();
         const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
         const int holdKey = holdDb <= -60.0f ? 0 : juce::roundToInt (holdDb * 10.0f) + 1001;   // 0 = "-inf", come in paint
-        const juce::int64 key = ((juce::int64) litCount (levelL, bar) << 40) | ((juce::int64) litCount (levelR, bar) << 24)
-                              ^ ((juce::int64) rmsX (std::sqrt (energyL), bar) << 50) ^ ((juce::int64) rmsX (std::sqrt (energyR), bar) << 32)
+        auto lit = [&] (float lv) { return vertical ? litCountV (lv, bar) : litCount (lv, bar); };
+        auto rp  = [&] (float e)  { return vertical ? rmsY (e, bar) : rmsX (e, bar); };
+        const juce::int64 key = ((juce::int64) lit (levelL) << 40) | ((juce::int64) lit (levelR) << 24)
+                              ^ ((juce::int64) rp (std::sqrt (energyL)) << 50) ^ ((juce::int64) rp (std::sqrt (energyR)) << 32)
                               | ((juce::int64) (holdDb >= 0.0f) << 20) | (juce::int64) holdKey;
         if (key != lastKey) { lastKey = key; repaint(); }
     }
 
     DbMeter() { setOpaque (true); }
 
+    /** Verticale: picco in alto, due barre che salgono e scala a destra (per le colonne del mixer). */
+    void setVertical (bool v) { vertical = v; resized(); repaint(); }
+
     void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; lastKey = -1; repaint(); }
 
     void resized() override
     {
         // la scala non cambia mai: tacche e numeri si calcolano qui, non a ogni disegno
-        const auto r = barArea().withTrimmedTop (barsHeight());   // sotto le due barre, come in paint
         ticks.clear();
         labels.clear();
+        lastKey = -1;
+        scaleCache = {};
+        segColours.clear();
+        if (vertical)
+        {
+            const auto b = vBars();
+            const float sx = b.getRight() + 2.0f;
+            for (int db : { -48, -36, -24, -18, -12, -6, -3, 0, 6 })
+                ticks.push_back ({ (int) yFor ((float) db, b), db == 0 ? Palette::fireRed : Palette::textDim.withAlpha (0.6f) });
+            std::vector<juce::Range<float>> used;
+            for (int db : { 0, -12, -24, -48, 6, -6, -36, -18, -3 })
+            {
+                const float y = juce::jlimit (b.getY(), b.getBottom() - 11.0f, yFor ((float) db, b) - 5.5f);
+                const juce::Range<float> span (y - 1.0f, y + 12.0f);
+                bool overlaps = false;
+                for (auto& u : used) if (u.intersects (span)) { overlaps = true; break; }
+                if (overlaps) continue;
+                used.push_back (span);
+                labels.push_back ({ db > 0 ? "+" + juce::String (db) : juce::String (db), juce::Rectangle<float> (sx + 4.0f, y, (float) getWidth() - sx - 4.0f, 11.0f),
+                                    db == 0 ? Palette::fireOrange : Palette::textDim });
+            }
+            return;
+        }
+        const auto r = barArea().withTrimmedTop (barsHeight());   // sotto le due barre, come in paint
         for (int db : { -48, -36, -24, -18, -12, -6, -3, 0, 6 })
             ticks.push_back ({ (int) xFor ((float) db, r), db == 0 ? Palette::fireRed : Palette::textDim.withAlpha (0.6f) });
         const juce::Font font (juce::FontOptions (10.0f));
@@ -133,6 +162,7 @@ public:
 
     void paint (juce::Graphics& g) override
     {
+        if (vertical) { paintVertical (g); return; }
         g.fillAll (Palette::panel);
         auto r = getLocalBounds().toFloat();
         auto text = r.removeFromRight (46.0f);
@@ -186,6 +216,102 @@ public:
     }
 
 private:
+    bool vertical = false;
+    static constexpr float vScaleW = 26.0f;
+
+    /** Verticale: area delle due barre (sotto il numero del picco, a sinistra della scala). */
+    juce::Rectangle<float> vBars() const
+    {
+        return getLocalBounds().toFloat().withTrimmedTop (19.0f).withTrimmedBottom (2.0f).withTrimmedRight (vScaleW);
+    }
+    static float yFor (float db, juce::Rectangle<float> r)
+    {
+        return r.getBottom() - juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 66.0f) * r.getHeight();
+    }
+    static int litCountV (float level, juce::Rectangle<float> r)
+    {
+        const float litY = yFor (juce::Decibels::gainToDecibels (level, -60.0f), r);
+        int k = 0;
+        for (float y = r.getBottom(); y > r.getY() && y > litY; y -= 4.0f) ++k;
+        return k;
+    }
+    static int rmsY (float rms, juce::Rectangle<float> r) { return juce::roundToInt (yFor (juce::Decibels::gainToDecibels (rms, -60.0f), r)); }
+
+    void paintVertical (juce::Graphics& g)
+    {
+        g.fillAll (Palette::panel);
+        auto r = getLocalBounds().toFloat();
+        auto text = r.removeFromTop (16.0f);
+        const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
+        const bool clipping = holdDb >= 0.0f;
+        if (clipping) { g.setColour (Palette::danger); g.fillRect (text); }
+        g.setColour (clipping ? juce::Colours::white : Palette::fireYellow);
+        g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+        g.drawText (holdDb <= -60.0f ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centred);
+
+        auto bars = vBars();
+        g.setColour (juce::Colour (0xff050304));
+        g.fillRect (bars);
+        auto barL = bars.removeFromLeft (bars.getWidth() * 0.5f).reduced (0.5f, 0.0f), barR = bars.reduced (0.5f, 0.0f);
+        drawBarV (g, barL, levelL);
+        drawBarV (g, barR, levelR);
+        g.setColour (juce::Colours::white);
+        for (auto [bar, e] : { std::pair { barL, energyL }, std::pair { barR, energyR } })
+            if (e > 1.0e-7f) g.fillRect (juce::Rectangle<float> (bar.getX(), (float) rmsY (std::sqrt (e), bar) - 1.0f, bar.getWidth(), 2.0f));
+
+        const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        if (! scaleCache.isValid() || scaleCacheScale != scale)
+        {
+            scaleCacheScale = scale;
+            scaleCache = juce::Image (juce::Image::ARGB, juce::jmax (1, juce::roundToInt ((float) getWidth() * scale)),
+                                      juce::jmax (1, juce::roundToInt ((float) getHeight() * scale)), true);
+            juce::Graphics sg (scaleCache);
+            sg.addTransform (juce::AffineTransform::scale (scale));
+            const float sx = vBars().getRight() + 1.0f;
+            for (auto& t : ticks)
+            {
+                sg.setColour (t.colour);
+                sg.drawHorizontalLine (t.x, sx, sx + 3.0f);
+            }
+            sg.setFont (juce::FontOptions (10.0f));
+            for (auto& l : labels)
+            {
+                sg.setColour (l.colour);
+                sg.drawText (l.text, l.area, juce::Justification::centredLeft, false);
+            }
+        }
+        if (scale == 1.0f) g.drawImageAt (scaleCache, 0, 0);
+        else g.drawImageTransformed (scaleCache, juce::AffineTransform::scale (1.0f / scale));
+    }
+
+    /** Come drawBar, dal basso verso l'alto. */
+    void drawBarV (juce::Graphics& g, juce::Rectangle<float> rf, float level)
+    {
+        const auto r = rf.toNearestInt();
+        const size_t count = (size_t) (r.getHeight() / 4 + 1);
+        if (segColours.size() != count)
+        {
+            segColours.clear();
+            for (size_t k = 0; k < count; ++k)
+            {
+                const float t = juce::jmin (1.0f, (float) (k * 4) / juce::jmax (1.0f, (float) r.getHeight()));
+                auto c = t < 0.75f ? Palette::fireYellow.interpolatedWith (Palette::fireOrange, t / 0.75f)
+                                   : Palette::fireOrange.interpolatedWith (Palette::fireRed, (t - 0.75f) / 0.25f);
+                segColours.push_back ({ c, c.withAlpha (0.08f).overlaidWith (juce::Colours::transparentBlack) });
+            }
+        }
+        const float litY = yFor (juce::Decibels::gainToDecibels (level, -60.0f), rf);
+        const juce::Colour bg (0xff050304);
+        int k = 0;
+        for (int y = r.getBottom(); y > r.getY(); y -= 4, ++k)
+        {
+            const auto& c = segColours[juce::jmin ((size_t) k, count - 1)];
+            g.setColour ((float) y > litY ? c.lit : bg.overlaidWith (c.unlit));
+            const int h = juce::jmin (3, y - r.getY());
+            g.fillRect (r.getX(), y - h, r.getWidth(), h);
+        }
+    }
+
     float barsHeight() const { return juce::jmax (12.0f, (float) getHeight() - 13.0f); }   // il resto e' la scala
     static float xFor (float db, juce::Rectangle<float> r)
     {
@@ -365,10 +491,10 @@ public:
     void resized() override
     {
         auto r = getLocalBounds();
-        power.setBounds (r.removeFromLeft (40));
-        r.removeFromLeft (3);
-        remove.setBounds (r.removeFromRight (22));
-        r.removeFromRight (4);
+        power.setBounds (r.removeFromLeft (34));
+        r.removeFromLeft (2);
+        remove.setBounds (r.removeFromRight (18));
+        r.removeFromRight (2);
         name.setBounds (r);
     }
     juce::TextButton power, remove;
@@ -393,12 +519,8 @@ public:
     void refreshRouting();
     void rebuildFx();
     void applyLock();
-    int getPreferredHeight() const
-    {
-        const int base = rowHeight();
-        if (! track.fxExpanded) return base;
-        return juce::jmax (base, 1 + 4 + 22 + 3 + (int) track.plugins.size() * 24 + 4 + 1);
-    }
+    /** Larghezza di una colonna (traccia o master). */
+    static constexpr int stripWidth = 156;
     void updateMeter()
     {
         const float l = track.peakL.exchange (0.0f);
@@ -429,8 +551,6 @@ private:
     juce::TextButton fxToggle, addFxButton { "+ FX" };
     juce::Rectangle<int> inCaption, outCaption, panCaption;
     bool silenced = false;
-    static constexpr int baseHeight = 54;
-    int rowHeight() const { return track.isMaster ? baseHeight + 12 : baseHeight; }   // master: meter piu' grande
     /** Clic in qualsiasi punto della riga (anche sui controlli): la traccia diventa quella selezionata. */
     struct SelectOnClick : juce::MouseListener
     {
@@ -473,6 +593,7 @@ public:
         setTopLeftPosition (juce::Random::getSystemRandom().nextInt (200) + 120,
                             juce::Random::getSystemRandom().nextInt (150) + 120);
         setVisible (true);
+        DarkTitleBar::apply (*this);
     }
 
     ~PluginWindow() override { clearContentComponent(); }
@@ -633,6 +754,7 @@ public:
         setResizeLimits (w / 3, h / 3, 10000, 10000);
         centreWithSize (w, h);
         setVisible (true);
+        DarkTitleBar::apply (*this);
     }
 
     void closeButtonPressed() override { if (onClose) onClose(); }
@@ -693,6 +815,7 @@ public:
     void openPluginWindow (PluginSlot&, const juce::String& trackName);
     void showLatencyPanel();
     void checkCrashedPlugins();
+    bool logoTextVisible = true;
     int currentXRuns();
     int lastXRunsSeen = 0;
     juce::uint32 lastXRunMs = 0;
