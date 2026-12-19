@@ -85,6 +85,7 @@ namespace PluginProbe
     inline int measureDelay (const Vec& in, const Vec& out, double sr)
     {
         const int maxLag = (int) (0.4 * sr);
+        if (in.size() <= (size_t) maxLag || out.size() < in.size()) return 0;
         const size_t len = jmin ((size_t) (sr * 1.5), in.size() - (size_t) maxLag);
         int best = 0; double bestC = -1e30;
         for (int lag = 0; lag < maxLag; ++lag)

@@ -779,7 +779,8 @@ namespace AuditionFx
                     auto write = [safe = Component::SafePointer<ApoEditor> (this), f]
                     {
                         if (safe == nullptr) return;
-                        if (! f.replaceWithText (safe->p.getConfig()))
+                        // con modifiche non ancora applicate si esporta il testo che si vede nell'editor
+                        if (! f.replaceWithText (safe->userEdited ? safe->text.getText() : safe->p.getConfig()))
                             AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Esporta", "Impossibile scrivere il file:\n" + f.getFullPathName());
                     };
                     if (! f.existsAsFile()) { write(); return; }

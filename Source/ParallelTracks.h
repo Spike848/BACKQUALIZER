@@ -104,7 +104,9 @@ private:
             const auto v = ticket.fetch_add (1, std::memory_order_acq_rel);
             const int index = (int) (v & 0xffffffffu), count = (int) (v >> 32);
             if (index >= count) return;
-            // letto dopo il biglietto: un biglietto vecchio con un blocco nuovo trova il posto gia' occupato o fuori dal blocco
+            // letto dopo il biglietto. Un thread in ritardo con un biglietto del blocco vecchio puo' leggere la generazione
+            // nuova: allora esegue il lavoro con quell'indice del blocco nuovo (corretto: il CAS su claims garantisce
+            // una sola esecuzione per blocco), oppure trova il posto gia' occupato o fuori dal blocco e non fa nulla
             runIfFree (generation.load (std::memory_order_acquire), index);
         }
     }

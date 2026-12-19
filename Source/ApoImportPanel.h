@@ -1,5 +1,5 @@
 #pragma once
-// Sezione "Importa da Equalizer APO": sfoglia le cartelle con i .txt, anteprima curva, importa nelle tracce.
+// Sezione "Importa da Equalizer APO": sfoglia le cartelle con i .txt/.cfg/.peace, anteprima curva, importa nelle tracce.
 
 class ApoImportPanel : public juce::Component,
                        public juce::FileDragAndDropTarget,
@@ -9,7 +9,7 @@ public:
     ApoImportPanel (MainComponent& o, juce::PropertiesFile* p) : owner (o), props (p)
     {
         using namespace juce;
-        title.setText ("Importa set da Equalizer APO (.txt)", dontSendNotification);
+        title.setText ("Importa set da Equalizer APO (.txt, .cfg, .peace)", dontSendNotification);
         title.setFont (FontOptions (18.0f, Font::bold));
         title.setColour (Label::textColourId, Palette::fireYellow);
         addAndMakeVisible (title);
@@ -45,7 +45,7 @@ public:
         addAndMakeVisible (replaceToggle);
 
         setOpaque (true);   // paint() riempie tutto lo sfondo
-        hint.setText ("Suggerimento: puoi anche trascinare i file .txt qui o direttamente su una traccia.", dontSendNotification);
+        hint.setText ("Suggerimento: puoi anche trascinare i file .txt/.cfg/.peace qui (o i .txt/.cfg direttamente su una traccia).", dontSendNotification);
         hint.setColour (Label::textColourId, Palette::textDim);
         addAndMakeVisible (hint);
 
@@ -142,12 +142,12 @@ public:
     // trascina e rilascia
     bool isInterestedInFileDrag (const juce::StringArray& dropped) override
     {
-        for (auto& f : dropped) if (f.endsWithIgnoreCase (".txt") || juce::File (f).isDirectory()) return true;
+        for (auto& f : dropped) if (isApoFile (juce::File (f)) || juce::File (f).isDirectory()) return true;
         return false;
     }
     void filesDropped (const juce::StringArray& dropped, int, int) override
     {
-        // tutti gli elementi: la prima cartella diventa quella attiva, i .txt delle altre e i file si aggiungono
+        // tutti gli elementi: la prima cartella diventa quella attiva, i set delle altre e i file si aggiungono
         bool folderSet = false;
         juce::File last;
         for (auto& f : dropped)
@@ -156,10 +156,10 @@ public:
             if (file.isDirectory())
             {
                 if (! folderSet) { setFolder (file, false); folderSet = true; continue; }
-                for (auto& e : juce::RangedDirectoryIterator (file, false, "*.txt", juce::File::findFiles))
+                for (auto& e : juce::RangedDirectoryIterator (file, false, apoWildcard, juce::File::findFiles))
                     extraFiles.addIfNotAlreadyThere (e.getFile());
             }
-            else if (file.hasFileExtension ("txt")) { extraFiles.addIfNotAlreadyThere (file); last = file; }
+            else if (isApoFile (file)) { extraFiles.addIfNotAlreadyThere (file); last = file; }
         }
         scan();
         if (last != juce::File()) select (last);
@@ -210,7 +210,7 @@ private:
         if (rescan) scan();
     }
 
-    /** Aggiunge i .txt di dir e delle sottocartelle fino a depth livelli (con un tetto al numero di file). */
+    /** Aggiunge i set (.txt/.cfg/.peace) di dir e delle sottocartelle fino a depth livelli (con un tetto al numero di file). */
     void scanDir (const juce::File& dir, int depth)
     {
         for (auto& e : juce::RangedDirectoryIterator (dir, false, "*", juce::File::findFilesAndDirectories))
@@ -218,7 +218,7 @@ private:
             if (files.size() >= maxScanFiles) return;
             const auto f = e.getFile();
             if (e.isDirectory()) { if (depth > 0 && ! e.isHidden()) scanDir (f, depth - 1); }
-            else if (f.hasFileExtension ("txt")) files.add (f);
+            else if (isApoFile (f)) files.add (f);
         }
     }
 
@@ -234,6 +234,18 @@ private:
         files.sort (sorter);
         folderLabel.setText ("Cartella: " + folder.getFullPathName() + "   (" + juce::String (files.size()) + " file)", juce::dontSendNotification);
         list.updateContent();
+        // la ListBox ricorda l'indice, non il file: si riseleziona il file corrente (per percorso) o si azzera tutto
+        const int keep = current != juce::File() ? files.indexOf (current) : -1;
+        if (keep >= 0) list.selectRow (keep);
+        else
+        {
+            list.deselectAllRows();
+            current = juce::File();
+            program.reset();
+            preview.setText ({}, false);
+            info.setText ({}, juce::dontSendNotification);
+            repaint();
+        }
         list.repaint();
     }
 
@@ -252,7 +264,7 @@ private:
 
     void addFiles()
     {
-        chooser = std::make_unique<juce::FileChooser> ("Aggiungi file di Equalizer APO", folder, "*.txt");
+        chooser = std::make_unique<juce::FileChooser> ("Aggiungi file di Equalizer APO", folder, apoWildcard);
         chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectMultipleItems,
                               [this] (const juce::FileChooser& fc)
         {
@@ -266,6 +278,11 @@ private:
     {
         const int ti = trackBox.getSelectedId() - 1;
         if (! current.existsAsFile() || ! juce::isPositiveAndBelow (ti, (int) tracks.size())) return;
+        if (current.getSize() > maxPreviewBytes)   // non e' un set di Equalizer APO (pochi KB): non si importa
+        {
+            info.setText ("File troppo grande (" + juce::File::descriptionOfSizeInBytes (current.getSize()) + "): non e' un set di Equalizer APO, non importato", juce::dontSendNotification);
+            return;
+        }
         auto* t = tracks[(size_t) ti];
         // la traccia puo' essere stata eliminata: si controlla il puntatore prima di usarlo
         if (t != &owner.getEngine().getMaster() && ! owner.trackExists (t)) { refreshTracks(); info.setText ("La traccia scelta non esiste piu': scegline un'altra", juce::dontSendNotification); return; }
@@ -281,6 +298,8 @@ private:
     };
 
     static constexpr juce::int64 maxPreviewBytes = 1024 * 1024;
+    static constexpr const char* apoWildcard = "*.txt;*.cfg;*.peace";   // come l'editor dell'Equalizer APO
+    static bool isApoFile (const juce::File& f) { return f.hasFileExtension ("txt;cfg;peace"); }
     static constexpr int maxScanDepth = 3, maxScanFiles = 5000;
 
     struct FileSorter { static int compareElements (const juce::File& a, const juce::File& b) { return a.getFullPathName().compareNatural (b.getFullPathName()); } };

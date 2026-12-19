@@ -67,7 +67,7 @@ namespace AuditionFx
 
         void prepareToPlay (double sr, int) override
         {
-            sampleRate = sr; hp.reset(); lastFreq = -1.0f; corr = 0.0;
+            sampleRate = sr; hp.reset(); lastFreq = -1.0f; corr = 0.0; lastMono = bassMono->get();
             curW = width->get() * 0.01f; curG = (float) fromDb (outGain->get());
         }
 
@@ -88,6 +88,8 @@ namespace AuditionFx
                 hp.c = Biquad::pass2 (sampleRate, lastFreq, 0.7071, true);
             }
             const bool mono = bassMono->get();
+            if (mono && ! lastMono) hp.reset();   // riacceso: il filtro riparte pulito (stato fermo da quando era spento)
+            lastMono = mono;
             // larghezza e guadagno sfumati lungo il blocco: niente scalini quando si muovono i controlli
             const float dw = n > 0 ? (w - curW) / (float) n : 0.0f, dg = n > 0 ? (g - curG) / (float) n : 0.0f;
             auto* L = b.getWritePointer (0);
@@ -123,6 +125,7 @@ namespace AuditionFx
         double sampleRate = 48000.0, corr = 0.0;
         StereoBiquad hp;
         float lastFreq = -1.0f, curW = 1.3f, curG = 1.0f;
+        bool lastMono = true;
     };
 
     //==============================================================================
@@ -330,7 +333,7 @@ namespace AuditionFx
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
-            updateFilters();
+            updateFilters (b.getNumSamples());
             const bool intelligent = detect->getIndex() == 0, band = mode->getIndex() == 0, solo = listen->get();
             const double maxRed = range->get(), thr = threshold->get(), relThr = relThresholdFor (sens->get());
             const double cE = coef (1.5, sampleRate);                  // energie: circa 1,5 ms
@@ -424,12 +427,17 @@ namespace AuditionFx
             return x * x / (2.0 * knee);
         }
 
-        void updateFilters()
+        /** Ricalcola FIR e rilevatore se cambiano le frequenze; mentre si muovono al massimo ogni ~20 ms
+            (a parametri fermi il risultato finale e' lo stesso: l'ultimo valore viene sempre applicato). */
+        void updateFilters (int numSamples)
         {
             const double nyq = sampleRate * 0.5;
             const float f1 = (float) jmin ((double) freq->get(), nyq * 0.8);
             const float f2 = (float) jmax ((double) f1 * 1.15, jmin ((double) freqHi->get(), nyq * 0.98));
+            samplesSinceFir = jmin (samplesSinceFir + numSamples, 1 << 30);
             if (f1 == lastF1 && f2 == lastF2) return;
+            if (lastF1 >= 0.0f && samplesSinceFir < roundToInt (0.02 * sampleRate)) return;
+            samplesSinceFir = 0;
             lastF1 = f1; lastF2 = f2;
             // passa-banda f1..f2 (oltre ~0,95 di Nyquist diventa un passa-alto) a finestra di Blackman
             const bool toTop = f2 >= nyq * 0.95;
@@ -454,5 +462,6 @@ namespace AuditionFx
         std::vector<float> h, hist[2];
         StereoBiquad detBand, detBand2, detLow, detLow2;
         float lastF1 = -1.0f, lastF2 = -1.0f;
+        int samplesSinceFir = 0;   // campioni dall'ultimo ricalcolo della FIR
     };
 }

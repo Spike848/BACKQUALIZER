@@ -1,7 +1,7 @@
 #pragma once
 // Compressore di banda: comprime solo una banda (passa-alto + passa-basso Linkwitz-Riley 24 dB/ottava) con un EQ
 // dinamico a fase minima: a riposo il segnale passa intatto, la fase cambia solo mentre comprime e la latenza e'
-// soltanto il look-ahead scelto (1 ms = 48 campioni). Curve di guadagno, tempi di attacco/rilascio e forma del
+// il look-ahead scelto + 1 ms (con 1 ms: 2 ms = 96 campioni a 48 kHz; look-ahead 0 = nessuna latenza). Curve di guadagno, tempi di attacco/rilascio e forma del
 // filtro sono ricavati dalle misure di un compressore multibanda commerciale in modo "fase dinamica", cosi' con le
 // stesse impostazioni il risultato e' lo stesso. Incluso da AuditionEffects.h.
 #include "DynamicBandCurves.h"
@@ -53,6 +53,8 @@ namespace AuditionFx
         {
             using namespace DynBandCurves;
             const double s = 1.0 - 1.0 / jmax (1.0, ratioV);
+            // il parametro va fino a 48 dB ma le curve misurate arrivano a 30: oltre si usa la curva a 30 dB
+            // (range del parametro lasciato com'e' per non rompere sessioni salvate e automazioni)
             int ki; double kf; axisPos (kneeAxis, numKnee, jlimit (0.0, 30.0, kneeDb), ki, kf);
             const double rg = jlimit (0.0, 30.0, rangeDb);
             int ri; double rf; axisPos (rangeAxis, numRange, jmax ((double) rangeAxis[0], rg), ri, rf);
@@ -112,7 +114,7 @@ namespace AuditionFx
                 sc[2].c = sc[3].c = Biquad::pass2 (sampleRate, jmin (fHi, ny), q, false);
             }
             const double maxGr = range->get();
-            ensureTable (fLo, fHi, maxGr);
+            ensureTable (fLo, fHi, maxGr, n);
 
             float curve[DynBandCurves::numPoints];
             buildCurve (knee->get(), maxGr, ratio->get(), curve);
@@ -227,9 +229,12 @@ namespace AuditionFx
                     if (std::abs (den) < 1.0e-300) den = C (1.0e-12, 1.0e-12);
                     const C d = f (roots[k]) / den;
                     roots[k] -= d;
-                    change = jmax (change, std::abs (d));
+                    // criterio relativo: con bande larghe le radici arrivano a ~1000 e un errore assoluto di 1e-14
+                    // e' sotto la precisione del double (non convergeva mai: sempre 200 iterazioni); per radici
+                    // di modulo <= 1 resta identico a prima
+                    change = jmax (change, std::abs (d) / jmax (1.0, std::abs (roots[k])));
                 }
-                if (change < 1.0e-14) break;
+                if (change < 1.0e-14) break;   // relativo al modulo della radice (vedi sopra)
             }
             // s = -sqrt(u): radici nel semipiano sinistro; coppie (0,1) col passa-alto, (2,3) col passa-basso
             C s[4];
@@ -290,6 +295,7 @@ namespace AuditionFx
         std::vector<Entry> table;
         double builtLo = -1.0, builtHi = -1.0;
         int builtUpTo = -1;
+        int samplesSinceBuild = 0;   // campioni dall'ultima ricostruzione per cambio degli incroci
         std::complex<double> contRoots[4];
 
         LatencyFollower latency { *this, [this] { return lookaheadSamples(); }, 0 };
@@ -300,8 +306,6 @@ namespace AuditionFx
             const double l = lookahead->get();
             return l > 0.0 ? roundToInt ((l + 1.0) * 0.001 * sampleRate) : 0;
         }
-
-        static int prevIdx (int i, int cap) { return i == 0 ? cap - 1 : i - 1; }
 
         template <size_t N>
         static double interpLog (const double (&t)[N], double pct)
@@ -348,20 +352,23 @@ namespace AuditionFx
         }
 
         /** Tabella dei coefficienti da 0 al range richiesto (passi di 0,05 dB), ricostruita se cambiano gli incroci.
-            Si estende solo quando serve: con 6 dB di range sono ~120 fattorizzazioni (qualche decina di microsecondi). */
-        void ensureTable (double fLo, double fHi, double maxGr)
+            Si estende solo quando serve: con 6 dB di range sono ~120 fattorizzazioni (qualche decina di microsecondi).
+            Mentre gli incroci si muovono (manopola/automazione) la ricostruzione avviene al massimo ogni ~20 ms;
+            a incroci fermi la tabella finale e' identica (si riparte sempre dalle radici di partenza). */
+        void ensureTable (double fLo, double fHi, double maxGr, int numSamples)
         {
             if (table.empty()) return;
             const int need = jlimit (1, maxEntries, (int) std::ceil (maxGr / grStep) + 1);
-            if (fLo != builtLo || fHi != builtHi)
+            samplesSinceBuild = jmin (samplesSinceBuild + numSamples, 1 << 30);
+            if ((fLo != builtLo || fHi != builtHi) && (builtUpTo < 0 || samplesSinceBuild >= roundToInt (0.02 * sampleRate)))
             {
-                builtLo = fLo; builtHi = fHi; builtUpTo = -1;
+                builtLo = fLo; builtHi = fHi; builtUpTo = -1; samplesSinceBuild = 0;
                 startRoots (sampleRate, fLo, fHi, contRoots);
             }
             while (builtUpTo < need)
             {
                 ++builtUpTo;
-                sectionsFor (sampleRate, fLo, fHi, builtUpTo * grStep, contRoots, table[(size_t) builtUpTo].a, table[(size_t) builtUpTo].b);
+                sectionsFor (sampleRate, builtLo, builtHi, builtUpTo * grStep, contRoots, table[(size_t) builtUpTo].a, table[(size_t) builtUpTo].b);
             }
         }
 

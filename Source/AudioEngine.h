@@ -21,7 +21,7 @@ struct PluginSlot
     juce::PluginDescription description;
     std::atomic<bool> bypassed { false };
     int numIns = 2, numOuts = 2, numChannels = 2;
-    bool soundsWithoutInput = false;   // strumento o plugin MIDI: suona anche senza ingresso (calcolato una volta)
+    bool soundsWithoutInput = false;   // strumento, plugin senza ingresso audio o generatore MIDI: suona anche senza ingresso (calcolato una volta)
 
     // tempo di calcolo: frazione media del tempo disponibile per blocco (0.1 = 10%), scritto dal thread audio
     std::atomic<float> cpuLoad { 0.0f }, cpuPeak { 0.0f };
@@ -34,14 +34,8 @@ struct PluginSlot
     bool crashReported = false;   // solo message thread
     juce::MemoryBlock lastGoodState;
 
-    /** Stato del plugin da salvare (message thread). */
-    void getState (juce::MemoryBlock& mb)
-    {
-        if (instance == nullptr) return;
-        if (crashed.load()) { mb = lastGoodState; return; }
-        instance->getStateInformation (mb);
-        lastGoodState = mb;
-    }
+    /** Stato del plugin da salvare (message thread). Protetto: se il plugin va in crash si usa l'ultimo stato buono. */
+    void getState (juce::MemoryBlock& mb);   // definita dopo PluginGuard
 
     /** releaseResources, ma non su un plugin andato in crash. */
     void release()
@@ -96,6 +90,19 @@ namespace PluginGuard
         __try { p->setStateInformation (data, size); }
         __except (filter (_exception_code())) { *failed = true; recover (_exception_code()); }
     }
+
+    static void callGetState (juce::AudioProcessor* p, juce::MemoryBlock* mb, bool* failed) noexcept
+    {
+        __try { p->getStateInformation (*mb); }
+        __except (filter (_exception_code())) { *failed = true; recover (_exception_code()); }
+    }
+
+    /** Chiamata generica protetta: fn (ctx) contiene le chiamate al plugin (qui non ci possono essere oggetti C++). */
+    static void callGuarded (void (*fn) (void*), void* ctx, bool* failed) noexcept
+    {
+        __try { fn (ctx); }
+        __except (filter (_exception_code())) { *failed = true; recover (_exception_code()); }
+    }
    #else
     static void callProcess (juce::AudioProcessor* p, juce::AudioBuffer<float>* b, juce::MidiBuffer* m, bool* failed) noexcept
     {
@@ -111,7 +118,40 @@ namespace PluginGuard
     {
         try { p->setStateInformation (data, size); } catch (...) { *failed = true; }
     }
+
+    static void callGetState (juce::AudioProcessor* p, juce::MemoryBlock* mb, bool* failed) noexcept
+    {
+        try { p->getStateInformation (*mb); } catch (...) { *failed = true; }
+    }
+
+    static void callGuarded (void (*fn) (void*), void* ctx, bool* failed) noexcept
+    {
+        try { fn (ctx); } catch (...) { *failed = true; }
+    }
    #endif
+}
+
+/** Massimo atomico: il thread audio alza il valore, l'interfaccia lo legge e azzera con exchange (nessun aggiornamento perso). */
+inline void atomicMax (std::atomic<float>& a, float v) noexcept
+{
+    auto cur = a.load (std::memory_order_relaxed);
+    while (v > cur && ! a.compare_exchange_weak (cur, v, std::memory_order_relaxed)) {}
+}
+
+inline void PluginSlot::getState (juce::MemoryBlock& mb)
+{
+    if (instance == nullptr) return;
+    if (crashed.load()) { mb = lastGoodState; return; }
+    bool failed = false;
+    PluginGuard::callGetState (instance.get(), &mb, &failed);
+    if (failed)
+    {
+        // il plugin si e' bloccato salvando: escluso dall'audio, si salva l'ultimo stato buono
+        crashed = true;
+        mb = lastGoodState;
+        return;
+    }
+    lastGoodState = mb;
 }
 
 //==============================================================================
@@ -180,7 +220,8 @@ public:
         }
     }
 
-    bool isOpen() const noexcept { return device != nullptr; }
+    /** Aperto e ancora in funzione (un dispositivo scollegato smette di suonare e va riaperto). */
+    bool isOpen() const { return device != nullptr && device->isPlaying(); }
 
     /** Azzera il FIFO e fissa il riempimento obiettivo (chiamata da open, o dall'autotest senza dispositivo). */
     void configure (double sampleRate, int mainBlock, int devBlock)
@@ -753,7 +794,8 @@ public:
 
     //==============================================================================
     PluginSlot* addPlugin (Track& track, const juce::PluginDescription& desc, juce::String& error,
-                           const juce::MemoryBlock* state = nullptr, bool bypassed = false, int insertIndex = -1)
+                           const juce::MemoryBlock* state = nullptr, bool bypassed = false, int insertIndex = -1,
+                           const std::function<void (juce::AudioPluginInstance&, bool& crashed)>& beforeInsert = {})
     {
         std::unique_ptr<juce::AudioPluginInstance> instance = AuditionFx::create (desc);
         if (instance == nullptr)
@@ -771,6 +813,10 @@ public:
         PluginGuard::callPrepare (instance.get(), sampleRate, blockSize, &failed);
         if (! failed && hasState)
             PluginGuard::callSetState (instance.get(), state->getData(), (int) state->getSize(), &failed);
+        // impostazioni extra (es. preset Audition) applicate prima che l'audio veda il plugin;
+        // beforeInsert mette crashed = true se il plugin si blocca (le sue chiamate devono passare da PluginGuard)
+        if (! failed && beforeInsert)
+            beforeInsert (*instance, failed);
         if (failed)
         {
             (void) instance.release();   // distruggerlo potrebbe bloccare o mandare in crash il programma
@@ -906,7 +952,7 @@ public:
                 const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - start);
                 const double avail = n / juce::jmax (1.0, e.sampleRate);
                 const float ratio = (float) (used / avail);
-                if (ratio > e.worstBlockLoad.load()) e.worstBlockLoad = ratio;
+                atomicMax (e.worstBlockLoad, ratio);
                 if (ratio > 0.95f) { e.overloads.fetch_add (1); e.lastOverloadMs = juce::Time::getMillisecondCounter(); }
             }
         } overloadCheck { *this, callbackStart, numSamples };
@@ -1095,7 +1141,7 @@ private:
             t.routeThisBlock = true;
     }
 
-    /** Strumenti o plugin MIDI suonano anche senza ingresso: quelle tracce non vanno mai in pausa. */
+    /** Strumenti e plugin senza ingresso audio suonano anche senza ingresso: quelle tracce non vanno mai in pausa. */
     static bool hasInstrument (const Track& t)
     {
         for (auto& s : t.plugins)
@@ -1193,6 +1239,8 @@ public:
 
     /** Blocchi in cui l'ingresso del master conteneva valori non validi (NaN/infinito): azzerati. */
     std::atomic<int> masterNonFiniteCount { 0 };
+    /** Blocchi di tracce con uscita diretta (non sul master) che contenevano valori non validi: azzerati. */
+    std::atomic<int> outputNonFiniteCount { 0 };
 
 private:
     void processChunk (const float* const* in, int numIn, float* const* out, int numOut, int n)
@@ -1219,8 +1267,18 @@ private:
         processAllTracks (n);
 
         for (auto& tp : tracks)
-            if (tp->routeThisBlock)
-                routeOutput (*tp, tp->buffer, out, numOut, n);
+        {
+            if (! tp->routeThisBlock) continue;
+            // uscita diretta alla scheda (o dispositivo aggiuntivo): stesso controllo del master,
+            // un NaN/infinito dall'ingresso non deve arrivare alla scheda
+            if (tp->outKind != Track::OutMaster && ! allFinite (tp->buffer, 2, n))
+            {
+                tp->buffer.clear (0, 0, n);
+                tp->buffer.clear (1, 0, n);
+                outputNonFiniteCount.fetch_add (1, std::memory_order_relaxed);
+            }
+            routeOutput (*tp, tp->buffer, out, numOut, n);
+        }
 
         // un valore non valido arrivato fin qui (es. dall'ingresso) rovinerebbe i plugin del master: si azzera
         if (! allFinite (mb, 2, n))
@@ -1248,8 +1306,9 @@ private:
                     mb.addSample (1, i, v);
                 }
             }
-            testSamplesRemaining = juce::jmax (0, remaining - n);
-            if (testSamplesRemaining.load() == 0) testPosition = 0;
+            // se l'interfaccia ha riavviato il test nel frattempo, il nuovo valore resta
+            const int next = juce::jmax (0, remaining - n);
+            if (testSamplesRemaining.compare_exchange_strong (remaining, next) && next == 0) testPosition = 0;
         }
 
         {
@@ -1263,8 +1322,8 @@ private:
             }
             if (! std::isfinite (d)) d = 0.0f;
             if (! std::isfinite (p)) p = 0.0f;
-            if (d > lrMaxDiff.load()) lrMaxDiff = d;
-            if (p > lrPeak.load())    lrPeak = p;
+            atomicMax (lrMaxDiff, d);
+            atomicMax (lrPeak, p);
         }
 
         routeOutput (*master, mb, out, numOut, n);
@@ -1360,6 +1419,9 @@ private:
         const double blockSeconds = n / juce::jmax (1.0, sampleRate);
         // media del carico con costante di tempo ~0,3 s, qualunque sia la durata del blocco
         const float cpuAlpha = (float) juce::jmin (1.0, blockSeconds / 0.3);
+        // MIDI azzerato una volta per catena: l'uscita MIDI di un plugin arriva ai successivi
+        // (clear non libera memoria: lo spazio riservato in prepareTrack resta)
+        midi.clear();
         for (auto& s : chain)
         {
             if (s->bypassed.load() || s->instance == nullptr || s->crashed.load())
@@ -1384,7 +1446,6 @@ private:
             }
 
             juce::AudioBuffer<float> view (b.getArrayOfWritePointers(), nch, n);
-            midi.clear();
 
             const auto t0 = juce::Time::getHighResolutionTicks();
             bool failed = false;
@@ -1394,11 +1455,12 @@ private:
                 // il plugin si e' bloccato: lo si esclude e si toglie l'audio eventualmente sporco
                 s->crashed = true;
                 for (int c = 0; c < nch; ++c) b.clear (c, 0, n);
+                midi.clear();
                 continue;
             }
             const float load = (float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) / blockSeconds);
             s->cpuLoad = s->cpuLoad.load() + cpuAlpha * (load - s->cpuLoad.load());
-            if (load > s->cpuPeak.load()) s->cpuPeak = load;
+            atomicMax (s->cpuPeak, load);
 
             // NaN/infinito: un plugin instabile renderebbe muta (o assordante) tutta la catena
             if (! allFinite (b, nch, n))
@@ -1449,12 +1511,13 @@ private:
         // i meter ricevono solo valori finiti (un NaN resterebbe nel picco e nell'energia)
         const float mL = finiteOrZero (b.getMagnitude (0, 0, n));
         const float mR = finiteOrZero (b.getMagnitude (1, 0, n));
-        if (mL > t.peakL.load()) t.peakL = mL;
-        if (mR > t.peakR.load()) t.peakR = mR;
+        atomicMax (t.peakL, mL);
+        atomicMax (t.peakR, mR);
         const float rL = finiteOrZero (b.getRMSLevel (0, 0, n)), rR = finiteOrZero (b.getRMSLevel (1, 0, n));
-        t.energyL = t.energyL.load() + rL * rL * (float) n;
-        t.energyR = t.energyR.load() + rR * rR * (float) n;
-        t.energySamples = t.energySamples.load() + n;
+        // fetch_add: l'interfaccia azzera con exchange nello stesso momento senza perdere blocchi
+        t.energyL.fetch_add (rL * rL * (float) n, std::memory_order_relaxed);
+        t.energyR.fetch_add (rR * rR * (float) n, std::memory_order_relaxed);
+        t.energySamples.fetch_add (n, std::memory_order_relaxed);
     }
 
     void prepareTrack (Track& t) const
@@ -1501,7 +1564,9 @@ private:
         s.numIns  = p.getTotalNumInputChannels();
         s.numOuts = p.getTotalNumOutputChannels();
         s.numChannels = juce::jmax (s.numIns, s.numOuts);
-        s.soundsWithoutInput = s.description.isInstrument || p.acceptsMidi() || p.producesMidi();
+        // non acceptsMidi(): molti effetti VST3 hanno un ingresso eventi ma senza audio in ingresso tacciono
+        // (devono poter andare in pausa). Strumenti, plugin senza ingresso audio e generatori MIDI restano svegli.
+        s.soundsWithoutInput = s.description.isInstrument || s.numIns == 0 || p.producesMidi();
     }
 
     /** Message thread (o sotto il lock): rate/blocco + prepareToPlay protetto, poi canali aggiornati.
@@ -1555,6 +1620,8 @@ private:
     void applyTrackXml (Track& t, const juce::XmlElement& e, const DescriptionResolver& resolve, juce::StringArray& errors)
     {
         t.name = e.getStringAttribute ("name", t.name);
+        if (e.hasAttribute ("colour"))   // salvato da trackToXml; senza, resta il colore predefinito
+            t.colour = juce::Colour::fromString (e.getStringAttribute ("colour"));
         t.inRoute  = { e.getStringAttribute ("inDev"), e.getIntAttribute ("input", -1), e.getBoolAttribute ("stereo", false) };
         t.outRoute = { e.getStringAttribute ("outDev", t.isMaster ? "" : "@master"), e.getIntAttribute ("outCh", 0), e.getBoolAttribute ("outStereo", true) };
         t.monoToStereo = e.getBoolAttribute ("mono", false);

@@ -196,7 +196,7 @@ public:
     juce::Font getComboBoxFont (juce::ComboBox& b) override { return juce::Font (juce::FontOptions (juce::jmin (15.0f, (float) b.getHeight() * 0.62f))); }
     juce::Font getLabelFont (juce::Label& l) override { return l.getFont(); }
 
-    juce::TextLayout layoutTooltipText (const juce::String& text, juce::Colour colour) noexcept
+    juce::TextLayout layoutTooltipText (const juce::String& text, juce::Colour colour)   // alloca: niente noexcept
     {
         juce::AttributedString s;
         s.setJustification (juce::Justification::centredLeft);

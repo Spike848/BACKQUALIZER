@@ -51,7 +51,8 @@ namespace PresetIO
         return out;
     }
 
-    inline bool fromAuditionChunk (AudioPluginInstance& p, const MemoryBlock& data)
+    /** Applica un chunk Audition. Le chiamate al plugin sono protette: se va in crash, *crashed = true e ritorna false. */
+    inline bool fromAuditionChunk (AudioPluginInstance& p, const MemoryBlock& data, bool* crashed = nullptr)
     {
         if (data.getSize() == 0) return false;
 
@@ -81,14 +82,24 @@ namespace PresetIO
             }
             MemoryBlock juceState;
             AudioProcessor::copyXmlToBinary (state, juceState);
-            p.setStateInformation (juceState.getData(), (int) juceState.getSize());
-            return true;
+            bool failed = false;
+            PluginGuard::callSetState (&p, juceState.getData(), (int) juceState.getSize(), &failed);
+            if (failed && crashed != nullptr) *crashed = true;
+            return ! failed;
         }
 
         if (auto* vst = p.getVSTClient())
         {
-            Span<const std::byte> span { static_cast<const std::byte*> (data.getData()), data.getSize() };
-            return vst->setChunkData (span, false) || vst->setChunkData (span, true);
+            struct ChunkCall { AudioPluginExtensions::VSTClient* vst; Span<const std::byte> span; bool ok; };
+            ChunkCall call { vst, { static_cast<const std::byte*> (data.getData()), data.getSize() }, false };
+            bool failed = false;
+            PluginGuard::callGuarded ([] (void* ctx)
+            {
+                auto& c = *static_cast<ChunkCall*> (ctx);
+                c.ok = c.vst->setChunkData (c.span, false) || c.vst->setChunkData (c.span, true);
+            }, &call, &failed);
+            if (failed && crashed != nullptr) *crashed = true;
+            return ! failed && call.ok;
         }
         return false;
     }
@@ -191,9 +202,14 @@ namespace PresetIO
                     {
                         const auto pn = p->getStringAttribute ("name");
                         const auto v = p->getDoubleAttribute ("parameterValue");
-                        if (id == "trackFader" && pn == "volume") at.gainDb = (float) Decibels::gainToDecibels (v, -60.0);
+                        if (id == "trackFader" && pn == "volume")
+                        {
+                            // limitato al range del fader (-60..+12 dB) come applyTrackXml
+                            const auto g = (float) Decibels::gainToDecibels (v, -60.0);
+                            at.gainDb = std::isfinite (g) ? jlimit (-60.0f, 12.0f, g) : 0.0f;
+                        }
                         if (id == "trackMute"  && pn == "mute")   at.mute = v > 0.5;
-                        if (id == "trackPan"   && pn == "Panning") at.pan = (float) jlimit (-1.0, 1.0, v / 100.0);
+                        if (id == "trackPan"   && pn == "Panning") at.pan = std::isfinite (v) ? (float) jlimit (-1.0, 1.0, v / 100.0) : 0.0f;
                     }
                 }
             }
@@ -237,16 +253,22 @@ namespace PresetIO
             auto desc = findPluginForAudition (s.componentID, s.name, known);
             if (! desc) { warnings.add (s.name + ": plugin non trovato (scansiona i plugin)"); continue; }
 
-            String err;
-            auto* slot = engine.addPlugin (track, *desc, err, nullptr, ! s.powered);
-            if (slot == nullptr) { warnings.add (s.name + ": " + err); continue; }
-            if (auto* fx = dynamic_cast<AuditionFx::EffectBase*> (slot->instance.get()))
+            // impostazioni applicate all'istanza prima che addPlugin la pubblichi all'audio
+            // (niente blocchi suonati con le impostazioni predefinite)
+            String err, warning;
+            auto apply = [&s, &warning] (AudioPluginInstance& inst, bool& crashed)
             {
-                if (s.xml != nullptr && ! fx->readAudition (*s.xml))
-                    warnings.add (s.name + ": impostazioni non lette");
-            }
-            else if (s.chunk.getSize() > 0 && ! fromAuditionChunk (*slot->instance, s.chunk))
-                warnings.add (s.name + ": preset non applicato");
+                if (auto* fx = dynamic_cast<AuditionFx::EffectBase*> (&inst))
+                {
+                    if (s.xml != nullptr && ! fx->readAudition (*s.xml))
+                        warning = s.name + ": impostazioni non lette";
+                }
+                else if (s.chunk.getSize() > 0 && ! fromAuditionChunk (inst, s.chunk, &crashed))
+                    warning = s.name + ": preset non applicato";
+            };
+            auto* slot = engine.addPlugin (track, *desc, err, nullptr, ! s.powered, -1, apply);
+            if (slot == nullptr) { warnings.add (s.name + ": " + err); continue; }
+            if (warning.isNotEmpty()) warnings.add (warning);
         }
         return warnings;
     }
@@ -457,8 +479,9 @@ namespace PresetIO
         }
         if (isVST3 (p))
         {
-            auto x = AudioProcessor::getXmlFromBinary (data.getData(), (int) data.getSize());
-            return x != nullptr && x->hasTagName ("VST3PluginState");   // il class ID non e' nello stato: si controlla il formato
+            // lo stato VST3 di JUCE (VST3PluginState) non contiene il class ID: il plugin non si puo' verificare
+            // e un preset di un altro VST3 verrebbe dato al plugin sbagliato. Rifiutato.
+            return false;
         }
         if (isVST2 (p))
         {
@@ -507,10 +530,22 @@ namespace PresetIO
         return data.getSize() > 0 && target.replaceWithData (data.getData(), data.getSize());
     }
 
-    /** Carica un preset (.vstpreset, .fxp/.fxb, .bmpreset). In caso di errore, se error non e' nullo, spiega il motivo. */
-    inline bool loadPluginPreset (AudioPluginInstance& p, const File& f, String* error = nullptr)
+    /** Carica un preset (.vstpreset, .fxp/.fxb, .bmpreset). In caso di errore, se error non e' nullo, spiega il motivo.
+        Le chiamate al plugin sono protette: se va in crash e slot non e' nullo, lo slot viene escluso (crashed). */
+    inline bool loadPluginPreset (AudioPluginInstance& p, const File& f, String* error = nullptr, PluginSlot* slot = nullptr)
     {
         auto fail = [error] (const String& why) { if (error != nullptr) *error = why; return false; };
+        auto crashedFail = [&fail, slot]
+        {
+            if (slot != nullptr) slot->crashed = true;
+            return fail ("il plugin si e' bloccato caricando il preset");
+        };
+        auto setState = [&p] (const void* d, int size)
+        {
+            bool failed = false;
+            PluginGuard::callSetState (&p, d, size, &failed);
+            return ! failed;
+        };
         MemoryBlock data;
         if (! f.loadFileAsData (data) || data.getSize() == 0) return fail ("file vuoto o non leggibile");
         const auto ext = f.getFileExtension().toLowerCase();
@@ -518,13 +553,31 @@ namespace PresetIO
         {
             auto* v3 = p.getVST3Client();
             if (v3 == nullptr) return fail ("i .vstpreset valgono solo per i plugin VST3");
-            return v3->setPreset (data) || fail ("preset non accettato dal plugin");
+            struct PresetCall { AudioPluginExtensions::VST3Client* v3; const MemoryBlock* data; bool ok; };
+            PresetCall call { v3, &data, false };
+            bool failed = false;
+            PluginGuard::callGuarded ([] (void* ctx)
+            {
+                auto& c = *static_cast<PresetCall*> (ctx);
+                c.ok = c.v3->setPreset (*c.data);
+            }, &call, &failed);
+            if (failed) return crashedFail();
+            return call.ok || fail ("preset non accettato dal plugin");
         }
         if (ext == ".fxp" || ext == ".fxb")
         {
             auto* v2 = p.getVSTClient();
             if (v2 == nullptr) return fail ("i .fxp/.fxb valgono solo per i plugin VST2");
-            return v2->loadFromFXBFile ({ static_cast<const std::byte*> (data.getData()), data.getSize() }) || fail ("preset non accettato dal plugin");
+            struct FxbCall { AudioPluginExtensions::VSTClient* v2; Span<const std::byte> span; bool ok; };
+            FxbCall call { v2, { static_cast<const std::byte*> (data.getData()), data.getSize() }, false };
+            bool failed = false;
+            PluginGuard::callGuarded ([] (void* ctx)
+            {
+                auto& c = *static_cast<FxbCall*> (ctx);
+                c.ok = c.v2->loadFromFXBFile (c.span);
+            }, &call, &failed);
+            if (failed) return crashedFail();
+            return call.ok || fail ("preset non accettato dal plugin");
         }
         if (ext != ".bmpreset")
             return fail ("formato non riconosciuto (usa .bmpreset, .vstpreset o .fxp)");
@@ -534,7 +587,8 @@ namespace PresetIO
             MemoryInputStream is (data, false);
             is.skipNextBytes (8);
             const int version = is.readInt();
-            if (version < 1 || version > bmpresetVersion) return fail ("preset creato da una versione piu' recente");
+            if (version < 1) return fail ("preset danneggiato");
+            if (version > bmpresetVersion) return fail ("preset creato da una versione piu' recente");
             const auto id = is.readString();
             const auto name = is.readString();
             const int64 size = is.readInt64();
@@ -542,14 +596,14 @@ namespace PresetIO
                 return fail ("il preset e' di un altro plugin (" + name + ")");
             if (size <= 0 || size > is.getNumBytesRemaining() || size > (int64) std::numeric_limits<int>::max()) return fail ("preset danneggiato");
             const auto offset = (size_t) is.getPosition();
-            p.setStateInformation (static_cast<const char*> (data.getData()) + offset, (int) size);
-            return true;
+            return setState (static_cast<const char*> (data.getData()) + offset, (int) size) || crashedFail();
         }
 
         // .bmpreset vecchio (solo stato): caricato solo se appartiene a questo plugin
+        if (isVST3 (p) && dynamic_cast<AuditionFx::EffectBase*> (&p) == nullptr)
+            return fail ("preset vecchio di un plugin VST3: non si puo' verificare di quale plugin sia (risalvalo)");
         if (! legacyStateMatches (p, data))
             return fail ("preset vecchio non compatibile con questo plugin");
-        p.setStateInformation (data.getData(), (int) data.getSize());
-        return true;
+        return setState (data.getData(), (int) data.getSize()) || crashedFail();
     }
 }

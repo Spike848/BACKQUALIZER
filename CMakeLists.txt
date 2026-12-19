@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(Backqualizer VERSION 1.0.1 LANGUAGES C CXX)
+project(Backqualizer VERSION 1.0.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -54,8 +54,7 @@ target_compile_definitions(Backqualizer PRIVATE
     JUCE_USE_CAMERA=0
     JUCE_USE_CDBURNER=0
     JUCE_USE_CDREADER=0
-    JUCE_DISABLE_CAUTIOUS_PARAMETER_ID_CHECKING=1
-    JUCE_VST3_HOST_CROSS_PLATFORM_UID=1)
+    JUCE_DISABLE_CAUTIOUS_PARAMETER_ID_CHECKING=1)
 
 # Build di sviluppo: -DBQ_DEV=ON salta la LTO (link molto piu' veloce, exe un po' piu' lento).
 # Usare una cartella di build separata, es.:  cmake -B build-dev -DBQ_DEV=ON

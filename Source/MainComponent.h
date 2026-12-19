@@ -11,6 +11,15 @@
 
 class MainComponent;
 
+/** Descrizione dell'effetto integrato di quel tipo: cercato per tipo, non per posizione nell'elenco. */
+inline juce::PluginDescription builtinFxDescription (AuditionFx::Kind kind)
+{
+    for (auto& i : AuditionFx::infos())
+        if (i.kind == kind) return AuditionFx::describe (i);
+    jassertfalse;
+    return {};
+}
+
 //==============================================================================
 class LevelMeter : public juce::Component
 {
@@ -95,7 +104,11 @@ public:
         if (meanSqL >= 0.0f) { energyL += 0.054f * (meanSqL - energyL); energyR += 0.054f * (meanSqR - energyR); }
         const float pk = juce::jmax (l, r);
         if (pk >= hold) { hold = pk; holdFrames = 90; }
-        else if (--holdFrames <= 0) hold *= 0.959f;
+        else
+        {
+            if (holdFrames > 0) --holdFrames;   // mai sotto zero
+            if (holdFrames <= 0) hold *= 0.959f;
+        }
         // ridisegna solo se cambia cio' che si vede: segmenti accesi e numero del picco (0,1 dB)
         const auto bar = vertical ? vBars() : barArea();
         const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
@@ -341,9 +354,6 @@ private:
 
     juce::Image scaleCache;
     float scaleCacheScale = 0.0f;
-    // segmenti (posizioni relative alla barra), ricalcolati solo quando cambia la larghezza
-    juce::RectangleList<float> segUnlitTemplate;
-    float segWidth = -1.0f, segHeight = -1.0f;
 
     /** Segmenti da 3 px (passo 4) con il colore della loro posizione (giallo, arancio, rosso).
         Coordinate intere e colori precalcolati: riempimenti pieni, senza bordi sfumati da calcolare. */
@@ -743,7 +753,13 @@ public:
             e->lastSaved = e->paths->getPath().toString();
             e->scan.setButtonText ("Scansiona " + e->label.getText());
             e->scan.setColour (TextButton::textColourOffId, Palette::accent);
-            e->scan.onClick = [this, e] { save(); scan (*e); };
+            e->scan.onClick = [this, e]
+            {
+                save();
+                // scansione gia' in corso: si accoda come "Scansiona tutto" (una alla volta)
+                if (listComponent.isScanning() || ! queue.isEmpty()) queue.addIfNotAlreadyThere (e);
+                else scan (*e);
+            };
             e->reset.setButtonText ("Predefinite");
             e->reset.setTooltip ("Ripristina le cartelle standard di Windows per questo formato");
             e->reset.onClick = [e] { e->paths->setPath (e->format->getDefaultLocationsToSearch()); };
@@ -904,7 +920,8 @@ public:
     void showChainPresetMenu (Track&, juce::Component& target);
     // preset delle tracce: libreria comune (una cartella di .bmfx) che ogni traccia vede in ogni progetto
     enum PresetAction { presetImport = 10001, presetSaveNew, presetUpdate, presetRename, presetRemove, presetOpenFolder };
-    void handlePresetAction (Track&, int action);
+    /** presetName: nome del preset scelto nel menu (si risolve per nome, non per posizione). */
+    void handlePresetAction (Track&, int action, const juce::String& presetName = {});
     void switchTrackPreset (Track&, const juce::File&);
     void importTrackPresets (Track&);
     juce::File getPresetFolder() const;
@@ -930,6 +947,7 @@ public:
     const void* worstInstanceForPanel = nullptr;
     juce::String worstTrackForPanel;
     int lastXRunsSeen = 0;
+    int xrunBase = 0;                   // interruzioni del driver al momento di "Azzera contatori"
     juce::uint32 lastXRunMs = 0;
     void mouseUp (const juce::MouseEvent&) override;
     void removeTrack (Track&);
@@ -955,7 +973,8 @@ public:
     void showPluginManager();
     void showAudioSettings();
 
-    void saveSessionOnExit();
+    /** Salva la sessione; false se la scrittura non e' riuscita. */
+    bool saveSessionOnExit();
     float getSavedZoom();
     void saveZoom (float);
     void showZoomMenu();
@@ -1093,6 +1112,7 @@ private:
     int trackCounter = 0;
     bool dirty = false;                 // modifiche non salvate nel file del progetto
     bool sessionChanged = false;        // da salvare nel salvataggio automatico della sessione
+    bool sessionOnDisk = false;         // la sessione in memoria e' quella appena letta dal file di sessione
     juce::uint32 lastAutosave = juce::Time::getMillisecondCounter();
     juce::Label projectLabel;           // nome del progetto nella barra di stato
     Track* selectedTrack = nullptr;

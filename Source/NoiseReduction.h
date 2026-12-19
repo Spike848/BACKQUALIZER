@@ -542,6 +542,10 @@ namespace AuditionFx
             // motore cambiato (o passaggio a stereo) e non ancora creato: lo crea il thread dei messaggi
             wantStereo = ! mono;   // la stessa decisione usata qui sotto per elaborare L e R separati
             if (needsEngine (m, ! mono) || m != latencyMode.load()) triggerAsyncUpdate();
+            // il ritardo audio segue la latenza pubblicata (latencyMode): cambia motore solo quando updateLatency
+            // ha dichiarato la nuova latenza, cosi' ritardo reale e dichiarato non si separano mai
+            const int lm = latencyMode.load();
+            const int pm = lm >= 0 ? lm : m;
             if (postFilter->get() != lastPost)
             {
                 lastPost = postFilter->get();
@@ -593,7 +597,7 @@ namespace AuditionFx
             autoLinked = linked && ! mono && nc == 2;
 
             if (nc < 2)
-                ch[0].process (b.getWritePointer (0), n, m);
+                ch[0].process (b.getWritePointer (0), n, pm);
             else
             {
                 auto* l = b.getWritePointer (0);
@@ -601,13 +605,13 @@ namespace AuditionFx
                 if (linked) for (int i = 0; i < n; ++i) l[i] = 0.5f * (l[i] + r[i]);   // con L = R resta identico
                 if (linked && fadeLeft <= 0)   // tutto il sinistro: niente calcolo a destra
                 {
-                    ch[0].process (l, n, m);
+                    ch[0].process (l, n, pm);
                     std::copy (l, l + n, r);
                 }
                 else
                 {
-                    ch[0].process (l, n, m);
-                    ch[1].process (r, n, m);
+                    ch[0].process (l, n, pm);
+                    ch[1].process (r, n, pm);
                     if (fadeLeft > 0)
                     {
                         for (int i = 0; i < n; ++i)

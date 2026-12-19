@@ -318,15 +318,19 @@ namespace AuditionFx
         }
         void repaintChanged() override
         {
+            // il testo mostra anche semitoni e latenza: ridisegna l'area info se cambia uno dei tre
             const float v = std::round (p.meterA.load() * 2.0f);
-            if (v != last) { last = v; repaint(); }
+            const float a = p.amount->get();
+            const int l = p.getLatencySamples();
+            if (v != last || a != lastAmt || l != lastLat) { last = v; lastAmt = a; lastLat = l; repaint (info); }
         }
     private:
         VoiceDeepener& p;
         Slider *amt = nullptr, *gain = nullptr;
         ComboBox* modeBox = nullptr;
         Rectangle<int> modeLabel, info;
-        float last = std::numeric_limits<float>::quiet_NaN();
+        float last = std::numeric_limits<float>::quiet_NaN(), lastAmt = std::numeric_limits<float>::quiet_NaN();
+        int lastLat = -1;
     };
 
     class DynamicBandEditor : public EditorBase
@@ -342,7 +346,7 @@ namespace AuditionFx
             rows[0]->setTooltip ("Banda compressa: passa-alto Linkwitz-Riley 24 dB/ottava a questa frequenza.");
             rows[1]->setTooltip ("Banda compressa: passa-basso Linkwitz-Riley 24 dB/ottava a questa frequenza.");
             rows[3]->setTooltip ("Riduzione massima della banda.");
-            rows[8]->setTooltip ("Il compressore vede i picchi in anticipo. E' anche la latenza dell'effetto (1 ms = 48 campioni a 48 kHz).");
+            rows[8]->setTooltip ("Il compressore vede i picchi in anticipo. La latenza dell'effetto e' il look-ahead + 1 ms (con 1 ms: 2 ms = 96 campioni a 48 kHz; con 0 nessuna latenza).");
             resized();
         }
         void resized() override
@@ -362,14 +366,17 @@ namespace AuditionFx
         }
         void repaintChanged() override
         {
+            // il testo mostra anche la latenza (dipende dal look-ahead): ridisegna l'area info se cambia
             const float v = std::round (p.meterA.load() * 10.0f);
-            if (v != last) { last = v; repaint(); }
+            const int l = p.getLatencySamples();
+            if (v != last || l != lastLat) { last = v; lastLat = l; repaint (info); }
         }
     private:
         DynamicBand& p;
         std::vector<Slider*> rows;
         Rectangle<int> info;
         float last = std::numeric_limits<float>::quiet_NaN();
+        int lastLat = -1;
     };
 
     inline AudioProcessorEditor* DynamicBand::createEditor()         { return new DynamicBandEditor (*this); }

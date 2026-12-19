@@ -178,6 +178,14 @@ namespace AuditionFx
                     x.setAttribute (rp->getParameterID(), rp->convertFrom0to1 (rp->getValue()));
             for (auto& k : extras.getAllKeys())
                 x.setAttribute ("x_" + k, extras[k]);
+            // valori esatti importati da Audition (bit per bit, in esadecimale): cosi' l'export .sesx resta
+            // identico anche dopo aver salvato e riaperto il progetto
+            for (auto* p : getParameters())
+                if (auto* fp = dynamic_cast<AudioParameterFloat*> (p))
+                    if (auto it = importedRaw.find (fp); it != importedRaw.end())
+                        x.setAttribute ("ir_" + fp->getParameterID(), bitsToHex (it->second));
+            for (auto& [k, v] : importedNorm)
+                x.setAttribute ("in_" + String (k), bitsToHex (v));
             saveExtra (x);
             copyXmlToBinary (x, mb);
         }
@@ -190,9 +198,22 @@ namespace AuditionFx
                 if (auto* rp = dynamic_cast<RangedAudioParameter*> (p))
                     if (x->hasAttribute (rp->getParameterID()))
                         setReal (*rp, (float) x->getDoubleAttribute (rp->getParameterID()));
+            // via i valori dello stato precedente: restano solo quelli salvati in questo
+            extras.clear();
+            importedRaw.clear();
+            importedNorm.clear();
+            for (auto* p : getParameters())
+                if (auto* fp = dynamic_cast<AudioParameterFloat*> (p))
+                    if (x->hasAttribute ("ir_" + fp->getParameterID()))
+                        importedRaw[fp] = (float) hexToBits (x->getStringAttribute ("ir_" + fp->getParameterID()));
             for (int i = 0; i < x->getNumAttributes(); ++i)
-                if (x->getAttributeName (i).startsWith ("x_"))
-                    extras.set (x->getAttributeName (i).substring (2), x->getAttributeValue (i));
+            {
+                const auto name = x->getAttributeName (i);
+                if (name.startsWith ("x_"))
+                    extras.set (name.substring (2), x->getAttributeValue (i));
+                else if (name.startsWith ("in_"))
+                    importedNorm[name.substring (3).getIntValue()] = hexToBits (x->getAttributeValue (i));
+            }
             loadExtra (*x);
         }
 
@@ -268,6 +289,9 @@ namespace AuditionFx
             return cur;
         }
         void rememberNorm (const std::map<int, double>& m) { importedNorm = m; }
+        /** double <-> esadecimale dei suoi bit (salvataggio esatto, senza arrotondamenti del testo). */
+        static String bitsToHex (double v) { int64 bits = 0; std::memcpy (&bits, &v, sizeof (bits)); return String::toHexString (bits); }
+        static double hexToBits (const String& s) { const int64 bits = s.getHexValue64(); double v = 0.0; std::memcpy (&v, &bits, sizeof (v)); return v; }
 
         /** Latenza dichiarata aggiornata solo fuori dal thread audio. Segue i parametri indicati con watch():
             al cambio ricalcola (subito se si e' sul thread dei messaggi, altrimenti con un AsyncUpdater) e chiama
@@ -617,6 +641,9 @@ namespace AuditionFx
             const double ceil = fromDb (ceiling->get());
             const double rc = coef (release->get(), sampleRate);
             const bool linked = link->get() || nc < 2, tp = truePeak->get();
+            // con i canali collegati st[1] non viene aggiornato: allo scollegamento riparte dallo stato di st[0]
+            if (! linked && wasLinked) st[1].copyFrom (st[0]);
+            wasLinked = linked;
             float minGain = 1.0f;
 
             for (int i = 0; i < n; ++i)
@@ -715,6 +742,16 @@ namespace AuditionFx
             void reset() { head = tail = 0; t = 0; boxPos = 0; boxSum = 0.0; r = 1.0; std::fill (box.begin(), box.end(), 1.0); boxFill = 0; }
             int boxFill = 0;
 
+            /** Copia lo stato di o (stessa capacita': nessuna allocazione). */
+            void copyFrom (const State& o)
+            {
+                if (o.cap != cap || hv.size() != o.hv.size() || hi.size() != o.hi.size() || box.size() != o.box.size()) { reset(); return; }
+                std::copy (o.hv.begin(), o.hv.end(), hv.begin());
+                std::copy (o.hi.begin(), o.hi.end(), hi.begin());
+                std::copy (o.box.begin(), o.box.end(), box.begin());
+                head = o.head; tail = o.tail; t = o.t; boxPos = o.boxPos; boxSum = o.boxSum; r = o.r; boxFill = o.boxFill;
+            }
+
             double push (double v, int L, double rc)
             {
                 // deque circolare
@@ -738,6 +775,7 @@ namespace AuditionFx
 
         double sampleRate = 48000.0, lastG = 1.0;
         int capacity = 1024, writePos = 0, currentL = -1;
+        bool wasLinked = true;   // solo thread audio: canali collegati al blocco precedente
         State st[2];
         std::vector<float> delay[2];
         float hist[2][3] {};
@@ -943,7 +981,10 @@ namespace AuditionFx
             auto& ps = getParameters();
             for (int k = 0; k < ps.size() && k < (int) lastSnapshot.size(); ++k)
             {
-                const float v = ps.getUnchecked (k)->getValue();
+                // ultraQuiet e range30 non entrano nei filtri (compatibilita' Audition / grafico): niente ricalcolo
+                const auto* prm = ps.getUnchecked (k);
+                if (prm == ultraQuiet || prm == range30) continue;
+                const float v = prm->getValue();
                 if (v != lastSnapshot[(size_t) k]) { lastSnapshot[(size_t) k] = v; changed = true; }
             }
 

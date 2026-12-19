@@ -29,6 +29,7 @@ public:
         if (args[0] == "--snapshot")
         {
             juce::File dir (args[1].unquoted());
+            MainComponent::previewMode = true;   // niente scheda audio ne' sessione vera: si fotografa il progetto dimostrativo
             auto* mc = new MainComponent();
             snapHolder = std::make_unique<ScaledContent> (mc, 1380, 560, ScaledContent::Mode::fill);
             juce::Timer::callAfterDelay (1500, [this, dir]
@@ -290,9 +291,14 @@ public:
     static void runApoTest (const juce::File& cfg, const juce::File& logFile)
     {
         juce::String log;
-        auto desc = AuditionFx::describe (AuditionFx::infos()[4]);
+        auto desc = builtinFxDescription (AuditionFx::Kind::apoEQ);
         auto inst = AuditionFx::create (desc);
         auto* apo = dynamic_cast<AuditionFx::ApoEQ*> (inst.get());
+        if (apo == nullptr)
+        {
+            logFile.replaceWithText ("Equalizer APO non disponibile\n");
+            return;
+        }
         inst->prepareToPlay (48000.0, 256);
         auto w = apo->importFile (cfg);
         log << "Filtri: " << apo->getProgram()->numFilters << "  avvisi: " << w.joinIntoString (" | ") << "\n";

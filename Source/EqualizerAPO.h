@@ -35,10 +35,12 @@
 
     /** Interpreta il testo di configurazione di Equalizer APO.
         storedIncludes: copie dei file "Include:" salvate nel progetto (percorso completo -> testo), usate se il file
-        non esiste piu'; usedIncludes (se non nullo) riceve il testo di ogni file incluso letto. */
+        non esiste piu'; usedIncludes (se non nullo) riceve il testo di ogni file incluso letto.
+        preferStored: usa le copie salvate senza leggere il disco quando ci sono (prepareToPlay: niente I/O). */
     inline std::shared_ptr<ApoProgram> parseApo (const String& text, double sr, const File& baseDir, int depth = 0,
                                                  const std::map<String, String>* storedIncludes = nullptr,
-                                                 std::map<String, String>* usedIncludes = nullptr)
+                                                 std::map<String, String>* usedIncludes = nullptr,
+                                                 bool preferStored = false)
     {
         auto prog = std::make_shared<ApoProgram>();
         prog->sampleRate = sr;
@@ -68,14 +70,22 @@
             else if (key == "include")
             {
                 if (depth > 8) continue;
-                auto f = baseDir.getChildFile (val.unquoted());
+                const auto rel = val.unquoted();
+                // percorso relativo senza cartella di base (testo incollato): non si risolve dalla cartella corrente
+                if (baseDir == File() && ! File::isAbsolutePath (rel))
+                {
+                    prog->warnings.add ("Include con percorso relativo ma cartella del file sconosciuta (usa \"Importa...\" o un percorso completo): " + val);
+                    continue;
+                }
+                auto f = baseDir.getChildFile (rel);
                 const auto incKey = f.getFullPathName();
                 String subText;
-                if (f.existsAsFile()) subText = f.loadFileAsString();
+                if (preferStored && storedIncludes != nullptr && storedIncludes->count (incKey) > 0) subText = storedIncludes->at (incKey);
+                else if (f.existsAsFile()) subText = f.loadFileAsString();
                 else if (storedIncludes != nullptr && storedIncludes->count (incKey) > 0) subText = storedIncludes->at (incKey);   // copia salvata nel progetto
                 else { prog->warnings.add ("Include non trovato: " + val); continue; }
                 if (usedIncludes != nullptr) (*usedIncludes)[incKey] = subText;
-                auto sub = parseApo (subText, sr, f.getParentDirectory(), depth + 1, storedIncludes, usedIncludes);
+                auto sub = parseApo (subText, sr, f.getParentDirectory(), depth + 1, storedIncludes, usedIncludes, preferStored);
                 for (int c = 0; c < 2; ++c)
                 {
                     if (! active[c]) continue;
@@ -242,7 +252,7 @@
                 dsp::ProcessSpec spec { sr, (uint32) jmax (1, bs), 1 };
                 for (auto& c : conv) { c.reset(); c.prepare (spec); }
             }
-            rebuild (false);
+            rebuild (false, true);   // riusa le copie degli Include gia' lette: niente I/O su disco qui
         }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
@@ -272,7 +282,11 @@
                     const float step = 1.0f / (float) jmax (1, n);
                     for (int i = 0; i < n; ++i) d[i] = o[i] + (float) (i + 1) * step * (d[i] - o[i]);
                 }
-                if (firOn[c])
+                // FIR appena riattivata: svuota i buffer rimasti dall'ultima volta (reset() non alloca)
+                const bool fOn = firOn[c];
+                if (fOn && ! firWasOn[c]) conv[c].reset();
+                firWasOn[c] = fOn;
+                if (fOn)
                 {
                     float* chans[1] = { d };
                     dsp::AudioBlock<float> blk (chans, 1, (size_t) n);
@@ -340,14 +354,14 @@
 
         /** Ricostruisce filtri e FIR. Chiamata da prepareToPlay e dal thread dei messaggi (setConfig/loadExtra):
             rebuildLock la serializza; il thread audio non lo prende mai (scambio dei puntatori sotto progLock). */
-        StringArray rebuild (bool fade = true)
+        StringArray rebuild (bool fade = true, bool preferStored = false)
         {
             const ScopedLock rl (rebuildLock);
             const double sr = sampleRate.load();
             String text; File base;
             std::map<String, String> stored, used;
             { const ScopedLock sl (configLock); text = config; base = dir; stored = includeTexts; }
-            auto prog = parseApo (text, sr, base, 0, &stored, &used);
+            auto prog = parseApo (text, sr, base, 0, &stored, &used, preferStored);
             { const ScopedLock sl (configLock); includeTexts = std::move (used); }
 
             for (int c = 0; c < 2; ++c)
@@ -395,4 +409,5 @@
         AudioBuffer<float> fadeBuf;
         dsp::Convolution conv[2];   // partizioni uniformi: misurato piu' veloce di NonUniform con questa IR
         std::atomic<bool> firOn[2] { false, false };
+        bool firWasOn[2] { false, false };        // solo thread audio: stato di firOn al blocco precedente
     };

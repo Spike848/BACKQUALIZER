@@ -17,7 +17,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 ## Note tecniche
 - I canali L e R vengono elaborati insieme, sullo stesso campione: non c'è nessuno sfasamento tra sinistra e destra.
 - Ricompilare: `cmake --build build --config Release`
-- Autotest di un plugin: `"BACKQUALIZER.exe" --test-plugin "percorso\plugin.vst3" "log.txt"`
+- Autotest di un plugin: `"BACKQUALIZER.exe" --test-plugin "percorso\plugin.vst3" "log.txt"` (con 3 o piu' argomenti lo stesso comando analizza un plugin di una sessione: vedi sotto)
 - Header VST2: FST (GPLv3), in `ThirdParty/FST` (con patch locali alla struttura dati). Framework: JUCE 9 (licenza AGPLv3 / JUCE).
 
 
@@ -162,7 +162,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - **Riduzione rumore con meno latenza**: ogni motore ha il suo ritardo invece di essere allineato al piu' lento: DeepFilterNet 40 ms, RNNoise 30 ms, Spettrale 20 ms (passi da 5 ms invece di 10). Cambiando motore la latenza della traccia cambia (si sente un piccolo salto solo in quel momento).
 - **Mono automatico** nella riduzione rumore: con L e R identici da 1 secondo (microfono duplicato su due canali) si elabora un canale solo, con meta' CPU, e lo si copia sull'altro; quando tornano diversi il canale destro riparte dallo stesso punto con una sfumatura, senza salti. Avviso nell'editor ("elaborati una volta sola").
 - `--test-startup` misura anche la memoria e la CPU di ogni plugin della sessione con audio simulato (tutte le tracce suonano, anche quelle mute) e mostra la latenza di ciascun plugin.
-- **Voce profonda** (nuovo effetto integrato): clone di ERA 5 Voice Deepener ricavato dalle misure, con latenza 17 ms invece di 95 ms.
+- **Voce profonda** (nuovo effetto integrato): clone di ERA 5 Voice Deepener ricavato dalle misure, con latenza 17 ms invece di 95 ms (poi ridotta a 13,7 ms, vedi sotto).
   - Intonazione: -Intensita' x 1 semitono (formanti comprese), con testine a giunte sincronizzate al periodo della voce: il ritardo oscilla attorno a un valore costante, quello dichiarato.
   - Livellamento a 3 bande (incroci Linkwitz-Riley a 475 Hz e 5 kHz): ogni banda segue il proprio livello con rapporto basso e senza soglia; la banda bassa riceve piu' guadagno ("voce piu' piena"). Tabelle per modalita' (Normale / Incisiva = Normal / Punchy) e intensita'.
   - Limitatore d'uscita con look-ahead 1 ms.
@@ -173,7 +173,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
   - Curva statica: 720 curve misurate (knee x range x rapporto) in `DynamicBandCurves.h`, interpolate. Scarto medio da Pro-MB 0,014 dB su 15 frequenze x 25 livelli.
   - Tempi: attacco a un polo e rilascio a due poli, tabelle % -> ms misurate. Rilevatore di picco sulla banda.
   - Su voce vera (prova.mp3, da -30 a -12 dBFS) la quantita' di compressione coincide entro 0,1-0,4 dB. Lo scarto residuo e' 35-38 dB sotto il segnale (circa quanto cambia Pro-MB passando da attacco 20% a 25%). Resta sugli attacchi: il rilevatore di Pro-MB lavora senza il ritardo di gruppo del filtro di banda, perche' ha 20 ms di latenza.
-- `--test-plugin "sessione" "nome" "risultato.txt" [dettagli | confronta | bande | mappa | impulso | voce "file audio" [tempi]]`: analisi a scatola chiusa di un plugin della sessione e confronto con "Voce profonda".
+- `--test-plugin "sessione" "nome" "risultato.txt" [dettagli | confronta | bande | mappa | mappa-nostro | impulso | voce "file audio" [tempi]]`: analisi a scatola chiusa di un plugin della sessione e confronto con "Voce profonda".
   - Modi per compressori: `dinamica ["indice=valore,..."]` (curva statica per frequenza e livello, salti di livello, fase, due toni, rumore; valore normalizzato o `@reale`; `f=Hz`, `solo=1`, `fase=1`), `curve` (griglia knee x range x rapporto), `voce-dinamica "file audio"` (plugin della sessione contro il nostro Compressore di banda su voce vera), `voce-stereo "file audio"` (riduzione istantanea di entrambi: voce a sinistra, tono debole a destra col collegamento stereo; scrive `grs.f32` in `BQ_OUTDIR`, livello con `BQ_LEVEL`), `voce-uscita "file audio"` (ingresso e uscita allineati in `x.f32`/`y.f32`). Nome `interno:<guid>` = un nostro effetto integrato invece di un plugin della sessione.
 - **Robustezza** (code review completa):
   - campioni NaN/Inf emessi da un plugin azzerati subito (contatore per plugin), meter sempre validi;

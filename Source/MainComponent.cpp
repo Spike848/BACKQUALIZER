@@ -126,8 +126,9 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     };
     panKnob.valueFromTextFunction = [] (const String& s)
     {
-        auto v = s.retainCharacters ("0123456789").getDoubleValue() / 100.0;
-        return s.containsIgnoreCase ("L") ? -v : v;
+        // "L50" / "R50" oppure un numero con segno ("-50" = L50)
+        auto v = s.retainCharacters ("-0123456789.").getDoubleValue() / 100.0;
+        return jlimit (-1.0, 1.0, s.containsIgnoreCase ("L") ? -std::abs (v) : v);
     };
     panKnob.setValue (track.pan, dontSendNotification);
     panKnob.updateText();
@@ -156,11 +157,15 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     {
         const int id = presetBox.getSelectedId();
         if (id <= 0) return;
+        // il preset si risolve per nome: la cartella puo' cambiare prima che arrivi la chiamata asincrona
+        const auto name = id < MainComponent::presetImport ? presetBox.getItemText (presetBox.indexOfItemId (id)) : String();
         presetBox.setSelectedId (presetActiveId, dontSendNotification);   // le azioni non restano selezionate
-        auto* o = &owner;
         auto* t = &track;
         // asincrono: cambiare preset ricostruisce le righe (e quindi questa ComboBox)
-        MessageManager::callAsync ([o, t, id] { if (o->trackExists (t)) o->handlePresetAction (*t, id); });
+        MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (&owner), t, id, name]
+        {
+            if (safe != nullptr && safe->trackExists (t)) safe->handlePresetAction (*t, id, name);
+        });
     };
     addAndMakeVisible (presetBox);
 
@@ -337,8 +342,10 @@ void TrackRow::rebuildFx()
             row->remove.onClick = [this, slot]
             {
                 auto* t = &track;
-                auto* o = &owner;
-                MessageManager::callAsync ([o, t, slot] { o->removeSlot (*t, slot); });
+                MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (&owner), t, slot]
+                {
+                    if (safe != nullptr) safe->removeSlot (*t, slot);   // removeSlot verifica che la traccia esista ancora
+                });
             };
             for (auto* ch : row->getChildren()) ch->setMouseClickGrabsKeyboardFocus (false);
             addAndMakeVisible (row);
@@ -759,12 +766,26 @@ MainComponent::MainComponent()
     viewport.setScrollBarsShown (false, true);
     addAndMakeVisible (viewport);
 
+    // dispositivo gia' aperto: si annota prima di leggere la sessione, cosi' il primo changeListenerCallback
+    // non riapre (forceReopen) i dispositivi aggiuntivi appena aperti da loadFromFile
+    if (auto* d = deviceManager.getCurrentAudioDevice())
+    {
+        lastSampleRate = d->getCurrentSampleRate();
+        lastBlockSize = d->getCurrentBufferSizeSamples();
+        lastTypeName = d->getTypeName();
+    }
+
     // sessione precedente
     if (previewMode)
         buildPreviewSession();
     else if (! loadFromFile (getSessionFile(), false, true))
     {
         addTrack();
+        clearUndo();   // la traccia iniziale non e' un passo da annullare
+    }
+    else
+    {
+        sessionOnDisk = true;   // finche' non cambia niente, il file di sessione e' gia' aggiornato
     }
     if (auto last = settings->getValue ("currentFile"); last.isNotEmpty() && File (last).existsAsFile())
         currentFile = File (last);
@@ -809,6 +830,7 @@ MainComponent::~MainComponent()
     pluginWindows.clear();
     pluginManagerWindow.reset();
     audioSettingsWindow.reset();
+    apoWindow.reset();
     deviceManager.removeAudioCallback (&engine);
     deviceManager.closeAudioDevice();
     clearUndo();
@@ -827,13 +849,18 @@ File MainComponent::getAppDataFolder() const
     return f;
 }
 
-void MainComponent::saveSessionOnExit()
+bool MainComponent::saveSessionOnExit()
 {
-    if (previewMode) return;
-    saveToFile (getSessionFile());
+    if (previewMode) return true;
+    bool ok = true;
+    // plugin ancora in caricamento progressivo e nessuna modifica dalla sessione appena letta: il file su disco
+    // e' gia' quello giusto, non si forza il caricamento (lento) solo per riscriverlo uguale
+    if (! (sessionOnDisk && ! pendingPlugins.empty()))
+        ok = saveToFile (getSessionFile());
     appProperties.getUserSettings()->setValue ("currentFile", currentFile.getFullPathName());
     appProperties.getUserSettings()->setValue ("sessionDirty", dirty);
     appProperties.saveIfNeeded();
+    return ok;
 }
 
 //==============================================================================
@@ -1166,6 +1193,21 @@ void MainComponent::resolveRouting (bool forceReopen)
     auxDevices.clear();
     StringArray errors;
 
+    if (forceReopen && ! old.empty())
+    {
+        // prima si staccano i vecchi dal motore e si chiudono, poi si riaprono:
+        // certi driver (ASIO) non accettano lo stesso dispositivo aperto due volte
+        auto detach = [this] (Track& t)
+        {
+            if (t.inAux != nullptr || t.outAux != nullptr)
+                engine.applyRouting (t, nullptr, nullptr, t.inAux == nullptr && t.inCh >= 0, t.outKind == Track::OutMain);
+        };
+        for (auto& t : engine.getTracks()) detach (*t);
+        detach (engine.getMaster());
+        engine.setAuxDevices ({});
+        old.clear();   // il motore non li referenzia piu': si possono chiudere
+    }
+
     auto getAux = [&] (const String& name, bool input) -> AuxDevice*
     {
         for (auto& a : auxDevices) if (a->name == name && a->isInput == input) return a.get();
@@ -1220,23 +1262,25 @@ void MainComponent::resolveRouting (bool forceReopen)
 
 void MainComponent::buildPreviewSession()
 {
-    struct Demo { const char* name; std::initializer_list<int> fx; bool open; };
-    for (auto& d : { Demo { "Voce", { 1, 2, 3 }, true }, Demo { "Chitarra", { 0, 1 }, false }, Demo { "Synth", {}, false } })
+    using K = AuditionFx::Kind;
+    struct Demo { const char* name; std::initializer_list<K> fx; bool open; };
+    for (auto& d : { Demo { "Voce", { K::parametricEQ, K::compressor, K::hardLimiter }, true },
+                     Demo { "Chitarra", { K::dynamics, K::parametricEQ }, false }, Demo { "Synth", {}, false } })
     {
         auto* t = engine.addTrack (d.name, Palette::trackColour ((int) engine.getTracks().size()));
         t->inRoute = { "", 0, d.open };
         t->fxExpanded = d.open;
-        for (int k : d.fx)
+        for (auto k : d.fx)
         {
             String err;
-            engine.addPlugin (*t, AuditionFx::describe (AuditionFx::infos()[(size_t) k]), err);
+            engine.addPlugin (*t, builtinFxDescription (k), err);
         }
     }
     engine.getTracks()[1]->mute = true;
     engine.getTracks()[2]->gainDb = -6.0f;
     engine.getTracks()[2]->pan = 0.3f;
     String err;
-    engine.addPlugin (engine.getMaster(), AuditionFx::describe (AuditionFx::infos()[3]), err);
+    engine.addPlugin (engine.getMaster(), builtinFxDescription (AuditionFx::Kind::hardLimiter), err);
     trackCounter = 3;
 }
 
@@ -1287,7 +1331,10 @@ bool MainComponent::handleShortcut (const KeyPress& k)
 void MainComponent::addTrack()
 {
     const int index = (int) engine.getTracks().size();
-    auto* t = engine.addTrack ("Traccia " + String (++trackCounter), Palette::trackColour (index));
+    String name;
+    do name = "Traccia " + String (++trackCounter);   // mai un nome gia' usato (anche se rinominata a mano)
+    while (std::any_of (engine.getTracks().begin(), engine.getTracks().end(), [&name] (auto& x) { return x->name == name; }));
+    auto* t = engine.addTrack (name, Palette::trackColour (index));
     resolveRouting (false);
     rebuildRows();
     viewport.setViewPosition (trackList.getWidth(), 0);
@@ -1519,8 +1566,17 @@ void MainComponent::recordRename (Track& t, const String& before, const String& 
     if (before == after) return;
     UndoStep s;
     s.label = "nome di " + after;
-    s.undo = [this, uid = t.uid, before] { auto* tr = trackByUid (uid); if (tr == nullptr) return false; tr->name = before; return true; };
-    s.redo = [this, uid = t.uid, after]  { auto* tr = trackByUid (uid); if (tr == nullptr) return false; tr->name = after;  return true; };
+    // anche i titoli delle finestre dei plugin seguono il nome
+    auto apply = [this] (int uid, const String& name)
+    {
+        auto* tr = trackByUid (uid);
+        if (tr == nullptr) return false;
+        tr->name = name;
+        for (auto& p : tr->plugins) retitlePluginWindow (*p, *tr);
+        return true;
+    };
+    s.undo = [apply, uid = t.uid, before] { return apply (uid, before); };
+    s.redo = [apply, uid = t.uid, after]  { return apply (uid, after); };
     s.valuesOnly = true;
     pushUndo (std::move (s));
 }
@@ -1767,6 +1823,7 @@ void MainComponent::fxDragTick()
 void MainComponent::markDirty()
 {
     sessionChanged = true;
+    sessionOnDisk = false;
     if (dirty) return;
     dirty = true;
     updateTitle();
@@ -1967,13 +2024,16 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
                     showWarnings ("Equalizer APO", apo->importFile (f));
                     return;
                 }
-                if (! PresetIO::loadPluginPreset (*slotPtr->instance, f))
-                    showWarnings ("Preset", { "Impossibile caricare " + f.getFileName() + " in " + slotPtr->description.name });
+                String err;
+                if (! PresetIO::loadPluginPreset (*slotPtr->instance, f, &err, slotPtr))
+                    showWarnings ("Preset", { "Impossibile caricare " + f.getFileName() + " in " + slotPtr->description.name
+                                              + (err.isNotEmpty() ? " (" + err + ")" : String()) });
             });
             return;
         }
         if (r == 7)
         {
+            if (slotPtr->instance == nullptr) return;
             auto ext = PresetIO::presetExtensionFor (*slotPtr->instance);
             launchChooser ("Esporta preset plugin", "*" + ext + ";*.bmpreset", true, slotPtr->description.name + ext, [this, trackPtr, slotPtr] (const File& f)
             {
@@ -2030,13 +2090,21 @@ void MainComponent::switchDeviceType (const String& type)
         auto s = deviceManager.getAudioDeviceSetup();
         if (t->getDeviceNames (false).contains (before.outputDeviceName)) s.outputDeviceName = before.outputDeviceName;
         if (t->getDeviceNames (true).contains (before.inputDeviceName))   s.inputDeviceName  = before.inputDeviceName;
-        s.sampleRate = 0.0;   // si prova a tenere la stessa frequenza solo se il nuovo driver la supporta
-        if (auto probe = std::unique_ptr<AudioIODevice> (t->createDevice (s.outputDeviceName, s.inputDeviceName)))
-            if (probe->getAvailableSampleRates().contains (before.sampleRate)) s.sampleRate = before.sampleRate;
+        s.sampleRate = 0.0;   // si prova a tenere la stessa frequenza solo se il nuovo driver la supporta (vedi sotto)
         s.bufferSize = 0;   // il predefinito del nuovo driver (di solito piccolo)
         s.inputChannels = before.inputChannels;   s.useDefaultInputChannels = before.useDefaultInputChannels;
         s.outputChannels = before.outputChannels; s.useDefaultOutputChannels = before.useDefaultOutputChannels;
         error = deviceManager.setAudioDeviceSetup (s, true);
+        // frequenze lette dal dispositivo attivo (niente seconda istanza dello stesso driver: con ASIO non si puo')
+        if (error.isEmpty())
+            if (auto* d = deviceManager.getCurrentAudioDevice())
+                if (d->getAvailableSampleRates().contains (before.sampleRate) && std::abs (d->getCurrentSampleRate() - before.sampleRate) > 0.5)
+                {
+                    auto same = deviceManager.getAudioDeviceSetup();
+                    same.sampleRate = before.sampleRate;
+                    if (deviceManager.setAudioDeviceSetup (same, true).isNotEmpty())
+                        error = deviceManager.setAudioDeviceSetup (s, true);   // non va: si torna alla frequenza del driver
+                }
     }
     if (error.isNotEmpty() || deviceManager.getCurrentAudioDevice() == nullptr)
     {
@@ -2188,7 +2256,7 @@ void MainComponent::showLatencyPanel()
                     { openPluginWindow (*s, t->name); return; }
             return;
         }
-        if (r == -2) { engine.overloads = 0; engine.lastOverloadMs = 0; lastXRunsSeen = jmax (0, currentXRuns()); lastXRunMs = 0; return; }
+        if (r == -2) { engine.overloads = 0; engine.lastOverloadMs = 0; lastXRunsSeen = xrunBase = jmax (0, currentXRuns()); lastXRunMs = 0; return; }
         if (r <= 1000 || r > 1000 + (int) targets.size()) return;
         auto [slot, name] = targets[(size_t) (r - 1001)];
         for (auto& t : engine.getTracks())
@@ -2245,7 +2313,7 @@ void MainComponent::showPluginManager()
                                          getAppDataFolder().getChildFile ("ScanCrash.txt"),
                                          appProperties.getUserSettings());
     pluginManagerWindow = std::make_unique<SimpleWindow> ("Gestione plugin VST / VST3", list,
-        [this] { MessageManager::callAsync ([this] { pluginManagerWindow.reset(); }); });
+        [this] { MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->pluginManagerWindow.reset(); }); });
 }
 
 void MainComponent::showAudioSettings()
@@ -2305,7 +2373,7 @@ void MainComponent::showAudioSettings()
     };
     auto* sel = new AudioPanel (deviceManager, engine, appProperties.getUserSettings());
     audioSettingsWindow = std::make_unique<SimpleWindow> ("Impostazioni audio", sel,
-        [this] { MessageManager::callAsync ([this] { audioSettingsWindow.reset(); }); });
+        [this] { MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->audioSettingsWindow.reset(); }); });
 }
 
 //==============================================================================
@@ -2323,7 +2391,7 @@ void MainComponent::changeListenerCallback (ChangeBroadcaster* source)
 
     if (source == &deviceManager)
     {
-        lastXRunsSeen = jmax (0, currentXRuns());   // nuovo dispositivo: si conta da qui
+        lastXRunsSeen = xrunBase = jmax (0, currentXRuns());   // nuovo dispositivo: si conta da qui
         lastXRunMs = 0;
         scannedTypes.clear();   // schede collegate o scollegate: gli altri driver si rileggono al prossimo elenco
         if (auto xml = deviceManager.createStateXml())
@@ -2373,11 +2441,16 @@ void MainComponent::timerCallback()
 {
     // salvataggio automatico della sessione: se cambia qualcosa, al massimo ogni 90 secondi
     // (protegge il lavoro se il PC o un plugin si bloccano durante un live)
-    if (sessionChanged && ! previewMode && Time::getMillisecondCounter() - lastAutosave > 90000u)
+    // (con plugin ancora in caricamento progressivo si rimanda: salvare forzerebbe il caricamento di tutti)
+    if (sessionChanged && ! previewMode && pendingPlugins.empty() && Time::getMillisecondCounter() - lastAutosave > 90000u)
     {
         lastAutosave = Time::getMillisecondCounter();
         sessionChanged = false;
-        saveSessionOnExit();
+        if (! saveSessionOnExit())
+        {
+            sessionChanged = true;   // si riprova al prossimo giro
+            showStatus ("Salvataggio automatico della sessione non riuscito");
+        }
     }
 
     // finestra nascosta nella tray o ridotta a icona: niente meter, il timer rallenta
@@ -2438,18 +2511,18 @@ void MainComponent::timerCallback()
             const double sr = dev->getCurrentSampleRate();
             const int bs = dev->getCurrentBufferSizeSamples();
             const int io = dev->getInputLatencyInSamples() + dev->getOutputLatencyInSamples();
-            int worst = 0;
+            int worst = 0, masterLat = 0;
+            for (auto& s : engine.getMaster().plugins) if (s->instance != nullptr && ! s->bypassed.load() && ! s->crashed.load()) masterLat += s->instance->getLatencySamples();
             bool anySolo = false;
             for (auto& t : engine.getTracks()) anySolo = anySolo || t->solo.load();
             for (auto& t : engine.getTracks())
             {
                 // una traccia muta (o esclusa dal solo) non suona: non aggiunge latenza
                 if (t->mute.load() || (anySolo && ! t->solo.load())) continue;
-                int l = 0;
+                int l = t->outKind == Track::OutMaster ? masterLat : 0;   // il master conta solo per chi ci passa
                 for (auto& s : t->plugins) if (s->instance != nullptr && ! s->bypassed.load() && ! s->crashed.load()) l += s->instance->getLatencySamples();
                 worst = jmax (worst, l);
             }
-            for (auto& s : engine.getMaster().plugins) if (s->instance != nullptr && ! s->bypassed.load() && ! s->crashed.load()) worst += s->instance->getLatencySamples();
             if (sr > 0)
             {
                 const double ms = (io + bs + worst) * 1000.0 / sr;
@@ -2474,7 +2547,7 @@ void MainComponent::timerCallback()
         if (xruns > lastXRunsSeen) { lastXRunsSeen = xruns; lastXRunMs = Time::getMillisecondCounter(); }
         const bool showAlarm = recent || (lastXRunMs != 0 && Time::getMillisecondCounter() - lastXRunMs < 10000u);
         String overText;
-        if (showAlarm) { overText = "  ! " + String (over + jmax (0, xruns)) + " buchi"; cpuColour = Palette::danger; }
+        if (showAlarm) { overText = "  ! " + String (over + jmax (0, xruns - xrunBase)) + " buchi"; cpuColour = Palette::danger; }   // dall'ultimo azzeramento
         cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%" + cores + overText, cpuColour }, { latText, latColour }, { lr, c } });
     }
 }
@@ -2524,6 +2597,7 @@ bool MainComponent::loadFromFile (const File& f, bool showErrors, bool progressi
 
     cancelPendingLoads();   // solo ora: un file non valido non deve fermare il caricamento della sessione attuale
     clearUndo();
+    sessionOnDisk = false;
     selectedTrack = nullptr;
     pluginWindows.clear();
     rows.clear();   // le righe fanno riferimento alle tracce che loadState distrugge
@@ -2541,7 +2615,12 @@ bool MainComponent::loadFromFile (const File& f, bool showErrors, bool progressi
         pendingLoader.startTimer (5);
     }
     migrateLegacyPresets();
-    trackCounter = (int) engine.getTracks().size();
+    // il contatore riparte dal numero piu' alto tra i nomi "Traccia N" (contare le tracce dava nomi doppi)
+    trackCounter = 0;
+    for (auto& t : engine.getTracks())
+        if (t->name.startsWith ("Traccia "))
+            if (const auto num = t->name.substring (8).trim(); num.isNotEmpty() && num.containsOnly ("0123456789"))
+                trackCounter = jmax (trackCounter, num.getIntValue());
     resolveRouting (false);
     rebuildRows();
 
@@ -2857,14 +2936,15 @@ String MainComponent::storePreset (const String& wantedName, const XmlElement& c
     auto f = presetFile (base);
     for (int i = 2; f.exists(); ++i)
         f = presetFile (base + " (" + String (i) + ")");
-    chain.writeTo (f);
+    if (! chain.writeTo (f)) return {};   // non scritto: nome vuoto, chi chiama avvisa
     return f.getFileNameWithoutExtension();
 }
 
 void MainComponent::migrateLegacyPresets()
 {
     // progetti salvati con la prima versione: i preset stavano dentro il progetto, ora vanno nella libreria
-    auto migrate = [this] (Track& t)
+    StringArray failed;
+    auto migrate = [this, &failed] (Track& t)
     {
         for (auto& p : t.legacyPresets)
         {
@@ -2872,15 +2952,20 @@ void MainComponent::migrateLegacyPresets()
             const auto existing = presetFile (p.name);
             String name = existing.getFileNameWithoutExtension();
             if (! existing.existsAsFile())
-                p.chain->writeTo (existing);
+            {
+                if (! p.chain->writeTo (existing)) name = {};
+            }
             else if (auto old = XmlDocument::parse (existing); old == nullptr || ! old->isEquivalentTo (p.chain.get(), false))
                 name = storePreset (p.name, *p.chain);
-            if (t.activePreset == p.name) t.activePreset = name;
+            if (name.isEmpty()) failed.add (p.name);
+            if (t.activePreset == p.name) t.activePreset = name;   // non scritto: la traccia resta senza preset attivo
         }
         t.legacyPresets.clear();
     };
     for (auto& t : engine.getTracks()) migrate (*t);
     migrate (engine.getMaster());
+    if (! failed.isEmpty())
+        showWarnings ("Preset non salvati nella libreria", failed);
 }
 
 void MainComponent::snapshotActivePreset (Track& t)
@@ -2903,7 +2988,11 @@ void MainComponent::switchTrackPreset (Track& track, const File& f)
     if (track.activePreset.isNotEmpty() && presetFile (track.activePreset).existsAsFile())
         snapshotActivePreset (track);   // le modifiche fatte agli effetti restano nel preset che lasci
     else if (! track.plugins.empty())
-        storePreset (track.name + " (precedente)", *PresetIO::chainToXml (track));   // catena non salvata: la conservo
+        if (storePreset (track.name + " (precedente)", *PresetIO::chainToXml (track)).isEmpty())   // catena non salvata: la conservo
+        {
+            showWarnings ("Preset", { "Impossibile conservare la catena attuale di " + track.name + ": cambio annullato" });
+            return;
+        }
 
     auto chainBefore = chainSnapshot (track);
     const auto presetBefore = track.activePreset;
@@ -2921,11 +3010,18 @@ void MainComponent::switchTrackPreset (Track& track, const File& f)
     showWarnings ("Preset \"" + name + "\" (avvisi)", warnings);
 }
 
-void MainComponent::handlePresetAction (Track& track, int action)
+void MainComponent::handlePresetAction (Track& track, int action, const String& presetName)
 {
     auto* tp = &track;
-    const auto list = getLibraryPresets();
-    if (action >= 1 && action <= list.size()) { switchTrackPreset (track, list[action - 1]); return; }
+    if (action >= 1 && action < presetImport)
+    {
+        // per nome: la cartella puo' essere cambiata da quando il menu e' stato riempito
+        for (auto& f : getLibraryPresets())
+            if (f.getFileNameWithoutExtension() == presetName) { switchTrackPreset (track, f); return; }
+        showWarnings ("Preset", { "Preset \"" + presetName + "\" non trovato" });
+        rebuildRows();   // aggiorna i menu con la cartella attuale
+        return;
+    }
     if (locked) { showStatus ("Interfaccia bloccata: Ctrl+L per sbloccare"); return; }   // bloccato: solo scelta dei preset
 
     const auto activeFile = track.activePreset.isNotEmpty() ? presetFile (track.activePreset) : File();
@@ -2939,7 +3035,9 @@ void MainComponent::handlePresetAction (Track& track, int action)
             {
                 if (! trackExists (tp)) return;
                 snapshotActivePreset (*tp);
-                tp->activePreset = storePreset (name, *PresetIO::chainToXml (*tp));
+                const auto stored = storePreset (name, *PresetIO::chainToXml (*tp));
+                if (stored.isEmpty()) { showWarnings ("Nuovo preset", { "Impossibile scrivere il file del preset" }); return; }   // non si attiva un preset non scritto
+                tp->activePreset = stored;
                 tp->presetIncomplete = false;
                 markDirty();
                 rebuildRows();
@@ -2960,6 +3058,7 @@ void MainComponent::handlePresetAction (Track& track, int action)
             if (hasActive)
                 askPresetName ("Rinomina preset", track.activePreset, [this, activeFile] (const String& name)
                 {
+                    if (File::createLegalFileName (name.trim()).isEmpty()) { showWarnings ("Rinomina preset", { "Nome non valido" }); return; }   // solo caratteri vietati
                     const auto target = presetFile (name);
                     if (target == activeFile || ! activeFile.existsAsFile()) return;
                     if (target.exists()) { showWarnings ("Rinomina preset", { "Esiste gia' un preset con questo nome" }); return; }
@@ -3010,7 +3109,12 @@ void MainComponent::importTrackPresets (Track& track)
         auto add = [&] (const String& name, std::unique_ptr<XmlElement> xml, const StringArray& w)
         {
             for (auto& s : w) warnings.add (name + ": " + s);
-            if (xml != nullptr) added.add (storePreset (name, *xml));
+            if (xml != nullptr)
+            {
+                const auto stored = storePreset (name, *xml);
+                if (stored.isNotEmpty()) added.add (stored);
+                else warnings.add (name + ": impossibile scrivere il file del preset");
+            }
             else if (w.isEmpty()) warnings.add (name + ": nessun effetto");
         };
 
@@ -3045,7 +3149,7 @@ void MainComponent::importTrackPresets (Track& track)
                 auto xml = buildChain ([&] (Track& t) -> StringArray
                 {
                     String err;
-                    auto* slot = engine.addPlugin (t, AuditionFx::describe (AuditionFx::infos()[4]), err);
+                    auto* slot = engine.addPlugin (t, builtinFxDescription (AuditionFx::Kind::apoEQ), err);
                     auto* apo = slot != nullptr ? dynamic_cast<AuditionFx::ApoEQ*> (slot->instance.get()) : nullptr;
                     if (apo == nullptr) return StringArray (err.isNotEmpty() ? err : String ("Equalizer APO non disponibile"));
                     return apo->importFile (f);
@@ -3233,9 +3337,17 @@ void MainComponent::importApoFile (Track& track, const File& f, bool replaceExis
     if (apo == nullptr)
     {
         String err;
-        auto* slot = engine.addPlugin (track, AuditionFx::describe (AuditionFx::infos()[4]), err);
+        auto* slot = engine.addPlugin (track, builtinFxDescription (AuditionFx::Kind::apoEQ), err);
         if (slot == nullptr) { showWarnings ("Equalizer APO", { err }); return; }
         apo = dynamic_cast<AuditionFx::ApoEQ*> (slot->instance.get());
+        if (apo == nullptr)   // non dovrebbe succedere: si toglie l'effetto appena aggiunto
+        {
+            int i = 0;
+            HeldSlot h;
+            h.s = engine.detachPlugin (track, slot, i);
+            showWarnings ("Equalizer APO", { "Equalizer APO non disponibile" });
+            return;
+        }
     }
     auto warnings = apo->importFile (f);
     track.fxExpanded = true;
@@ -3248,7 +3360,7 @@ void MainComponent::showApoPanel()
 {
     if (apoWindow != nullptr) { apoWindow->toFront (true); return; }
     apoWindow = std::make_unique<SimpleWindow> ("Importa da Equalizer APO", new ApoImportPanel (*this, appProperties.getUserSettings()),
-        [this] { MessageManager::callAsync ([this] { apoWindow.reset(); }); });
+        [this] { MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->apoWindow.reset(); }); });
 }
 
 bool MainComponent::isInterestedInFileDrag (const StringArray& files)
@@ -3264,9 +3376,8 @@ void MainComponent::filesDropped (const StringArray& files, int x, int y)
     // trova la traccia sotto il punto di rilascio
     Track* target = nullptr;
     const auto pos = Point<int> (x, y);
-    for (auto* row : rows)
-        if (row->getScreenBounds().contains (localPointToGlobal (pos))) target = &row->track;
-    if (masterRow != nullptr && masterRow->getScreenBounds().contains (localPointToGlobal (pos))) target = &masterRow->track;
+    if (auto* row = rowAtScreen (localPointToGlobal (pos)))   // come il trascinamento degli effetti: solo righe visibili
+        target = &row->track;
 
     // prima la sessione (sostituisce il progetto), poi i preset Equalizer APO
     File session;
