@@ -148,7 +148,10 @@ public:
         }
         if (args[0] == "--test-dsp")
         {
-            juce::File (args[1].unquoted()).replaceWithText (DspSelfTest::run());
+            const auto log = DspSelfTest::run();
+            juce::File (args[1].unquoted()).replaceWithText (log);
+            // codice d'uscita 1 se un controllo con soglia e' fallito (righe segnate "<--" o protezione crash non scattata)
+            setApplicationReturnValue (log.contains ("<--") || log.contains ("NON rilevato") ? 1 : 0);
             quit();
             return;
         }

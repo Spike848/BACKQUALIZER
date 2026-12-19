@@ -54,9 +54,15 @@ namespace AuditionFx
         int centreFor (int rg) const
         {
             const double tMax = sampleRate / minFreq (rg);
-            return (int) std::ceil (0.6 * tMax + 0.12 * fadeMaxFor (sampleRate) + 6.0);
+            return (int) std::ceil (0.6 * tMax + maxDrift * fadeMaxFor (sampleRate) + 6.0);
         }
         static double fadeMaxFor (double sr) { return 0.006 * sr; }
+        /** Correzione massima (semitoni): basta per ogni scala (salto massimo 3 semitoni = 1,5 per parte) piu' lo scatto. */
+        static constexpr double maxSemis = 2.5;
+        /** Quanto si muove la testina in una giunta, per campione, alla correzione massima (2^(2,5/12) - 1). */
+        static constexpr double maxDrift = 0.156;
+        /** Periodo massimo (campioni) che il centro attuale permette: deriva dal centro in uso, non dal parametro. */
+        double tMaxForCentre() const { return jmax (32.0, ((double) centre - maxDrift * fadeMaxFor (sampleRate) - 6.0) / 0.6); }
 
         void prepareToPlay (double sr, int) override
         {
@@ -88,7 +94,9 @@ namespace AuditionFx
             r = rTarget = 1.0; rStep = 0.0;
             period = 0.0; voiced = false; unvoicedTime = 1.0;
             corr = over = 0.0; curTarget = -1; heldTime = 0.0;
-            for (auto& h : hist) h = 0.0; histN = 0;
+            for (auto& h : hist) h = 0.0; histN = 0; jumpCount = 0; rawPrev = 0.0;
+            wasVoiced = false; pendingTarget = -1; pendingTime = 0.0; noteLP = lastNote = 0.0;
+            gainNow = (float) fromDb (outGain->get());
             meterA = -1.0f; meterB = 0.0f; meterC = -1.0f;
         }
 
@@ -101,7 +109,8 @@ namespace AuditionFx
             if (latency.get() != centreFor (range->getIndex())) latency.requestUpdate();
             const int c0 = latency.get();
             if (c0 != centre) { centre = c0; if (fadePos < 0) startFade (dA, (double) centre, 0.005 * sampleRate); }
-            const float out = (float) fromDb (outGain->get());
+            ScopedNoDenormals noDenormals;
+            const float outTarget = (float) fromDb (outGain->get());
 
             for (int i = 0; i < n; ++i)
             {
@@ -111,7 +120,8 @@ namespace AuditionFx
                 buf[0][(size_t) wi] = x[0]; buf[1][(size_t) wi] = x[1];
                 const float m = np == 1 ? x[0] : 0.5f * (x[0] + x[1]);
                 mono[(size_t) wi] = m;
-                const float lp = (float) lpB.process (lpA.process (m));
+                float lp = (float) lpB.process (lpA.process (m));
+                if (! std::isfinite (lp)) { lpA.reset(); lpB.reset(); lp = 0.0f; }   // un valore non valido non blocca il rilevatore
                 lpRing[(size_t) wi] = lp;
                 if (++decCount >= dec) { decCount = 0; dRing[(size_t) (dW & dMask)] = lp; ++dW; }
                 ++w;
@@ -126,6 +136,7 @@ namespace AuditionFx
 
                 if (fadePos < 0) maybeSplice();
 
+                gainNow += 0.002f * (outTarget - gainNow);   // guadagno senza gradini (circa 10 ms)
                 float y[2];
                 for (int c = 0; c < np; ++c)
                 {
@@ -136,13 +147,14 @@ namespace AuditionFx
                         const float g = 0.5f - 0.5f * std::cos (MathConstants<float>::pi * t);
                         v = v * (1.0f - g) + read (c, dB) * g;
                     }
-                    y[c] = v * out;
+                    y[c] = v * gainNow;
                 }
                 if (np == 1) y[1] = y[0];
-                dA += 1.0 - r;
+                // mai piu' vicino di 3 campioni alla scrittura (la lettura cubica guarda 2 campioni avanti)
+                dA = jmax (3.0, dA + 1.0 - r);
                 if (fadePos >= 0)
                 {
-                    dB += 1.0 - r;
+                    dB = jmax (3.0, dB + 1.0 - r);
                     if (++fadePos >= fadeLen) { dA = dB; fadePos = -1; }
                 }
                 for (int c = 0; c < nc; ++c) b.setSample (c, i, y[c]);
@@ -205,7 +217,8 @@ namespace AuditionFx
         static inline bool resetOnChange = true;   // solo per i test di confronto
     private:
         int curTarget = -1, pendingTarget = -1;
-        double hist[2] {}; int histN = 0; bool skipped = false;
+        double hist[2] {}; int histN = 0; int jumpCount = 0; double rawPrev = 0.0;
+        float gainNow = 1.0f;
 
         /** Campione di "d" campioni fa (d = 0: quello appena scritto; w e' gia' avanzato). */
         inline float read (int c, double d) const
@@ -230,10 +243,12 @@ namespace AuditionFx
         void maybeSplice()
         {
             const double c = (double) centre;
-            const double tMax = sampleRate / minFreq (range->getIndex());
-            if (period > 0.0 && unvoicedTime < 0.03)
+            const double tMax = tMaxForCentre();
+            if (period > 0.0 && period <= tMax && unvoicedTime < 0.03)
             {
                 const double T = period;
+                // centro cambiato (gamma della voce): un solo passaggio sfumato, niente giunte in serie
+                if (std::abs (dA - c) > 1.5 * T) { startFade (dA, c, fadeMaxFor (sampleRate)); return; }
                 if (dA < c - 0.5 * T) { splice (+1, T); return; }
                 if (dA > c + 0.5 * T) { splice (-1, T); return; }
             }
@@ -253,7 +268,7 @@ namespace AuditionFx
             int lMin = (int) std::floor (0.9 * T), lMax = (int) std::ceil (1.1 * T);
             // limiti: la nuova testina resta tra 4 campioni e il tratto previsto
             if (dir < 0) lMax = jmin (lMax, (int) std::floor (dA - 4.0));
-            else         lMax = jmin (lMax, (int) std::floor (c + 1.2 * sampleRate / minFreq (range->getIndex()) - dA));
+            else         lMax = jmin (lMax, (int) std::floor (c + 1.2 * tMaxForCentre() - dA));
             lMin = jmax (2, jmin (lMin, lMax));
             if (lMax < 2) { startFade (dA, c, 0.003 * sampleRate); return; }
 
@@ -293,7 +308,12 @@ namespace AuditionFx
                 if (den < -1.0e-9) frac = jlimit (-0.5, 0.5, 0.5 * (sm - sp) / den);
             }
             const double L = (double) best + frac;
-            startFade (dA, dA + dir * L, jlimit (0.0015 * sampleRate, fadeMaxFor (sampleRate), T));
+            // durata della giunta: un periodo (1,5-6 ms), mai tanto da portare una testina a meno di 4 campioni
+            double len = jlimit (0.0015 * sampleRate, fadeMaxFor (sampleRate), T);
+            if (r > 1.0) len = jmin (len, (jmin (dA, dA + dir * L) - 4.0) / (r - 1.0));
+            // nessun punto davvero simile (es. periodo sbagliato): giunta piu' lunga, si sente meno
+            if (bestS < 0.4) len = jmax (len, fadeMaxFor (sampleRate));
+            startFade (dA, dA + dir * L, jmax (16.0, len));
         }
 
         /** Ogni 1,33 ms: intonazione (YIN) e correzione. */
@@ -355,17 +375,19 @@ namespace AuditionFx
             const double T = refine (tauF * dec, W * dec);
             if (T <= 0.0) { noVoice (dt); return; }
 
-            // un salto isolato (oltre 0,7 semitoni, dopo due valori stabili) si scarta una volta: errori d'ottava
-            // o di periodo non passano, senza il ritardo di una mediana sulle salite veloci
+            // un salto oltre 0,7 semitoni dal valore accettato vale solo se confermato da 3 analisi di fila coerenti
+            // (4 ms): errori d'ottava o di periodo isolati non passano, i cambi di nota veri si'
             const double lg = std::log2 (T);
             double use = lg;
-            if (histN >= 2 && std::abs (lg - hist[1]) > 0.7 / 12.0 && std::abs (hist[1] - hist[0]) < 0.3 / 12.0 && ! skipped)
+            if (histN >= 1 && std::abs (lg - hist[1]) > 0.7 / 12.0)
             {
-                use = hist[1];
-                skipped = true;
+                jumpCount = (jumpCount > 0 && std::abs (lg - rawPrev) < 0.3 / 12.0) ? jumpCount + 1 : 1;
+                if (jumpCount < 3) use = hist[1];
+                else jumpCount = 0;
             }
-            else skipped = false;
-            hist[0] = hist[1]; hist[1] = skipped ? hist[1] : lg; histN = jmin (2, histN + 1);
+            else jumpCount = 0;
+            rawPrev = lg;
+            hist[0] = hist[1]; hist[1] = use; histN = jmin (2, histN + 1);
             period = std::exp2 (use);
             voiced = true;
             unvoicedTime = 0.0;
@@ -377,8 +399,10 @@ namespace AuditionFx
         {
             const int c = (int) std::round (t0);
             const int st = jmax (1, dec / 4);
-            double v[5];
-            for (int k = -2; k <= 2; ++k)
+            // +-meta' del passo di decimazione (almeno 2 campioni): il minimo vero cade sempre dentro
+            const int span = jlimit (2, 12, dec / 2 + 1);
+            double v[25];
+            for (int k = -span; k <= span; ++k)
             {
                 const int L = c + k;
                 if (L < 2) return t0;
@@ -389,12 +413,12 @@ namespace AuditionFx
                     const double e = (double) lpRing[(size_t) ((base + j) & mask)] - (double) lpRing[(size_t) ((base + j + L) & mask)];
                     d += e * e;
                 }
-                v[k + 2] = d;
+                v[k + span] = d;
             }
             int m = 0;
-            for (int k = 1; k < 5; ++k) if (v[k] < v[m]) m = k;
-            double t = (double) (c + m - 2);
-            if (m > 0 && m < 4)
+            for (int k = 1; k <= 2 * span; ++k) if (v[k] < v[m]) m = k;
+            double t = (double) (c + m - span);
+            if (m > 0 && m < 2 * span)
             {
                 const double den = v[m - 1] - 2.0 * v[m] + v[m + 1];
                 if (den > 1.0e-18) t += jlimit (-0.5, 0.5, 0.5 * (v[m - 1] - v[m + 1]) / den);
@@ -434,6 +458,7 @@ namespace AuditionFx
             static const double holdS[] = { 0.0, 0.03, 0.06, 0.10 }, marginS[] = { 0.0, 0.10, 0.20, 0.30 };
             const int stab = stabilizer->getIndex();
             int target = cand;
+            bool waiting = false;   // nota nuova in attesa di conferma
             if (curTarget >= 0 && cand != curTarget && allowed (curTarget) && stab > 0)
             {
                 // la nuova nota vale solo se la voce va oltre la meta' di "margine" e ci resta per "hold"
@@ -441,8 +466,9 @@ namespace AuditionFx
                 if (clear && cand == pendingTarget) pendingTime += dt;
                 else if (clear) { pendingTarget = cand; pendingTime = 0.0; }
                 else { pendingTarget = -1; pendingTime = 0.0; }
-                if (! clear || pendingTime < holdS[stab]) target = curTarget;
+                if (! clear || pendingTime < holdS[stab]) { target = curTarget; waiting = clear; }
             }
+            const bool confirmed = target != curTarget && pendingTime > 0.0;   // cambio dopo l'attesa dello stabilizer
             const double s = speed->get();
             if (target != curTarget)
             {
@@ -453,7 +479,7 @@ namespace AuditionFx
                 // cambio di nota: la correzione riparte da zero (come MetaTune e Auto-Tune), la voce parte da dove e'
                 // e raggiunge la nota nuova con la retune speed
                 // (solo sui salti veri; in un glissando continuo la correzione resta continua)
-                if (curTarget >= 0 && resetOnChange && wasVoiced && std::abs (note - lastNote) > 0.35) corr = 0.0;
+                if (curTarget >= 0 && resetOnChange && wasVoiced && (std::abs (note - lastNote) > 0.35 || confirmed)) corr = 0.0;
                 curTarget = target;
                 heldTime = 0.0; pendingTarget = -1; pendingTime = 0.0;
             }
@@ -477,7 +503,8 @@ namespace AuditionFx
             // sustain positivo = correzione piu' rapida e piatta (+100: circa un sesto del tempo)
             double tau = s > 0.0 ? s * 0.001 : 0.0;
             if (susV > 0.0) tau *= 1.0 - 0.83 * (susV / 100.0) * (susV / 100.0);
-            corr = tau > 0.0 ? want + std::exp (-dt / tau) * (corr - want) : want;
+            // in attesa di conferma la correzione resta ferma: niente trascinamento verso la nota vecchia
+            if (! waiting) corr = tau > 0.0 ? want + std::exp (-dt / tau) * (corr - want) : want;
             over *= std::exp (-dt / 0.008);
             setRatio (corr + over);
             meterA = (float) note; meterB = (float) ((corr + over) * 100.0); meterC = (float) target;
@@ -485,7 +512,7 @@ namespace AuditionFx
 
         void setRatio (double semis)
         {
-            rTarget = std::exp2 (jlimit (-12.0, 12.0, semis) / 12.0);
+            rTarget = std::exp2 (jlimit (-maxSemis, maxSemis, semis) / 12.0);
             rStep = (rTarget - r) / (double) hop;
             if (std::abs (rStep) < 1.0e-15) { r = rTarget; rStep = 0.0; }
         }

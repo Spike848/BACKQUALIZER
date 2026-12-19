@@ -1359,6 +1359,15 @@ namespace PluginProbe
                     f.removeEmptyStrings();
                     base.assign ((size_t) f.size() * 48, 0.0f);
                     double ph = 0.0, lp1 = 0.0, lp2 = 0.0, amp = 0.0;
+                    // BQ_FORMANT=1: vocale sintetica (formanti a 700, 1200 e 2600 Hz) per misurare se il timbro si sposta
+                    const bool formant = SystemStats::getEnvironmentVariable ("BQ_FORMANT", "0") == "1";
+                    struct Res { double b0, a1, a2, z1 = 0, z2 = 0; };
+                    std::vector<Res> res;
+                    for (double fc : { 700.0, 1200.0, 2600.0 })
+                    {
+                        const double rr = std::exp (-MathConstants<double>::pi * 80.0 / sr), th = MathConstants<double>::twoPi * fc / sr;
+                        res.push_back ({ 1.0 - rr, -2.0 * rr * std::cos (th), rr * rr });
+                    }
                     for (int k = 0; k < f.size(); ++k)
                     {
                         const double hz = f[k].getDoubleValue();
@@ -1368,7 +1377,14 @@ namespace PluginProbe
                             if (hz > 0) { ph += hz / sr; ph -= std::floor (ph); }
                             const double saw = 2.0 * ph - 1.0;
                             lp1 += (saw - lp1) * 0.25; lp2 += (lp1 - lp2) * 0.25;
-                            base[(size_t) (k * 48 + j)] = (float) (lp2 * amp);
+                            double v = lp2;
+                            if (formant)
+                            {
+                                double sum = 0.0;
+                                for (auto& q : res) { const double y = q.b0 * saw - q.a1 * q.z1 - q.a2 * q.z2; q.z2 = q.z1; q.z1 = y; sum += y; }
+                                v = sum * 2.0;
+                            }
+                            base[(size_t) (k * 48 + j)] = (float) (v * amp);
                         }
                     }
                 }
