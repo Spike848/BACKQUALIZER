@@ -331,6 +331,7 @@ struct Track
     std::atomic<float> gainDb       { 0.0f };
     std::atomic<float> pan          { 0.0f };
     std::atomic<bool>  mute         { false };
+    std::atomic<bool>  loading      { false };   // plugin ancora in caricamento: la traccia resta muta
     std::atomic<bool>  solo         { false };
 
     std::atomic<float> peakL { 0.0f }, peakR { 0.0f };
@@ -794,12 +795,26 @@ public:
                                            const juce::AudioIODeviceCallbackContext&) override
     {
         juce::ScopedNoDenormals noDenormals;
+        const auto callbackStart = juce::Time::getHighResolutionTicks();
 
         for (int i = 0; i < numOut; ++i)
             if (out[i] != nullptr)
                 juce::FloatVectorOperations::clear (out[i], numSamples);
 
         const juce::ScopedLock sl (lock);
+        // sovraccarico: il blocco ha richiesto piu' tempo di quanto dura (la scheda audio rischia un buco)
+        struct OverloadCheck
+        {
+            AudioEngine& e; juce::int64 start; int n;
+            ~OverloadCheck()
+            {
+                const double used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - start);
+                const double avail = n / juce::jmax (1.0, e.sampleRate);
+                const float ratio = (float) (used / avail);
+                if (ratio > e.worstBlockLoad.load()) e.worstBlockLoad = ratio;
+                if (ratio > 0.95f) { e.overloads.fetch_add (1); e.lastOverloadMs = juce::Time::getMillisecondCounter(); }
+            }
+        } overloadCheck { *this, callbackStart, numSamples };
 
         // processa in blocchi non più grandi di quanto dichiarato ai plugin
         const float* inPtrs[maxDeviceChannels] = {};
@@ -834,11 +849,23 @@ public:
     using DescriptionResolver = std::function<juce::PluginDescription (const juce::PluginDescription&)>;
 
     /** Ricarica uno stato. Restituisce la lista di errori (plugin non trovati, ecc.). */
+    /** Plugin da caricare dopo (avvio progressivo: la finestra compare subito, i plugin arrivano uno alla volta). */
+    struct PendingPlugin
+    {
+        int trackUid = 0;
+        juce::PluginDescription desc;
+        juce::MemoryBlock state;
+        bool bypassed = false;
+    };
+
     juce::StringArray loadState (const juce::XmlElement& root, const DescriptionResolver& resolve,
-                                 const std::function<juce::Colour (int)>& defaultColour)
+                                 const std::function<juce::Colour (int)>& defaultColour,
+                                 std::vector<PendingPlugin>* deferred = nullptr)
     {
         juce::StringArray errors;
         clearAll();
+        deferTo = deferred;
+        struct Reset { std::vector<PendingPlugin>*& p; ~Reset() { p = nullptr; } } reset { deferTo };
 
 
         int index = 0;
@@ -880,7 +907,7 @@ private:
 
             // traccia muta (o esclusa dal solo) e gia' sfumata a zero: niente plugin, niente CPU.
             // Il blocco in cui la muti passa ancora dai plugin, cosi' la sfumata in uscita non fa click.
-            const bool audible = ! t.mute.load() && (! anySolo || t.solo.load());
+            const bool audible = ! t.mute.load() && ! t.loading.load() && (! anySolo || t.solo.load());
             if (! audible && t.lastGainL == 0.0f && t.lastGainR == 0.0f)
             {
                 // i plugin ricevono silenzio finche' le loro code (riverberi, delay, look-ahead) non si
@@ -993,6 +1020,12 @@ private:
     }
 
 public:
+    /** Blocchi audio che hanno richiesto piu' del 95% del tempo disponibile (probabili buchi nell'audio). */
+    std::atomic<int> overloads { 0 };
+    std::atomic<juce::uint32> lastOverloadMs { 0 };
+    /** Blocco piu' pesante dall'ultima lettura (1.0 = tutto il tempo disponibile). */
+    std::atomic<float> worstBlockLoad { 0.0f };
+
     /** Se false tutte le tracce girano sul thread audio (impostazione "usa piu' core"). */
     std::atomic<bool> multiCoreEnabled { true };
     /** Blocchi consecutivi elaborati su piu' core (0 = un core): per la barra di stato. */
@@ -1028,7 +1061,7 @@ private:
                 routeOutput (*tp, tp->buffer, out, numOut, n);
 
         processWithFade (*master, n);
-        applyFader (*master, n, ! master->mute.load());
+        applyFader (*master, n, ! master->mute.load() && ! master->loading.load());
 
         // click di test: identico su L e R
         if (int remaining = testSamplesRemaining.load(); remaining > 0)
@@ -1340,6 +1373,12 @@ private:
             juce::MemoryBlock state;
             state.fromBase64Encoding (s->getStringAttribute ("state"));
 
+            if (deferTo != nullptr)
+            {
+                deferTo->push_back ({ t.uid, desc, std::move (state), s->getBoolAttribute ("bypass", false) });
+                t.loading = true;   // resta in silenzio finche' la catena non e' completa (niente audio senza effetti)
+                continue;
+            }
             juce::String err;
             if (addPlugin (t, desc, err, &state, s->getBoolAttribute ("bypass", false)) == nullptr)
                 errors.add (t.name + ": " + desc.name + " (" + err + ")");
@@ -1348,6 +1387,7 @@ private:
 
     //==============================================================================
     juce::AudioPluginFormatManager& formatManager;
+    std::vector<PendingPlugin>* deferTo = nullptr;
     juce::CriticalSection lock;
     std::vector<std::unique_ptr<Track>> tracks;
     std::unique_ptr<Track> master;

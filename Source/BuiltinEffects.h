@@ -131,11 +131,29 @@ namespace AuditionFx
                 band[k].bypass    = addBool ("byp" + id, nm + " esclusa", false);
             }
             outGain = addFloat ("out", "Guadagno di output", -18.0f, 18.0f, 0.0f, "dB", 1);
+            knee = addFloat ("knee", "Ginocchio (knee)", 0.0f, 24.0f, 6.0f, "dB", 1);
+            lookahead = addFloat ("lookahead", "Look-ahead", 0.0f, 10.0f, 0.0f, "ms", 1);
+        }
+
+        /** Curva del compressore con ginocchio morbido: riduzione (dB, <= 0) per un livello "over" dB sopra la soglia. */
+        static double gainComputer (double over, double slope, double kneeDb)
+        {
+            if (kneeDb > 0.01 && std::abs (over) <= kneeDb * 0.5)
+            {
+                const double x = over + kneeDb * 0.5;
+                return slope * x * x / (2.0 * kneeDb);
+            }
+            return over > 0.0 ? over * slope : 0.0;
         }
 
         void prepareToPlay (double sr, int) override
         {
             sampleRate = sr;
+            // ritardo per il look-ahead (massimo 10 ms): memoria preparata qui, mai nel thread audio
+            delaySize = (int) std::ceil (sr * 0.010) + 2;
+            for (auto& b : delayLine) b.assign ((size_t) delaySize, 0.0f);
+            delayPos = 0;
+            lastLookahead = -1;
             x1.reset(); x2.reset(); ap.reset();
             lastLow = lastHigh = -1.0f;
             for (auto& b : band) b.gr = 0.0;
@@ -165,6 +183,10 @@ namespace AuditionFx
                 byp[k] = band[k].bypass->get();
             }
             const float out = (float) fromDb (outGain->get());
+            const double kneeDb = knee->get();
+            // look-ahead: le bande escono in ritardo di L campioni, il rilevatore guarda il segnale "in anticipo"
+            const int L = jlimit (0, delaySize - 1, (int) std::round (lookahead->get() * 0.001 * sampleRate));
+            if (L != lastLookahead) { lastLookahead = L; setLatencySamples (L); }
             float minGr[numBands] = { 0, 0, 0 };
             float* ch[2] = { b.getWritePointer (0), b.getWritePointer (nc > 1 ? 1 : 0) };
 
@@ -186,10 +208,23 @@ namespace AuditionFx
                 {
                     if (byp[k]) { g[k] = 1.0f; band[k].gr = 0.0; continue; }
                     const double over = dB (pk[k]) - thr[k];
-                    const double target = over > 0.0 ? over * slope[k] : 0.0;
+                    const double target = gainComputer (over, slope[k], kneeDb);
                     band[k].gr = target + (target < band[k].gr ? ca[k] : cr[k]) * (band[k].gr - target);
                     g[k] = (float) fromDb (band[k].gr + mk[k]);
                     minGr[k] = jmin (minGr[k], (float) band[k].gr);
+                }
+                if (L > 0)
+                {
+                    // linea di ritardo circolare per banda e canale
+                    const int rd = (delayPos - L + delaySize) % delaySize;
+                    for (int c = 0; c < nc; ++c)
+                        for (int k = 0; k < numBands; ++k)
+                        {
+                            auto& line = delayLine[(size_t) (c * numBands + k)];
+                            line[(size_t) delayPos] = s[k][c];
+                            s[k][c] = line[(size_t) rd];
+                        }
+                    delayPos = (delayPos + 1) % delaySize;
                 }
                 for (int c = 0; c < nc; ++c)
                     ch[c][i] = (s[0][c] * g[0] + s[1][c] * g[1] + s[2][c] * g[2]) * out;
@@ -207,10 +242,12 @@ namespace AuditionFx
             AudioParameterBool* bypass = nullptr;
             double gr = 0.0;
         } band[numBands];
-        AudioParameterFloat *xLow, *xHigh, *outGain;
+        AudioParameterFloat *xLow, *xHigh, *outGain, *knee, *lookahead;
 
     private:
         double sampleRate = 48000.0;
+        std::vector<float> delayLine[2 * numBands];
+        int delaySize = 1, delayPos = 0, lastLookahead = -1;
         LR4 x1, x2;
         LR4AllPass ap;
         float lastLow = -1.0f, lastHigh = -1.0f;

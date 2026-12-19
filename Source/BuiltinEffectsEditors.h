@@ -61,11 +61,15 @@ namespace AuditionFx
     class MultibandEditor : public EditorBase
     {
     public:
-        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 760, 470), p (m)
+        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 760, 546), p (m)
         {
             xl = &knob (*m.xLow, "Incrocio basse/medie:", false);
             xh = &knob (*m.xHigh, "Incrocio medie/alte:", false);
             out = &knob (*m.outGain, "Guadagno di output:", false);
+            kn = &knob (*m.knee, "Ginocchio (knee):", false);
+            la = &knob (*m.lookahead, "Look-ahead:", false);
+            kn->setTooltip ("0 = compressione netta; valori alti = la compressione entra gradualmente attorno alla soglia (piu' naturale)");
+            la->setTooltip ("Il compressore 'vede' i picchi in anticipo e li prende senza farli passare.\nAggiunge lo stesso ritardo all'audio (0 = nessun ritardo).");
             const char* names[] = { "Basse", "Medie", "Alte" };
             for (int k = 0; k < MultibandCompressor::numBands; ++k)
             {
@@ -82,9 +86,11 @@ namespace AuditionFx
             sections.clear();
             auto r = getLocalBounds().reduced (10);
             r.removeFromBottom (18);
-            auto top = r.removeFromTop (120);
+            auto top = r.removeFromTop (196);
             placeRow (*xl, top.removeFromTop (38));
             placeRow (*xh, top.removeFromTop (38));
+            placeRow (*kn, top.removeFromTop (38));
+            placeRow (*la, top.removeFromTop (38));
             placeRow (*out, top.removeFromTop (38));
             r.removeFromTop (6);
             const int w = r.getWidth() / MultibandCompressor::numBands;
@@ -121,7 +127,7 @@ namespace AuditionFx
         }
     private:
         MultibandCompressor& p;
-        Slider *xl, *xh, *out;
+        Slider *xl, *xh, *out, *kn, *la;
         struct Col
         {
             String title;

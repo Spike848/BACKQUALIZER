@@ -655,6 +655,7 @@ public:
         progetto dimostrativo. Va impostata prima di creare il componente. */
     static inline bool previewMode = false;
     void refreshMetersNow() { timerCallback(); }
+    juce::String testProgressiveLoad (const juce::File& tmp);
     juce::Component* rowForIndex (int i) { return juce::isPositiveAndBelow (i, rows.size()) ? rows[i] : nullptr; }
 
     void paint (juce::Graphics&) override;
@@ -692,6 +693,9 @@ public:
     void openPluginWindow (PluginSlot&, const juce::String& trackName);
     void showLatencyPanel();
     void checkCrashedPlugins();
+    int currentXRuns();
+    int lastXRunsSeen = 0;
+    juce::uint32 lastXRunMs = 0;
     void mouseUp (const juce::MouseEvent&) override;
     void removeTrack (Track&);
     void removeTrackNow (Track&);
@@ -754,7 +758,21 @@ private:
     void setClean();
     TrackRow* rowFor (const Track*) const;
     void clearUndo();
-    bool loadFromFile (const juce::File&, bool showErrors);
+    bool loadFromFile (const juce::File&, bool showErrors, bool progressive = false);
+    // avvio progressivo
+    std::deque<AudioEngine::PendingPlugin> pendingPlugins;
+    int pendingTotal = 0;
+    juce::uint32 pendingStartMs = 0;
+    juce::StringArray pendingErrors;
+    struct PendingLoader : juce::Timer
+    {
+        explicit PendingLoader (MainComponent& m) : mc (m) {}
+        void timerCallback() override { mc.loadNextPending(); }
+        MainComponent& mc;
+    } pendingLoader { *this };
+    void loadNextPending();
+    void completePendingLoads();
+    void cancelPendingLoads();
     bool saveToFile (const juce::File&);
     juce::PluginDescription resolveDescription (const juce::PluginDescription&) const;
 

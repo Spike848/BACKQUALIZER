@@ -151,6 +151,9 @@ namespace UiSelfTest
             dir.getChildFile ("prestazioni.txt").replaceWithText (log);
         }
 
+        // avvio progressivo: riapertura della sessione con i plugin caricati uno alla volta
+        dir.getChildFile ("avvio.txt").replaceWithText (mc->testProgressiveLoad (dir.getChildFile ("prova.bmlive")));
+
         // modalita' "Blocca"
         mc->setLocked (true);
         pump();

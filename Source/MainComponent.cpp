@@ -712,7 +712,7 @@ MainComponent::MainComponent()
     // sessione precedente
     if (previewMode)
         buildPreviewSession();
-    else if (! loadFromFile (getSessionFile(), false))
+    else if (! loadFromFile (getSessionFile(), false, true))
     {
         addTrack();
     }
@@ -747,6 +747,7 @@ MainComponent::MainComponent()
 MainComponent::~MainComponent()
 {
     stopTimer();
+    pendingLoader.stopTimer();
     pluginWindows.clear();
     pluginManagerWindow.reset();
     audioSettingsWindow.reset();
@@ -1245,6 +1246,7 @@ void MainComponent::removeTrackNow (Track& t)
 
 void MainComponent::removeTrackImmediately (Track* tp)
 {
+    completePendingLoads();
     if (! trackExists (tp) || tp == &engine.getMaster()) return;
     rows.clear();   // le righe fanno riferimento alla traccia: eliminale prima
     closeWindowsFor (*tp);
@@ -1430,6 +1432,7 @@ void MainComponent::recordPower (Track& t, PluginSlot& slot, bool before)
 
 std::unique_ptr<XmlElement> MainComponent::chainSnapshot (Track& t)
 {
+    completePendingLoads();
     return PresetIO::chainToXml (t);
 }
 
@@ -1584,6 +1587,7 @@ void MainComponent::moveTrack (Track& t, int delta)
 //==============================================================================
 void MainComponent::showAddPluginMenu (Track& track, Component& target)
 {
+    completePendingLoads();   // il nuovo effetto va dopo quelli della sessione, non in mezzo
     auto types = knownPlugins.getTypes();
     types.removeIf ([] (const PluginDescription& d) { return d.isInstrument; });
 
@@ -1753,6 +1757,12 @@ void MainComponent::checkCrashedPlugins()
         "(oppure riapri la sessione); se succede spesso, aggiorna o sostituisci il plugin.");
 }
 
+int MainComponent::currentXRuns()
+{
+    auto* d = deviceManager.getCurrentAudioDevice();
+    return d != nullptr ? d->getXRunCount() : -1;   // -1 = il driver non lo dice
+}
+
 void MainComponent::showLatencyPanel()
 {
     auto* dev = deviceManager.getCurrentAudioDevice();
@@ -1760,6 +1770,24 @@ void MainComponent::showLatencyPanel()
     auto ms = [sr] (int samples) { return String (samples * 1000.0 / sr, 1) + " ms"; };
 
     PopupMenu m;
+    {
+        m.addSectionHeader ("Stabilita' dell'audio");
+        const int over = engine.overloads.load();
+        const auto last = engine.lastOverloadMs.load();
+        const float worst = engine.worstBlockLoad.exchange (0.0f) * 100.0f;
+        PopupMenu::Item a ("Blocchi troppo lenti: " + String (over)
+                           + (over > 0 ? "  (ultimo " + String ((int) ((Time::getMillisecondCounter() - last) / 1000)) + " s fa)" : String()));
+        a.itemID = -1; a.isEnabled = false;
+        if (over > 0) a.colour = Palette::danger;
+        m.addItem (a);
+        m.addItem (-1, "Blocco piu' pesante dall'ultima apertura di questo pannello: " + String (worst, 0) + "% del tempo disponibile", false);
+        const int x = currentXRuns();
+        m.addItem (-1, x < 0 ? String ("Interruzioni segnalate dal driver: non disponibile con questo driver")
+                             : "Interruzioni segnalate dal driver: " + String (x), false);
+        m.addItem (-2, "Azzera i contatori");
+        m.addItem (-1, "Se ci sono buchi: buffer piu' grande, meno plugin pesanti, oppure \"Usa piu' core\" in Audio...", false);
+    }
+
     std::vector<std::pair<PluginSlot*, String>> targets;
     if (dev != nullptr)
     {
@@ -1807,6 +1835,7 @@ void MainComponent::showLatencyPanel()
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cpuLabel).withMinimumWidth (440),
                      [this, targets] (int r)
     {
+        if (r == -2) { engine.overloads = 0; engine.lastOverloadMs = 0; lastXRunsSeen = jmax (0, currentXRuns()); lastXRunMs = 0; return; }
         if (r <= 0 || r > (int) targets.size()) return;
         auto [slot, name] = targets[(size_t) r - 1];
         for (auto& t : engine.getTracks())
@@ -1926,6 +1955,8 @@ void MainComponent::changeListenerCallback (ChangeBroadcaster* source)
 
     if (source == &deviceManager)
     {
+        lastXRunsSeen = jmax (0, currentXRuns());   // nuovo dispositivo: si conta da qui
+        lastXRunMs = 0;
         if (auto xml = deviceManager.createStateXml())
             settings->setValue ("audioDevice", xml.get());
         appProperties.saveIfNeeded();
@@ -2063,10 +2094,19 @@ void MainComponent::timerCallback()
             }
         }
         const double cpu = deviceManager.getCpuUsage() * 100.0;
-        const Colour cpuColour = cpu < 50.0 ? Colour (0xff5ad15a) : (cpu < 80.0 ? Palette::fireYellow : Palette::danger);
+        Colour cpuColour = cpu < 50.0 ? Colour (0xff5ad15a) : (cpu < 80.0 ? Palette::fireYellow : Palette::danger);
         // "xN": in questo momento le tracce girano su piu' core (N = core usati)
         const String cores = engine.parallelBlocks.load() > 0 ? "  x" + String (engine.numWorkerThreads() + 1) : String();
-        cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%" + cores, cpuColour }, { latText, latColour }, { lr, c } });
+        // sovraccarichi (blocchi elaborati troppo lentamente) e interruzioni segnalate dal driver: rosso per 10 secondi
+        const int over = engine.overloads.load();
+        const int xruns = currentXRuns();
+        const bool recent = (over > 0 && Time::getMillisecondCounter() - engine.lastOverloadMs.load() < 10000u)
+                            || xruns > lastXRunsSeen;
+        if (xruns > lastXRunsSeen) { lastXRunsSeen = xruns; lastXRunMs = Time::getMillisecondCounter(); }
+        const bool showAlarm = recent || (lastXRunMs != 0 && Time::getMillisecondCounter() - lastXRunMs < 10000u);
+        String overText;
+        if (showAlarm) { overText = "  ! " + String (over + jmax (0, xruns)) + " buchi"; cpuColour = Palette::danger; }
+        cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%" + cores + overText, cpuColour }, { latText, latColour }, { lr, c } });
     }
 }
 
@@ -2096,9 +2136,10 @@ PluginDescription MainComponent::resolveDescription (const PluginDescription& d)
     return d;
 }
 
-bool MainComponent::loadFromFile (const File& f, bool showErrors)
+bool MainComponent::loadFromFile (const File& f, bool showErrors, bool progressive)
 {
     if (! f.existsAsFile()) return false;
+    cancelPendingLoads();
 
     auto xml = XmlDocument::parse (f);
     if (xml == nullptr || ! xml->hasTagName ("BACKMULTITRACK_LIVE"))
@@ -2111,8 +2152,19 @@ bool MainComponent::loadFromFile (const File& f, bool showErrors)
     clearUndo();
     selectedTrack = nullptr;
     pluginWindows.clear();
+    std::vector<AudioEngine::PendingPlugin> deferred;
     auto errors = engine.loadState (*xml, [this] (const PluginDescription& d) { return resolveDescription (d); },
-                                    [] (int i) { return Palette::trackColour (i); });
+                                    [] (int i) { return Palette::trackColour (i); }, progressive ? &deferred : nullptr);
+    if (! deferred.empty())
+    {
+        // avvio progressivo: la finestra compare subito, i plugin arrivano uno alla volta (le tracce restano mute
+        // finche' la loro catena non e' completa, cosi' non esce mai audio senza effetti)
+        pendingPlugins.assign (std::make_move_iterator (deferred.begin()), std::make_move_iterator (deferred.end()));
+        pendingTotal = (int) pendingPlugins.size();
+        pendingErrors.clear();
+        pendingStartMs = Time::getMillisecondCounter();
+        pendingLoader.startTimer (5);
+    }
     migrateLegacyPresets();
     trackCounter = (int) engine.getTracks().size();
     resolveRouting (false);
@@ -2124,8 +2176,89 @@ bool MainComponent::loadFromFile (const File& f, bool showErrors)
     return true;
 }
 
+String MainComponent::testProgressiveLoad (const File& tmp)
+{
+    // salva la sessione d'anteprima, la riapre in modo progressivo e controlla che torni identica
+    auto countPlugins = [this]
+    {
+        int n = (int) engine.getMaster().plugins.size();
+        for (auto& t : engine.getTracks()) n += (int) t->plugins.size();
+        return n;
+    };
+    const int before = countPlugins();
+    saveToFile (tmp);
+    loadFromFile (tmp, false, false);   // riferimento: caricamento normale dello stesso file
+    const auto stateBefore = engine.createState()->toString();
+    auto t0 = Time::getMillisecondCounterHiRes();
+    loadFromFile (tmp, false, true);
+    const double readyMs = Time::getMillisecondCounterHiRes() - t0;
+    int silent = 0;
+    for (auto& t : engine.getTracks()) silent += t->loading.load() ? 1 : 0;
+    const int during = countPlugins(), queued = (int) pendingPlugins.size();
+    t0 = Time::getMillisecondCounterHiRes();
+    completePendingLoads();
+    const double restMs = Time::getMillisecondCounterHiRes() - t0;
+    int stillSilent = engine.getMaster().loading.load() ? 1 : 0;
+    for (auto& t : engine.getTracks()) stillSilent += t->loading.load() ? 1 : 0;
+    String s;
+    s << "plugin prima " << before << ", subito dopo l'apertura " << during << " (in coda " << queued << ", tracce in attesa mute " << silent << ")\n"
+      << "finestra pronta dopo " << String (readyMs, 1) << " ms, plugin completati dopo altri " << String (restMs, 1) << " ms\n"
+      << "dopo: plugin " << countPlugins() << ", tracce ancora mute " << stillSilent
+      << ", sessione identica: " << (engine.createState()->toString() == stateBefore ? "si'" : "NO") << "\n";
+    tmp.deleteFile();
+    return s;
+}
+
+void MainComponent::cancelPendingLoads()
+{
+    pendingLoader.stopTimer();
+    pendingPlugins.clear();
+    pendingTotal = 0;
+}
+
+void MainComponent::loadNextPending()
+{
+    if (pendingPlugins.empty()) { pendingLoader.stopTimer(); return; }
+    auto p = std::move (pendingPlugins.front());
+    pendingPlugins.pop_front();
+    if (auto* t = trackByUid (p.trackUid))
+    {
+        showStatus ("Caricamento plugin " + String (pendingTotal - (int) pendingPlugins.size()) + "/" + String (pendingTotal)
+                    + ": " + p.desc.name + " (" + t->name + ")");
+        String err;
+        if (engine.addPlugin (*t, p.desc, err, &p.state, p.bypassed) == nullptr)
+            pendingErrors.add (t->name + ": " + p.desc.name + " (" + err + ")");
+        const bool more = std::any_of (pendingPlugins.begin(), pendingPlugins.end(), [uid = p.trackUid] (auto& q) { return q.trackUid == uid; });
+        if (! more) t->loading = false;   // catena completa: la traccia suona
+        if (auto* row = rowFor (t)) row->rebuildFx();
+    }
+    if (! pendingPlugins.empty())
+    {
+        if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();   // la finestra resta viva tra un plugin e l'altro
+        return;
+    }
+
+    pendingLoader.stopTimer();
+    for (auto& t : engine.getTracks()) t->loading = false;
+    engine.getMaster().loading = false;
+    rebuildRows();
+    pluginWatcher.changed = false;   // caricare non e' una modifica
+    showStatus ("Sessione pronta: " + String (pendingTotal) + " plugin in " + String ((int) (Time::getMillisecondCounter() - pendingStartMs)) + " ms");
+    pendingTotal = 0;
+    if (! pendingErrors.isEmpty())
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Alcuni plugin non sono stati caricati",
+                                          pendingErrors.joinIntoString ("\n"));
+}
+
+void MainComponent::completePendingLoads()
+{
+    // prima di salvare (o di toccare una catena) i plugin devono esserci tutti: mai salvare una sessione a meta'
+    while (! pendingPlugins.empty()) loadNextPending();
+}
+
 bool MainComponent::saveToFile (const File& f)
 {
+    completePendingLoads();
     auto xml = engine.createState();
     return xml->writeTo (f);
 }
@@ -2136,6 +2269,7 @@ void MainComponent::newProject()
     {
         if (safe == nullptr) return;
         safe->clearUndo();
+        safe->cancelPendingLoads();
         safe->pluginWindows.clear();
         safe->selectedTrack = nullptr;
         safe->engine.clearAll();
@@ -2370,6 +2504,7 @@ void MainComponent::migrateLegacyPresets()
 
 void MainComponent::snapshotActivePreset (Track& t)
 {
+    completePendingLoads();
     if (t.activePreset.isEmpty() || t.presetIncomplete) return;   // non rovinare un preset caricato a meta'
     const auto f = presetFile (t.activePreset);
     if (f.existsAsFile())
@@ -2550,6 +2685,7 @@ void MainComponent::importAuditionSession (const File& f)
     if (tracks.empty()) { showWarnings ("Importa da Audition", { error.isNotEmpty() ? error : "Nessuna traccia trovata" }); return; }
 
     clearUndo();
+    cancelPendingLoads();
     selectedTrack = nullptr;
     pluginWindows.clear();
     rows.clear();
@@ -2587,6 +2723,7 @@ void MainComponent::importAuditionSession (const File& f)
 
 void MainComponent::importChainInto (Track& track, const File& f)
 {
+    completePendingLoads();
     markDirty();
     if (f.hasFileExtension ("sesx"))
     {

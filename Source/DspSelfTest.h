@@ -315,6 +315,22 @@ namespace DspSelfTest
             for (int b = 0; b < 3; ++b) { setParam (*m, "ratio" + String (b), 4.0f); setParam (*m, "thr" + String (b), -30.0f); }
             AudioBuffer<float> b (2, 256); int64 k = 0;
             for (int bl = 0; bl < 200; ++bl) { sine (b, k, 1000, 1000, 0.5f); m->processBlock (b, midi); }
+            // look-ahead: un colpo improvviso a 1 kHz. Senza look-ahead il primo picco passa, con 5 ms viene preso
+            for (float la : { 0.0f, 5.0f })
+            {
+                auto m2 = makeFx (6, 256);
+                for (int bb = 0; bb < 3; ++bb) { setParam (*m2, "ratio" + String (bb), 20.0f); setParam (*m2, "thr" + String (bb), -30.0f); setParam (*m2, "att" + String (bb), 1.0f); }
+                setParam (*m2, "lookahead", la);
+                AudioBuffer<float> bb2 (2, 256); int64 kk = 0; float firstPeak = 0;
+                for (int bl = 0; bl < 40; ++bl)
+                {
+                    sine (bb2, kk, 1000, 1000, bl >= 20 ? 0.8f : 0.0f);
+                    m2->processBlock (bb2, midi);
+                    if (bl >= 20 && bl < 23) firstPeak = jmax (firstPeak, bb2.getMagnitude (0, 0, 256));
+                }
+                log << "Multibanda 20:1, colpo improvviso a -2 dBFS, look-ahead " << String (la, 0) << " ms: picco in uscita "
+                    << String (Decibels::gainToDecibels (firstPeak), 1) << " dBFS, latenza " << m2->getLatencySamples() << " campioni\n";
+            }
             log << "Multibanda 4:1 a -30 dB, 1 kHz forte: riduzione banda media " << String (dynamic_cast<AuditionFx::EffectBase&> (*m).meterB.load(), 1) << " dB\n";
         }
         {   // de-esser: 7 kHz forte ridotto, 200 Hz intatto
@@ -425,7 +441,7 @@ namespace DspSelfTest
         String log;
         std::vector<float> outs[2];
         double secs[2] {}, worst[2] {};
-        int parallel[2] {};
+        int parallel[2] {}, overloadCount[2] {};
         for (int mc = 0; mc < 2; ++mc)
         {
             AudioPluginFormatManager fm;
@@ -467,6 +483,7 @@ namespace DspSelfTest
                 for (int i = 0; i < 256; ++i) outs[mc].push_back (out.getSample (0, i));
             }
             if (mc == 1) log << "Thread di supporto: " << engine.numWorkerThreads() << "\n";
+            overloadCount[mc] = engine.overloads.load();
         }
         float maxDiff = 0;
         for (size_t i = 0; i < outs[0].size(); ++i) maxDiff = jmax (maxDiff, std::abs (outs[0][i] - outs[1][i]));
@@ -474,7 +491,7 @@ namespace DspSelfTest
         for (int mc = 0; mc < 2; ++mc)
             log << (mc == 0 ? "Un core:   " : "Piu' core: ") << "CPU media " << String (secs[mc] / 5.0 * 100.0, 1) << "% del tempo reale"
                 << ", blocco peggiore " << String (worst[mc] * 1000.0, 2) << " ms su " << String (blockMs, 2) << " ms"
-                << ", blocchi in parallelo " << parallel[mc] << "\n";
+                << ", blocchi in parallelo " << parallel[mc] << ", blocchi troppo lenti (rilevati) " << overloadCount[mc] << "\n";
         log << "Differenza tra le due uscite: " << String (maxDiff, 8) << " (ideale 0)\n";
         return log;
     }

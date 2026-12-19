@@ -53,6 +53,27 @@ namespace StartupTest
         auto errors = engine.loadState (*xml, [] (const PluginDescription& dd) { return dd; }, [] (int) { return Colours::white; });
         out << "Caricamento completo del progetto (seconda volta): " << String (now() - t, 1) << " ms\n";
         if (! errors.isEmpty()) out << "Errori: " << errors.joinIntoString ("; ") << "\n";
+
+        // avvio progressivo (come all'apertura del programma): tracce subito, plugin dopo
+        std::vector<AudioEngine::PendingPlugin> pending;
+        t = now();
+        engine.loadState (*xml, [] (const PluginDescription& dd) { return dd; }, [] (int) { return Colours::white; }, &pending);
+        out << "\nAvvio progressivo: finestra utilizzabile dopo " << String (now() - t, 1) << " ms, poi " << (int) pending.size() << " plugin in coda\n";
+        double longest = 0.0;
+        t = now();
+        for (auto& p : pending)
+        {
+            Track* tr = nullptr;
+            if (engine.getMaster().uid == p.trackUid) tr = &engine.getMaster();
+            for (auto& x : engine.getTracks()) if (x->uid == p.trackUid) tr = x.get();
+            if (tr == nullptr) continue;
+            String err;
+            const double t1 = now();
+            engine.addPlugin (*tr, p.desc, err, &p.state, p.bypassed);
+            longest = jmax (longest, now() - t1);
+        }
+        out << "Plugin completati dopo altri " << String (now() - t, 1) << " ms (passo piu' lungo, durante il quale la finestra non risponde: "
+            << String (longest, 1) << " ms)\n";
         return out;
     }
 }
