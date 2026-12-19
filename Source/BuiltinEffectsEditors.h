@@ -329,6 +329,50 @@ namespace AuditionFx
         float last = std::numeric_limits<float>::quiet_NaN();
     };
 
+    class DynamicBandEditor : public EditorBase
+    {
+    public:
+        explicit DynamicBandEditor (DynamicBand& d) : EditorBase (d, 600, 506), p (d)
+        {
+            rows = { &knob (*d.lowF, "Inizio banda:", false), &knob (*d.highF, "Fine banda:", false),
+                     &knob (*d.threshold, "Soglia:", false), &knob (*d.range, "Range:", false),
+                     &knob (*d.ratio, "Rapporto:", false), &knob (*d.knee, "Ginocchio (knee):", false),
+                     &knob (*d.attack, "Attacco:", false), &knob (*d.release, "Rilascio:", false),
+                     &knob (*d.lookahead, "Look-ahead:", false), &knob (*d.outGain, "Guadagno di output:", false) };
+            rows[0]->setTooltip ("Banda compressa: passa-alto Linkwitz-Riley 24 dB/ottava a questa frequenza.");
+            rows[1]->setTooltip ("Banda compressa: passa-basso Linkwitz-Riley 24 dB/ottava a questa frequenza.");
+            rows[3]->setTooltip ("Riduzione massima della banda.");
+            rows[8]->setTooltip ("Il compressore vede i picchi in anticipo. E' anche la latenza dell'effetto (1 ms = 48 campioni a 48 kHz).");
+            resized();
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (14);
+            r.removeFromBottom (18);
+            for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
+            r.removeFromTop (8);
+            info = r.removeFromTop (36).withTrimmedLeft (156);
+        }
+        void paintExtra (Graphics& g) override
+        {
+            g.setColour (Palette::textDim);
+            g.setFont (FontOptions (12.0f));
+            g.drawFittedText ("Riduzione " + String (p.meterA.load(), 1) + " dB. Latenza " + String (p.getLatencySamples() * 1000.0 / jmax (1.0, p.getSampleRate()), 2)
+                              + " ms. A riposo il segnale passa intatto: la fase cambia solo mentre comprime.", info, Justification::topLeft, 2);
+        }
+        void repaintChanged() override
+        {
+            const float v = std::round (p.meterA.load() * 10.0f);
+            if (v != last) { last = v; repaint(); }
+        }
+    private:
+        DynamicBand& p;
+        std::vector<Slider*> rows;
+        Rectangle<int> info;
+        float last = std::numeric_limits<float>::quiet_NaN();
+    };
+
+    inline AudioProcessorEditor* DynamicBand::createEditor()         { return new DynamicBandEditor (*this); }
     inline AudioProcessorEditor* VoiceDeepener::createEditor()       { return new VoiceDeepenerEditor (*this); }
     inline AudioProcessorEditor* StereoWider::createEditor()         { return new WiderEditor (*this); }
     inline AudioProcessorEditor* MultibandCompressor::createEditor() { return new MultibandEditor (*this); }

@@ -490,6 +490,11 @@ namespace PluginProbe
 
     /** Confronto su una registrazione vera: spettrogrammi in terzi d'ottava, livello nel tempo, ritardo effettivo. */
     inline bool sweepTiming = false;
+    /** Modalita' "dinamica": parametri da cambiare prima della misura, "indice=valore normalizzato,..." */
+    inline String overrides;
+    inline double stepFreq = 300.0;   // "f=..." nelle sostituzioni
+    inline bool stepOnly = false;     // "solo=1": solo i salti di livello
+    inline bool phaseOnly = false;    // "fase=1": fase del tono a riposo e compresso
     inline String compareFile (AudioPluginInstance& ref, int procIdx, int modeIdx, const File& wav, float amountPct, int modeSel)
     {
         String out;
@@ -794,6 +799,275 @@ namespace PluginProbe
         return out;
     }
 
+
+    /** Ampiezza di una sinusoide di frequenza f nel tratto [from, from+len) (Goertzel). */
+    inline double toneAmp (const Vec& v, size_t from, size_t len, double f, double sr)
+    {
+        const double w = MathConstants<double>::twoPi * f / sr;
+        double re = 0, im = 0;
+        for (size_t i = 0; i < len && from + i < v.size(); ++i)
+        {
+            const double x = v[from + i];
+            re += x * std::cos (w * (double) (from + i));
+            im += x * std::sin (w * (double) (from + i));
+        }
+        return 2.0 * std::sqrt (re * re + im * im) / (double) len;
+    }
+
+    inline std::complex<double> toneVec (const Vec& v, size_t from, size_t len, double f, double sr)
+    {
+        const double w = MathConstants<double>::twoPi * f / sr;
+        std::complex<double> acc;
+        for (size_t i = 0; i < len && from + i < v.size(); ++i)
+            acc += (double) v[from + i] * std::polar (1.0, -w * (double) (from + i));
+        return acc;
+    }
+
+    /** Compressori: ritardo reale, curva statica per frequenza e livello, risposta a salti di livello.
+        Righe per la lettura a macchina: LAT, STATIC f livello guadagno, STEP nome t_ms guadagno. */
+    inline String dynProbe (AudioPluginInstance& p)
+    {
+        String s;
+        const double sr = 48000.0;
+        Probe pr { p };
+        auto nz = noise (sr, 2.0, 0.05);
+        auto on = pr.run (nz);
+        s << "LAT " << measureDelay (nz, on, sr) << "\n";
+        const double freqs[] = { 60, 100, 130, 158, 200, 250, 316, 400, 500, 632, 800, 1000, 1500, 2500, 5000 };
+        if (phaseOnly)
+        {
+            for (double f : freqs)
+                for (int L : { -60, -12, -6, 0 })
+                {
+                    auto in = sine (sr, 0.9, f, std::pow (10.0, L / 20.0));
+                    auto o = pr.run (in);
+                    const size_t from = (size_t) (0.5 * sr), len = (size_t) (0.4 * sr);
+                    const auto h = toneVec (o, from, len, f, sr) / toneVec (in, from, len, f, sr);
+                    s << "PHASE " << f << " " << L << " " << String (db (std::abs (h)), 3) << " " << String (std::arg (h) * 180.0 / MathConstants<double>::pi, 2) << "\n";
+                }
+            return s;
+        }
+        if (! stepOnly) for (double f : freqs)
+        {
+            for (int L = -72; L <= 0; L += 3)
+            {
+                const double amp = std::pow (10.0, L / 20.0);
+                auto in = sine (sr, 0.9, f, amp);
+                auto o = pr.run (in);
+                const size_t from = (size_t) (0.5 * sr), len = (size_t) (0.4 * sr);
+                const double g = toneAmp (o, from, len, f, sr) / jmax (1.0e-12, toneAmp (in, from, len, f, sr));
+                s << "STATIC " << f << " " << L << " " << String (db (g), 3) << "\n";
+            }
+        }
+        // salti di livello su un tono nella banda: guadagno istantaneo (demodulazione) ogni ms
+        const double fT = stepFreq;
+        const int d = measureDelay (nz, on, sr);
+        struct StepDef { const char* name; double a, b; };
+        for (auto st : { StepDef { "su-50-10", -50, -10 }, StepDef { "su-36-16", -36, -16 }, StepDef { "su-30-24", -30, -24 } })
+        {
+            const double secA = 1.0, secB = 0.8, secC = 1.2;
+            Vec in ((size_t) ((secA + secB + secC) * sr));
+            Vec env (in.size());
+            for (size_t i = 0; i < in.size(); ++i)
+            {
+                const double t = (double) i / sr;
+                const double lv = (t < secA || t >= secA + secB) ? st.a : st.b;
+                env[i] = (float) std::pow (10.0, lv / 20.0);
+                in[i] = (float) (env[i] * std::sin (MathConstants<double>::twoPi * fT * t));
+            }
+            auto o = pr.run (in);
+            const int win = jmax (8, (int) std::round (sr / fT) * 2);   // due periodi
+            auto gainAt = [&] (double tSec)
+            {
+                const size_t c = (size_t) (tSec * sr) + (size_t) jmax (0, d);
+                if (c < (size_t) win || c + (size_t) win >= o.size()) return 0.0;
+                const size_t from = c - (size_t) win / 2;
+                const double a = toneAmp (o, from, (size_t) win, fT, sr);
+                const double e = env[(size_t) (tSec * sr)];
+                return db (a / e);
+            };
+            for (int q = -80; q <= 2800; q += (q < 200 ? 1 : 20)) s << "STEP " << st.name << " up " << (q * 0.25) << " " << String (gainAt (secA + q * 0.00025), 3) << "\n";
+            for (int q = -80; q <= 4400; q += (q < 400 ? 1 : 20)) s << "STEP " << st.name << " down " << (q * 0.25) << " " << String (gainAt (secA + secB + q * 0.00025), 3) << "\n";
+        }
+        if (stepOnly) return s;
+        // rilevatore: rumore rosa-ish in banda contro sinusoide di pari RMS (picco o RMS?)
+        for (int L = -40; L <= -10; L += 6)
+        {
+            const double rmsT = std::pow (10.0, L / 20.0);
+            auto sq = sine (sr, 0.9, fT, rmsT * std::sqrt (2.0));
+            Vec sqw (sq.size());
+            for (size_t i = 0; i < sq.size(); ++i) sqw[i] = (float) (sq[i] >= 0 ? rmsT : -rmsT);   // onda quadra stesso RMS
+            auto o1 = pr.run (sq);
+            const double g1 = toneAmp (o1, (size_t) (0.5 * sr), (size_t) (0.4 * sr), fT, sr) / toneAmp (sq, (size_t) (0.5 * sr), (size_t) (0.4 * sr), fT, sr);
+            auto o2 = pr.run (sqw);
+            const double g2 = toneAmp (o2, (size_t) (0.5 * sr), (size_t) (0.4 * sr), fT, sr) / toneAmp (sqw, (size_t) (0.5 * sr), (size_t) (0.4 * sr), fT, sr);
+            s << "DETECT " << L << " sine " << String (db (g1), 3) << " square " << String (db (g2), 3) << "\n";
+        }
+        // due toni nella banda (picco = somma delle ampiezze, RMS piu' basso): picco o media?
+        for (int L = -40; L <= -4; L += 3)
+        {
+            const double a = std::pow (10.0, L / 20.0) / 2.0;
+            Vec in ((size_t) (0.9 * sr));
+            for (size_t i = 0; i < in.size(); ++i) in[i] = (float) (a * (std::sin (MathConstants<double>::twoPi * 300.0 * (double) i / sr) + std::sin (MathConstants<double>::twoPi * 370.0 * (double) i / sr)));
+            auto o = pr.run (in);
+            const size_t from = (size_t) (0.5 * sr), len = (size_t) (0.4 * sr);
+            s << "DUO " << L << " " << String (db (toneAmp (o, from, len, 300.0, sr) / toneAmp (in, from, len, 300.0, sr)), 3)
+              << " " << String (db (toneAmp (o, from, len, 370.0, sr) / toneAmp (in, from, len, 370.0, sr)), 3) << "\n";
+        }
+        // rumore nella banda a vari livelli (picco del rumore filtrato molto piu' alto della sua media)
+        for (int L = -46; L <= -16; L += 3)
+        {
+            Vec in ((size_t) (1.2 * sr)); Random r (11);
+            double lp1 = 0, lp2 = 0, hp = 0, prev = 0;
+            for (auto& x : in)
+            {
+                const double w = r.nextFloat() * 2.0 - 1.0;
+                lp1 += 0.06 * (w - lp1); lp2 += 0.06 * (lp1 - lp2);        // passa-basso ~ 500 Hz
+                hp = 0.98 * (hp + lp2 - prev); prev = lp2;                    // passa-alto ~ 150 Hz
+                x = (float) hp;
+            }
+            double e = 0; for (auto x : in) e += (double) x * x;
+            const double gg = std::pow (10.0, L / 20.0) / std::sqrt (e / (double) in.size());
+            for (auto& x : in) x = (float) (x * gg);
+            auto o = pr.run (in);
+            double eo = 0, ei = 0; for (size_t i = (size_t) (0.6 * sr); i + 2000 < in.size(); ++i) { ei += (double) in[i] * in[i]; }
+            const int dd = measureDelay (nz, on, sr);
+            for (size_t i = (size_t) (0.6 * sr); i + 2000 < in.size(); ++i) { const double v = o[i + (size_t) jmax (0, dd)]; eo += v * v; }
+            s << "NOISE " << L << " " << String (10.0 * std::log10 (eo / ei), 3) << "\n";
+        }
+        return s;
+    }
+
+    /** Griglia della curva statica a 316 Hz (centro banda): per ogni combinazione di parametri, guadagno per livello. */
+    inline String curveGrid (AudioPluginInstance& p, const Array<AudioProcessorParameter*>& params)
+    {
+        String s;
+        const double sr = 48000.0, f = 316.0;
+        Probe pr { p };
+        const float knees[] = { 0.0f, 0.0625f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f };          // 0 3 6 12 18 24 30 36 dB
+        const float ranges[] = { 0.4875f, 0.475f, 0.45f, 0.425f, 0.4f, 0.35f, 0.3f, 0.2f, 0.1f, 0.0f };  // -0.75 -1.5 -3 -4.5 -6 -9 -12 -18 -24 -30
+        const float ratios[] = { 0.1f, 0.2f, 0.3f, 0.45f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f };
+        params[6]->setValueNotifyingHost (1.0f / 3.0f);   // soglia -40 dB: si arriva a 40 dB sopra soglia
+        for (float rt : ratios) for (float kn : knees) for (float rg : ranges)
+        {
+            params[11]->setValueNotifyingHost (kn); params[7]->setValueNotifyingHost (rg); params[8]->setValueNotifyingHost (rt);
+            s << "CURVE thr " << params[6]->getCurrentValueAsText() << " knee " << params[11]->getCurrentValueAsText() << " range " << params[7]->getCurrentValueAsText() << " ratio " << params[8]->getCurrentValueAsText() << " :";
+            for (int L2 = -120; L2 <= 0; L2 += 3)
+            {
+                const double L = L2 * 0.5;
+                const double amp = std::pow (10.0, L / 20.0);
+                auto in = sine (sr, 0.6, f, amp);
+                auto o = pr.run (in);
+                const size_t from = (size_t) (0.35 * sr), len = (size_t) (0.2 * sr);
+                s << " " << String (db (toneAmp (o, from, len, f, sr) / toneAmp (in, from, len, f, sr)), 3);
+            }
+            s << "\n";
+        }
+        return s;
+    }
+
+    /** Voce reale: il plug-in della sessione contro il nostro compressore di banda (impostazioni predefinite = quelle
+        della sessione), a vari livelli d'ingresso. Uscite allineate con la latenza misurata di ciascuno. */
+    /** "indice=valore,..." (valore normalizzato, o "@reale"). */
+    inline void applyOverrides (AudioPluginInstance& p, const String& list)
+    {
+        auto& params = p.getParameters();
+        for (auto& kv : StringArray::fromTokens (list, ",", ""))
+        {
+            const int i = kv.upToFirstOccurrenceOf ("=", false, false).trim().getIntValue();
+            const auto val = kv.fromFirstOccurrenceOf ("=", false, false).trim();
+            if (! isPositiveAndBelow (i, params.size()) || val.isEmpty()) continue;
+            if (val.startsWithChar ('@')) { if (auto* rp = dynamic_cast<RangedAudioParameter*> (params[i])) rp->setValueNotifyingHost (rp->convertTo0to1 (val.substring (1).getFloatValue())); }
+            else params[i]->setValueNotifyingHost (val.getFloatValue());
+        }
+    }
+
+    inline String compareDynFile (AudioPluginInstance& ref, const File& wav)
+    {
+        String s;
+        AudioFormatManager afm; afm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> rd (afm.createReaderFor (wav));
+        if (rd == nullptr) return "File audio non leggibile\n";
+        const double sr = 48000.0;
+        const int total = (int) jmin<int64> (rd->lengthInSamples, (int64) (rd->sampleRate * 60));
+        AudioBuffer<float> fb ((int) rd->numChannels, total);
+        rd->read (&fb, 0, total, 0, true, true);
+        Vec base ((size_t) total);
+        for (int i = 0; i < total; ++i) { float v = 0; for (int c = 0; c < fb.getNumChannels(); ++c) v += fb.getSample (c, i); base[(size_t) i] = v / (float) fb.getNumChannels(); }
+        double act = 0; int na = 0;
+        for (size_t i = 0; i + 480 < base.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += base[i + k] * base[i + k]; e /= 480; if (e > 1e-6) { act += e; ++na; } }
+        const double baseRms = std::sqrt (act / jmax (1, na) + 1e-20);
+        s << "File: " << wav.getFileName() << ", " << String (total / rd->sampleRate, 1) << " s\n";
+
+        auto mine = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[10]));
+        mine->setRateAndBufferSizeDetails (sr, 256);
+        // BQ_SELF=1: riferimento = un'altra copia del nostro (per tarare quanto pesa una piccola differenza)
+        std::unique_ptr<AudioPluginInstance> mine2;
+        if (SystemStats::getEnvironmentVariable ("BQ_SELF", "0") == "1")
+        {
+            mine2 = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[10]));
+            mine2->setRateAndBufferSizeDetails (sr, 256);
+        }
+        auto& refP = mine2 != nullptr ? *mine2 : ref;
+        applyOverrides (refP, SystemStats::getEnvironmentVariable ("BQ_OVR", ""));
+        applyOverrides (*mine, SystemStats::getEnvironmentVariable ("BQ_OVM", ""));
+        mine->prepareToPlay (sr, 256);
+        if (mine2 != nullptr) mine2->prepareToPlay (sr, 256);
+        Probe pr { refP }, pm { *mine };
+        // ritardi misurati sul rumore
+        Vec nz (48000); { Random r (7); for (auto& x : nz) x = (r.nextFloat() * 2.0f - 1.0f) * 0.01f; }
+        const int dR = measureDelay (nz, pr.run (nz), sr), dM = measureDelay (nz, pm.run (nz), sr);
+        s << "Ritardo riferimento " << dR << ", nostro " << dM << " campioni\n";
+        // tono fisso: differenza a regime e armoniche (ondulazione del guadagno dentro il periodo)
+        for (double f : { 200.0, 300.0, 500.0 })
+        {
+            auto in = sine (sr, 1.0, f, std::pow (10.0, -10.0 / 20.0));
+            auto oR = pr.run (in), oM = pm.run (in);
+            const size_t from = (size_t) (0.5 * sr), len = (size_t) (0.4 * sr);
+            double eRes = 0, eIn = 0;
+            for (size_t i = from; i < from + len; ++i) { const double d = oR[i + (size_t) dR] - oM[i + (size_t) dM]; eRes += d * d; eIn += (double) in[i] * in[i]; }
+            Vec aR (oR.begin() + dR, oR.end()), aM (oM.begin() + dM, oM.end());
+            s << "TONO " << f << " Hz: differenza " << String (10.0 * std::log10 (eRes / eIn + 1e-30), 1) << " dB; armoniche rif/nostro (dB sotto il tono):";
+            for (int h = 2; h <= 4; ++h)
+                s << " " << h << "f " << String (db (toneAmp (aR, from, len, f * h, sr) / toneAmp (aR, from, len, f, sr)), 1) << "/" << String (db (toneAmp (aM, from, len, f * h, sr) / toneAmp (aM, from, len, f, sr)), 1);
+            s << "\n";
+        }
+        for (double lv : { -30.0, -24.0, -18.0, -12.0 })
+        {
+            Vec in (base.size());
+            const double g = std::pow (10.0, lv / 20.0) / baseRms;
+            for (size_t i = 0; i < in.size(); ++i) in[i] = (float) (base[i] * g);
+            auto oR = pr.run (in), oM = pm.run (in);
+            double eIn = 0, eEffR = 0, eEffM = 0, eRes = 0, maxRes = 0;
+            size_t n = 0;
+            for (size_t i = 0; i + (size_t) jmax (dR, dM) < in.size(); ++i)
+            {
+                const double x = in[i], r = oR[i + (size_t) dR], m = oM[i + (size_t) dM];
+                eIn += x * x; eEffR += (r - x) * (r - x); eEffM += (m - x) * (m - x); eRes += (r - m) * (r - m);
+                maxRes = jmax (maxRes, std::abs (r - m)); ++n;
+            }
+            auto dbE = [n] (double e) { return 10.0 * std::log10 (e / jmax ((size_t) 1, n) + 1e-30); };
+            if (lv == -24.0 && SystemStats::getEnvironmentVariable ("BQ_FRAMES", "0") == "1")
+            {
+                const int F = 240;
+                for (size_t f0 = 0; f0 + F + (size_t) jmax (dR, dM) < in.size(); f0 += F)
+                {
+                    double a = 0, er = 0, em = 0, dot = 0, rs = 0;
+                    for (size_t i = f0; i < f0 + F; ++i)
+                    {
+                        const double x = in[i], r = oR[i + (size_t) dR] - x, m = oM[i + (size_t) dM] - x;
+                        a += x * x; er += r * r; em += m * m; dot += r * m; rs += (r - m) * (r - m);
+                    }
+                    s << "FR " << (int) (f0 / F) << " " << String (a, 9) << " " << String (er, 12) << " " << String (em, 12) << " " << String (dot, 12) << " " << String (rs, 12) << "\n";
+                }
+            }
+            s << "VOCE livello " << lv << " dBFS: ingresso " << String (dbE (eIn), 1) << " dB, effetto rif " << String (dbE (eEffR), 1)
+              << " nostro " << String (dbE (eEffM), 1) << " dB, differenza " << String (dbE (eRes), 1) << " dB (" << String (dbE (eRes) - dbE (eIn), 1)
+              << " dB sotto il segnale, " << String (dbE (eRes) - dbE (eEffR), 1) << " dB sotto l'effetto), picco differenza " << String (db (maxRes), 1) << " dBFS\n";
+        }
+        return s;
+    }
+
     inline String run (const File& project, const String& nameSub, bool detailed = false, bool cmp = false, const File& wav = {}, int bands = 0)
     {
         String out;
@@ -806,6 +1080,15 @@ namespace PluginProbe
         auto* scratch = engine.addTrack ("analisi", Colours::white);
 
         PluginSlot* slot = nullptr;
+        std::unique_ptr<AudioPluginInstance> own;   // "interno:<guid>": effetto integrato invece di uno della sessione
+        if (nameSub.startsWith ("interno:"))
+        {
+            for (auto& inf : AuditionFx::infos())
+                if (String (inf.guid) == nameSub.substring (8)) own = AuditionFx::create (AuditionFx::describe (inf));
+            if (own == nullptr) return "Effetto integrato non trovato\n";
+            out << "Effetto integrato: " << own->getName() << "\n";
+        }
+        else
         for (auto* tr : xml->getChildIterator())
             for (auto* s : tr->getChildWithTagNameIterator ("SLOT"))
             {
@@ -818,8 +1101,8 @@ namespace PluginProbe
                 out << "Plugin: " << desc.descriptiveName << " (" << desc.manufacturerName << ", " << desc.pluginFormatName << " " << desc.version
                     << ", categoria " << desc.category << ") traccia " << tr->getStringAttribute ("name") << (slot == nullptr ? "  ERRORE " + err : String()) << "\n";
             }
-        if (slot == nullptr || slot->instance == nullptr) return out + "Plugin non trovato o non caricato\n";
-        auto& p = *slot->instance;
+        if (own == nullptr && (slot == nullptr || slot->instance == nullptr)) return out + "Plugin non trovato o non caricato\n";
+        auto& p = own != nullptr ? *own : *slot->instance;
         const double sr = 48000.0;
         p.setNonRealtime (false);
         p.prepareToPlay (sr, 256);
@@ -844,6 +1127,30 @@ namespace PluginProbe
         {
             int modeIdx = -1;
             for (int i = 0; i < params.size(); ++i) if (params[i]->getName (64).containsIgnoreCase ("mode")) modeIdx = i;
+            if (bands == 6) return out + curveGrid (p, params);
+            if (bands == 7) return out + compareDynFile (p, wav);
+            if (bands == 5)
+            {
+                for (auto& kv : StringArray::fromTokens (overrides, ",", ""))
+                {
+                    const auto key = kv.upToFirstOccurrenceOf ("=", false, false).trim();
+                    if (key == "f") { stepFreq = kv.fromFirstOccurrenceOf ("=", false, false).getDoubleValue(); continue; }
+                    if (key == "solo") { stepOnly = true; continue; }
+                    if (key == "fase") { phaseOnly = true; continue; }
+                    const int i = key.getIntValue();
+                    if (isPositiveAndBelow (i, params.size()))
+                    {
+                        const auto val = kv.fromFirstOccurrenceOf ("=", false, false).trim();
+                        if (val.startsWithChar ('@'))   // valore reale (Hz, dB, ...) invece che normalizzato
+                        {
+                            if (auto* rp = dynamic_cast<RangedAudioParameter*> (params[i])) rp->setValueNotifyingHost (rp->convertTo0to1 (val.substring (1).getFloatValue()));
+                        }
+                        else params[i]->setValueNotifyingHost (val.getFloatValue());
+                        out << "SET [" << i << "] " << params[i]->getName (64) << " = " << params[i]->getCurrentValueAsText() << "\n";
+                    }
+                }
+                return out + dynProbe (p);
+            }
             if (bands == 4)
             {
                 params[jmax (0, knob)]->setValueNotifyingHost (0.46f);

@@ -30,13 +30,13 @@ namespace AuditionFx
 {
     using namespace juce;
 
-    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener };
+    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener, dynamicBand };
     struct Info { Kind kind; const char* guid; const char* name; bool audition; };
 
-    inline const std::array<Info, 10>& infos()
+    inline const std::array<Info, 11>& infos()
     {
         // i primi 5 hanno indici fissi (usati altrove); i nuovi vanno sempre in fondo
-        static const std::array<Info, 10> list { {
+        static const std::array<Info, 11> list { {
             { Kind::dynamics,     "1eee85a7-3087-439e-906d-dc6204330e25", "Dinamiche", true },
             { Kind::parametricEQ, "8edcd326-33de-4a4d-985b-f1bf48ed1427", "Equalizzatore parametrico", true },
             { Kind::compressor,   "2da3e2bc-5005-481c-bbeb-7689d3169edf", "Compressore a banda singola", true },
@@ -46,7 +46,8 @@ namespace AuditionFx
             { Kind::multiband,    "bq-multiband-compressor", "Compressore multibanda", false },
             { Kind::deesser,      "bq-deesser", "De-esser", false },
             { Kind::denoise,      "bq-noise-reduction", "Riduzione rumore", false },
-            { Kind::deepener,     "bq-voice-deepener", "Voce profonda", false } } };
+            { Kind::deepener,     "bq-voice-deepener", "Voce profonda", false },
+            { Kind::dynamicBand,  "bq-dynamic-band", "Compressore di banda", false } } };
         return list;
     }
 
@@ -1170,6 +1171,7 @@ namespace AuditionFx
 #include "BuiltinEffects.h"
 #include "NoiseReduction.h"
 #include "VoiceDeepener.h"
+#include "DynamicBand.h"
 namespace AuditionFx
 {
 
@@ -1190,6 +1192,7 @@ namespace AuditionFx
             case Kind::deesser:      return std::make_unique<DeEsser> (*info);
             case Kind::denoise:      return std::make_unique<NoiseReduction> (*info);
             case Kind::deepener:     return std::make_unique<VoiceDeepener> (*info);
+            case Kind::dynamicBand:  return std::make_unique<DynamicBand> (*info);
         }
         return nullptr;
     }

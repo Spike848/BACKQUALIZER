@@ -120,7 +120,8 @@ public:
         if (args[0] == "--test-plugin" && args.size() > 3)
         {
             PluginProbe::sweepTiming = args.size() > 6 && args[6] == "tempi";
-            juce::File (args[3].unquoted()).replaceWithText (PluginProbe::run (juce::File (args[1].unquoted()), args[2].unquoted(), args.size() > 4 && args[4] == "dettagli", args.size() > 4 && args[4] == "confronta", args.size() > 5 && args[4] == "voce" ? juce::File (args[5].unquoted()) : juce::File(), args.size() > 4 && args[4] == "bande" ? 1 : args.size() > 4 && args[4] == "mappa" ? 2 : args.size() > 4 && args[4] == "mappa-nostro" ? 3 : args.size() > 4 && args[4] == "impulso" ? 4 : 0));
+            PluginProbe::overrides = args.size() > 5 && args[4] == "dinamica" ? args[5].unquoted() : juce::String();
+            juce::File (args[3].unquoted()).replaceWithText (PluginProbe::run (juce::File (args[1].unquoted()), args[2].unquoted(), args.size() > 4 && args[4] == "dettagli", args.size() > 4 && args[4] == "confronta", args.size() > 5 && (args[4] == "voce" || args[4] == "voce-dinamica") ? juce::File (args[5].unquoted()) : juce::File(), args.size() > 4 && args[4] == "bande" ? 1 : args.size() > 4 && args[4] == "mappa" ? 2 : args.size() > 4 && args[4] == "mappa-nostro" ? 3 : args.size() > 4 && args[4] == "impulso" ? 4 : args.size() > 4 && args[4] == "dinamica" ? 5 : args.size() > 4 && args[4] == "curve" ? 6 : args.size() > 4 && args[4] == "voce-dinamica" ? 7 : 0));
             quit();
             return;
         }
