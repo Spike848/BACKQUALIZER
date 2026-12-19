@@ -5,6 +5,8 @@
 /** Misura quanto costa aprire un progetto: lettura del file e caricamento di ogni plugin.
     Uso: BACKQUALIZER.exe --test-startup "progetto.bmlive" "risultato.txt"
     Non apre la scheda audio: i plugin vengono creati e preparati come all'avvio. */
+double bqProcessMemoryMB();   // WinUtil.cpp
+
 namespace StartupTest
 {
     using namespace juce;
@@ -74,6 +76,50 @@ namespace StartupTest
         }
         out << "Plugin completati dopo altri " << String (now() - t, 1) << " ms (passo piu' lungo, durante il quale la finestra non risponde: "
             << String (longest, 1) << " ms)\n";
+
+        // CPU di ogni plugin con audio vero (10 s di voce finta: rumore + toni), tutte le tracce sull'ingresso 1-2.
+        // Nessuna scheda audio: si chiama il motore direttamente come farebbe il driver.
+        engine.sleepWhenSilent = false;
+        engine.getMaster().loading = false;
+        for (auto& tr : engine.getTracks())
+        {
+            tr->loading = false;          // caricamento progressivo finito
+            tr->mute = false;             // per la misura suonano tutte (anche quelle mute nella sessione)
+            tr->solo = false;
+            tr->inRoute = { "", 0, true };
+            engine.applyRouting (*tr, nullptr, nullptr, true, false);
+        }
+        out << "\nMemoria del processo con la sessione caricata: " << String (bqProcessMemoryMB(), 0) << " MB\n";
+        std::map<PluginSlot*, double> load;
+        AudioBuffer<float> in (2, 256), o (2, 256);
+        Random rnd (1);
+        const int blocks = 48000 * 10 / 256;
+        double total = 0.0, worst = 0.0;
+        for (int bl = 0; bl < blocks; ++bl)
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const double k = bl * 256.0 + i;
+                const float x = (rnd.nextFloat() - 0.5f) * 0.02f + 0.2f * (float) (std::sin (k * 0.02) * (0.5 + 0.5 * std::sin (k * 0.0003)));
+                in.setSample (0, i, x); in.setSample (1, i, x);
+            }
+            const double t1 = now();
+            engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, o.getArrayOfWritePointers(), 2, 256, {});
+            const double ms = now() - t1;
+            if (bl > 20) { total += ms; worst = jmax (worst, ms); }
+            for (auto* tr : [&] { std::vector<Track*> v; for (auto& x : engine.getTracks()) v.push_back (x.get()); v.push_back (&engine.getMaster()); return v; }())
+                for (auto& s : tr->plugins) load[s.get()] += s->cpuLoad.load();
+        }
+        out << "Audio (blocchi da 256 a 48 kHz = 5,33 ms): media " << String (total / (blocks - 21), 2) << " ms, peggiore "
+            << String (worst, 2) << " ms, CPU " << String (total / (blocks - 21) / 5.333 * 100.0, 1) << "% di un core\n";
+        out << "CPU per plugin (media, % del tempo di ogni blocco):\n";
+        std::vector<std::pair<double, String>> rows;
+        for (auto* tr : [&] { std::vector<Track*> v; for (auto& x : engine.getTracks()) v.push_back (x.get()); v.push_back (&engine.getMaster()); return v; }())
+            for (auto& s : tr->plugins)
+                rows.push_back ({ load[s.get()] / blocks * 100.0, "  " + tr->name + " / " + s->description.name
+                                  + " (latenza " + String (s->instance != nullptr ? s->instance->getLatencySamples() / 48.0 : 0.0, 1) + " ms)" });
+        std::sort (rows.begin(), rows.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+        for (auto& r : rows) out << r.second << ": " << String (r.first, 2) << "%\n";
         return out;
     }
 }

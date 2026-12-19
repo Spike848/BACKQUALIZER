@@ -513,6 +513,97 @@ namespace DspSelfTest
         return log;
     }
 
+    /** Mono automatico: L = R per 3 s, poi diversi per 3 s, poi di nuovo uguali. Confronto con l'elaborazione stereo sempre attiva. */
+    inline String autoMonoTest()
+    {
+        String log;
+        MidiBuffer midi;
+        for (int mode : { 0, 2 })
+        {
+            std::vector<float> outR[2];
+            double linkedSecs[2] {};
+            bool linkedSeen = false;
+            for (int f = 0; f < 2; ++f)
+            {
+                auto fx = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
+                setParam (*fx, "engine", (float) mode);
+                fx->setRateAndBufferSizeDetails (48000.0, 256);
+                fx->prepareToPlay (48000.0, 256);
+                auto* nr = dynamic_cast<AuditionFx::NoiseReduction*> (fx.get());
+                nr->autoMono = f == 0;
+                Random rnd (8), rnd2 (9);
+                AudioBuffer<float> b (2, 256);
+                int64 k = 0;
+                for (int bl = 0; bl < 48000 * 9 / 256; ++bl)
+                {
+                    const bool differ = bl >= 562 && bl < 1125;
+                    for (int i = 0; i < 256; ++i, ++k)
+                    {
+                        const float x = (rnd.nextFloat() - 0.5f) * 0.03f + 0.2f * (float) std::sin (k * 0.031);
+                        const float y = differ ? (rnd2.nextFloat() - 0.5f) * 0.03f + 0.2f * (float) std::sin (k * 0.047) : x;
+                        b.setSample (0, i, x); b.setSample (1, i, y);
+                    }
+                    const auto t0 = Time::getHighResolutionTicks();
+                    fx->processBlock (b, midi);
+                    if (bl >= 300 && bl < 550) linkedSecs[f] += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                    if (f == 0 && bl == 500 && nr->isAutoLinked()) linkedSeen = true;
+                    for (int i = 0; i < 256; ++i) outR[f].push_back (b.getSample (1, i));
+                }
+            }
+            // salti a destra nei passaggi (picco della differenza tra campioni vicini), rispetto allo stereo sempre attivo
+            auto jump = [] (const std::vector<float>& v, int from, int to)
+            {
+                float j = 0; for (int i = from + 1; i < to; ++i) j = jmax (j, std::abs (v[(size_t) i] - v[(size_t) i - 1])); return j;
+            };
+            const int t1 = 562 * 256, t2 = 1125 * 256, w = 48000 / 2;
+            log << "Mono automatico " << (mode == 0 ? "DeepFilterNet" : "Spettrale") << ": legato " << (linkedSeen ? "si'" : "NO")
+                << ", CPU nel tratto L = R " << String (linkedSecs[1] / (250 * 256 / 48000.0) * 100.0, 2) << "% -> " << String (linkedSecs[0] / (250 * 256 / 48000.0) * 100.0, 2)
+                << "%; salto massimo a destra nei passaggi " << String (jmax (jump (outR[0], t1 - 100, t1 + w), jump (outR[0], t2 - 100, t2 + w)), 3)
+                << " (stereo sempre: " << String (jmax (jump (outR[1], t1 - 100, t1 + w), jump (outR[1], t2 - 100, t2 + w)), 3) << ")\n";
+        }
+        return log;
+    }
+
+    /** Cambi rapidi: Canali Mono -> Stereo -> Mono in 100 ms e cambio di motore. Nessun salto oltre a quelli del segnale. */
+    inline String switchTest()
+    {
+        String log;
+        MidiBuffer midi;
+        auto fx = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
+        setParam (*fx, "engine", 2.0f);
+        fx->setRateAndBufferSizeDetails (48000.0, 256);
+        fx->prepareToPlay (48000.0, 256);
+        AudioBuffer<float> b (2, 256); Random rnd (3); int64 k = 0;
+        std::vector<float> outR;
+        float maxJump = 0;
+        for (int bl = 0; bl < 48000 * 4 / 256; ++bl)
+        {
+            if (bl == 200) setParam (*fx, "channels", 1.0f);
+            if (bl == 300) setParam (*fx, "channels", 0.0f);
+            if (bl == 318) setParam (*fx, "channels", 1.0f);   // di nuovo mono durante la sfumatura
+            if (bl == 400) setParam (*fx, "channels", 0.0f);
+            if (bl == 500) setParam (*fx, "engine", 1.0f);
+            for (int i = 0; i < 256; ++i, ++k)
+            {
+                const float x = 0.2f * (float) std::sin (k * 0.01), y = 0.2f * (float) std::sin (k * 0.013);
+                b.setSample (0, i, x); b.setSample (1, i, y);
+            }
+            fx->processBlock (b, midi);
+            if (bl == 505) dynamic_cast<AuditionFx::NoiseReduction*> (fx.get())->flushPendingForTest();   // come farebbe il thread dei messaggi
+            for (int i = 0; i < 256; ++i) outR.push_back (b.getSample (1, i));
+        }
+        auto jumpIn = [&] (int fromBl, int toBl)
+        {
+            float j = 0; for (int i = fromBl * 256 + 1; i < toBl * 256; ++i) j = jmax (j, std::abs (outR[(size_t) i] - outR[(size_t) i - 1])); return j;
+        };
+        for (size_t i = 48000; i < outR.size(); ++i) maxJump = jmax (maxJump, std::abs (outR[i] - outR[i - 1]));
+        log << "Cambi rapidi, salto massimo a destra (il segnale da solo arriva a circa 0.0026): prima dei cambi " << String (jumpIn (100, 199), 4)
+            << ", stereo->mono " << String (jumpIn (200, 299), 4) << ", mono->stereo->mono " << String (jumpIn (300, 399), 4)
+            << ", mono->stereo " << String (jumpIn (400, 499), 4) << ", cambio di motore " << String (jumpIn (500, 600), 4)
+            << "; latenza finale " << fx->getLatencySamples() << " campioni (RNNoise: 1440)\n";
+        return log;
+    }
+
     /** Costo di creazione della riduzione rumore: tempo e memoria per istanza, per motore. */
     inline String nrCreationTest()
     {
@@ -807,6 +898,10 @@ namespace DspSelfTest
         log << "\n== Piu' core (6 tracce con 40 compressori multibanda) ==\n" << multiCoreTest (false);
         mark ("Silenzio");
         log << "\n== Silenzio ==\n" << silenceTest();
+        mark ("Mono automatico");
+        log << "\n== Mono automatico ==\n" << autoMonoTest();
+        mark ("Cambi rapidi");
+        log << switchTest();
         mark ("Creazione");
         log << "\n== Creazione ==\n" << nrCreationTest();
         mark ("CPU (percentuale di un core)");

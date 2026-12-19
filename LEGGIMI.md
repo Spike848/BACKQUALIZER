@@ -159,4 +159,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - Motore spettrale con meta' CPU (circa 2,2% di un core in stereo), stesso risultato.
 - De-esser: a riposo (senza sibilanti) circa 0,12% di CPU invece di 0,7%; filtro simmetrico piu' veloce quando interviene (0,37%).
 - `--test-dsp` scrive `dsp-avanzamento.txt` accanto all'exe (ultimo test iniziato) e misura tempo e memoria di creazione della riduzione rumore.
+- **Riduzione rumore con meno latenza**: ogni motore ha il suo ritardo invece di essere allineato al piu' lento: DeepFilterNet 40 ms, RNNoise 30 ms, Spettrale 25 ms. Cambiando motore la latenza della traccia cambia (si sente un piccolo salto solo in quel momento).
+- **Mono automatico** nella riduzione rumore: con L e R identici da 1 secondo (microfono duplicato su due canali) si elabora un canale solo, con meta' CPU, e lo si copia sull'altro; quando tornano diversi il canale destro riparte dallo stesso punto con una sfumatura, senza salti. Avviso nell'editor ("elaborati una volta sola").
+- `--test-startup` misura anche la memoria e la CPU di ogni plugin della sessione con audio simulato (tutte le tracce suonano, anche quelle mute) e mostra la latenza di ciascun plugin.
 - Riferimenti del test grafico nella cartella `Test/riferimenti-ui`: `"BACKQUALIZER.exe" --test-ui "cartella" "Test/riferimenti-ui"` confronta pixel per pixel. `--test-screens` salva anche `main_azioni.png` e `main_annullato.png` (selezione, clip, Annulla).

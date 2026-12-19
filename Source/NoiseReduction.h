@@ -235,7 +235,7 @@ namespace AuditionFx
             for (int e = 0; e < 3; ++e)
             {
                 const auto padSize = (size_t) juce::jmax (0, commonDelay - delayOf (e));
-                pad[e].reserve (padSize + 960);   // niente allocazioni nel thread audio
+                pad[e].reserve (padSize + 1440 + 960);   // niente allocazioni nel thread audio (anche col ritardo di riserva)
                 pad[e].assign (padSize, 0.0f);
             }
             for (auto* v : { &hostIn, &in48, &out48, &hostOut, &tmp }) { v->clear(); v->reserve (32768); }
@@ -248,6 +248,17 @@ namespace AuditionFx
         }
 
         static void take (std::vector<float>& v, int n) { v.erase (v.begin(), v.begin() + n); }
+
+        /** Riparte dallo stesso punto del flusso di un altro canale (solo a 48 kHz: senza interpolatori).
+            Serve quando L e R tornano diversi dopo essere stati elaborati una volta sola. Capacita' gia' riservate. */
+        void copyStreamFrom (const DenoiseChannel& o)
+        {
+            hostIn.assign (o.hostIn.begin(), o.hostIn.end());
+            in48.assign (o.in48.begin(), o.in48.end());
+            out48.assign (o.out48.begin(), o.out48.end());
+            hostOut.assign (o.hostOut.begin(), o.hostOut.end());
+            for (int e = 0; e < 3; ++e) pad[e].assign (o.pad[e].begin(), o.pad[e].end());
+        }
 
         void process (float* io, int n, int mode)
         {
@@ -267,12 +278,20 @@ namespace AuditionFx
                 }
             }
 
-            int e = jlimit (0, 2, mode);
+            const int target = jlimit (0, 2, mode);
+            int e = target;
             auto* eng = engines[e].load (std::memory_order_acquire);
             for (int tries = 0; tries < 2 && eng == nullptr; ++tries)   // motore non ancora pronto: un altro gia' creato
             {
                 const int alt = (e + 1 + tries) % 3;
                 if (auto* a = engines[alt].load (std::memory_order_acquire)) { eng = a; e = alt; }
+            }
+            // il motore di riserva e' piu' veloce: si ritarda della differenza, cosi' la latenza resta quella dichiarata
+            {
+                auto& p = pad[e];
+                const size_t want = (size_t) juce::jmax (0, delayOf (target) - delayOf (e));
+                if (p.size() < want) p.insert (p.begin(), want - p.size(), 0.0f);          // entro la capacita' riservata
+                else if (p.size() > want) p.erase (p.begin(), p.begin() + (long) (p.size() - want));
             }
             float frame[480];
             while (in48.size() >= 480)
@@ -350,7 +369,7 @@ namespace AuditionFx
             if (m == 0 && ! hasDeepFilter()) s << "DeepFilterNet non disponibile: uso un altro motore. ";
             if (m == 1 && ! hasRNNoise())    s << "RNNoise non disponibile: uso un altro motore. ";
             if (m == 2) s << "Il rumore viene misurato da solo nelle pause (servono 1-2 secondi). ";
-            if (looksMono.load()) s << "L e R sono identici: con Canali = Mono usi meta' CPU e memoria, stesso risultato. ";
+            if (autoLinked.load()) s << "L e R identici: elaborati una volta sola (meta' CPU). ";
             s << "Latenza " << String (getLatencySamples() * 1000.0 / jmax (1.0, sampleRate), 1) << " ms. "
               << "Funziona a 48 kHz: a frequenze diverse l'audio viene convertito.";
             return s;
@@ -368,8 +387,7 @@ namespace AuditionFx
             // ogni modello DeepFilterNet costa circa 200 ms e 10 MB
             wantStereo = channels->getIndex() == 0;
             createNeededEngines();
-            int engineDelay = 0;
-            for (int e = 0; e < 3; ++e) if (canCreate (e)) engineDelay = jmax (engineDelay, DenoiseChannel::delayOf (e));
+            // ogni motore con il suo ritardo (niente allineamento al piu' lento): RNNoise 30 ms, spettrale 25 ms, DeepFilterNet 40 ms
             // margine: un blocco da 480 a 48 kHz (piu' i campioni dell'interpolazione) nella frequenza della scheda
             // con conversione: anche i campioni trattenuti dagli interpolatori (4 in ingresso, 4 a 48 kHz in uscita)
             const int prime = (int) std::ceil (480.0 * sr / 48000.0)
@@ -380,9 +398,10 @@ namespace AuditionFx
             static std::atomic<int> instanceCounter { 0 };
             const int base = instanceCounter++;
             for (int c = 0; c < 2; ++c)
-                ch[c].prepare (sr, prime, engineDelay, exact ? ((base * 2 + c) % 3) * 160 : 0);
-            // + 4: le due conversioni di frequenza (interpolazione di Lagrange) ritardano di 2 campioni ciascuna
-            setLatencySamples (prime + (int) std::round (engineDelay * sr / 48000.0) + (std::abs (sr - 48000.0) < 0.5 ? 0 : 4));
+                ch[c].prepare (sr, prime, 0, exact ? ((base * 2 + c) % 3) * 160 : 0);
+            primeSamples = prime;
+            linked = false; fadeLeft = fadeTotal = 0; monoRun = 0;
+            updateLatency();
             lastLimit = -1.0f;
             reduction = 0.0f;
         }
@@ -409,7 +428,7 @@ namespace AuditionFx
             else { monoRun = 0; looksMono = false; }
             // motore cambiato (o passaggio a stereo) e non ancora creato: lo crea il thread dei messaggi
             wantStereo = ! mono;   // la stessa decisione usata qui sotto per elaborare L e R separati
-            if (needsEngine (m, ! mono)) triggerAsyncUpdate();
+            if (needsEngine (m, ! mono) || m != latencyMode.load()) triggerAsyncUpdate();
             if (postFilter->get() != lastPost)
             {
                 lastPost = postFilter->get();
@@ -422,7 +441,7 @@ namespace AuditionFx
             float peak = 0.0f;
             for (int c = 0; c < nc; ++c) peak = jmax (peak, b.getMagnitude (c, 0, n));
             quietSamples = peak < 1.0e-6f ? jmin (quietSamples + n, 1 << 30) : 0;   // -120 dBFS
-            if (freezeWhenSilent && quietSamples > getLatencySamples() + (int) (0.1 * sampleRate))
+            if (freezeWhenSilent && quietSamples > declaredLatency.load() + (int) (0.1 * sampleRate))
             {
                 b.clear();
                 frozen = true;
@@ -434,15 +453,59 @@ namespace AuditionFx
             double inE = 0.0, outE = 0.0;
             for (int c = 0; c < nc; ++c) for (int i = 0; i < n; ++i) inE += (double) b.getSample (c, i) * b.getSample (c, i);
 
-            if (mono)
+            // L e R "legati": una sola elaborazione (Canali = Mono, oppure in automatico quando L e R sono identici da 1 s).
+            // I passaggi sono sfumati sul lato destro, cosi' non si sente nessun salto.
+            const bool at48 = std::abs (sampleRate - 48000.0) < 0.5;
+            const bool wantLinked = nc < 2 || mono || (autoMono && monoRun >= (int) sampleRate);
+            if (nc == 2 && wantLinked != linked)
+            {
+                const float wNow = currentWeight();
+                const bool rightStale = linked && fadeLeft <= 0;                          // il destro non veniva elaborato
+                const bool inHold = fadeLeft > 0 && fadeTotal - fadeLeft < fadeHold;    // il destro e' ancora "vecchio"
+                if (! wantLinked)
+                {
+                    if (rightStale)
+                    {
+                        // il canale destro riparte dal punto del sinistro (stesso flusso fino a qui); il suo motore ha uno
+                        // stato vecchio: per latenza + 50 ms a destra si tiene il sinistro, poi si sfuma in 50 ms
+                        if (at48) ch[1].copyStreamFrom (ch[0]);
+                        startFade (1.0f, 0.0f, declaredLatency.load() + (int) (0.05 * sampleRate), (int) (0.05 * sampleRate));
+                    }
+                    else startFade (wNow, 0.0f, 0, (int) (0.05 * sampleRate));   // il destro e' aggiornato: si sfuma da dove si e'
+                }
+                else if (inHold) fadeLeft = 0;                                    // il destro non e' affidabile: subito il sinistro
+                else startFade (wNow, 1.0f, 0, (int) (0.02 * sampleRate));
+                linked = wantLinked;
+            }
+            autoLinked = linked && ! mono && nc == 2;
+
+            if (nc < 2)
+                ch[0].process (b.getWritePointer (0), n, m);
+            else
             {
                 auto* l = b.getWritePointer (0);
-                if (nc > 1) { auto* r = b.getReadPointer (1); for (int i = 0; i < n; ++i) l[i] = 0.5f * (l[i] + r[i]); }
-                ch[0].process (l, n, m);
-                if (nc > 1) b.copyFrom (1, 0, l, n);
+                auto* r = b.getWritePointer (1);
+                if (linked) for (int i = 0; i < n; ++i) l[i] = 0.5f * (l[i] + r[i]);   // con L = R resta identico
+                if (linked && fadeLeft <= 0)   // tutto il sinistro: niente calcolo a destra
+                {
+                    ch[0].process (l, n, m);
+                    std::copy (l, l + n, r);
+                }
+                else
+                {
+                    ch[0].process (l, n, m);
+                    ch[1].process (r, n, m);
+                    if (fadeLeft > 0)
+                    {
+                        for (int i = 0; i < n; ++i)
+                        {
+                            const float w = weightAt (fadeTotal - fadeLeft + i);   // peso del sinistro sul lato destro
+                            r[i] = w * l[i] + (1.0f - w) * r[i];
+                        }
+                        fadeLeft = jmax (0, fadeLeft - n);
+                    }
+                }
             }
-            else
-                for (int c = 0; c < nc; ++c) ch[c].process (b.getWritePointer (c), n, m);
 
             applyGate (b, nc, n);
             b.applyGain ((float) fromDb (outGain->get()));
@@ -463,6 +526,9 @@ namespace AuditionFx
         AudioParameterFloat *outGain, *gate;
         AudioParameterBool* postFilter;
         bool freezeWhenSilent = true;   // solo per i test
+        bool autoMono = true;           // L = R: una sola elaborazione (spento solo nei test di confronto)
+        bool isAutoLinked() const { return autoLinked.load(); }
+        void flushPendingForTest() { handleUpdateNowIfNeeded(); }
         ~NoiseReduction() override { cancelPendingUpdate(); }
 
         static bool canCreate (int e) { return e == 2 || (e == 0 && hasDeepFilter()) || (e == 1 && hasRNNoise()); }
@@ -506,7 +572,7 @@ namespace AuditionFx
         void createNeededEngines()
         {
             // lo spettrale (leggerissimo) c'e' sempre su entrambi i canali: e' la riserva mentre il motore scelto
-            // si crea, con il suo ritardo corretto, cosi' la latenza non cambia mai
+            // si crea (ritardato della differenza, cosi' la latenza resta quella dichiarata)
             createEngine (ch[0], 2);
             createEngine (ch[1], 2);
             const int e = jlimit (0, 2, mode->getIndex());
@@ -514,7 +580,39 @@ namespace AuditionFx
             if (wantStereo.load()) createEngine (ch[1], e);
         }
 
-        void handleAsyncUpdate() override { createNeededEngines(); }
+        void handleAsyncUpdate() override { createNeededEngines(); updateLatency(); }
+
+        /** Latenza del motore scelto (thread dei messaggi). */
+        void updateLatency()
+        {
+            const int m = jlimit (0, 2, mode->getIndex());
+            const int e = canCreate (m) ? m : 2;
+            latencyMode = m;
+            declaredLatency = primeSamples + (int) std::round (DenoiseChannel::delayOf (e) * sampleRate / 48000.0)
+                              + (std::abs (sampleRate - 48000.0) < 0.5 ? 0 : 4);
+            setLatencySamples (declaredLatency.load());
+        }
+        int primeSamples = 0;
+        std::atomic<int> latencyMode { -1 };
+        std::atomic<int> declaredLatency { 0 };   // copia per il thread audio (setLatencySamples la scrive il thread dei messaggi)
+        bool linked = false;
+        int fadeLeft = 0, fadeTotal = 0, fadeHold = 0, fadeLen = 1;
+        float fadeW0 = 0.0f, fadeW1 = 0.0f;
+
+        /** Peso del sinistro sul lato destro durante una sfumatura: fermo a w0 per "hold" campioni, poi verso w1. */
+        float weightAt (int pos) const
+        {
+            if (pos < fadeHold) return fadeW0;
+            const float t = jlimit (0.0f, 1.0f, (float) (pos - fadeHold) / (float) jmax (1, fadeLen));
+            return fadeW0 + (fadeW1 - fadeW0) * t;
+        }
+        float currentWeight() const { return fadeLeft > 0 ? weightAt (fadeTotal - fadeLeft) : (linked ? 1.0f : 0.0f); }
+        void startFade (float w0, float w1, int hold, int len)
+        {
+            fadeW0 = w0; fadeW1 = w1; fadeHold = hold; fadeLen = jmax (1, len);
+            fadeTotal = fadeLeft = hold + fadeLen;
+        }
+        std::atomic<bool> autoLinked { false };
 
         int quietSamples = 0, monoRun = 0;
         std::atomic<bool> looksMono { false }, wantStereo { true };
