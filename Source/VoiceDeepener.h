@@ -1,0 +1,307 @@
+#pragma once
+// Voce profonda: abbassa l'intonazione (con le formanti, come un nastro piu' lento), rinforza i bassi e alza le parti
+// piano della voce. Comportamento ricavato dalle misure di un voice deepener commerciale, con latenza molto piu' bassa:
+// lo spostamento di intonazione e' fatto nel tempo (due testine su una linea di ritardo, giunte scelte dove il segnale
+// combacia) invece che con una FFT lunga. Incluso da AuditionEffects.h.
+
+namespace AuditionFx
+{
+    class VoiceDeepener : public EffectBase
+    {
+    public:
+        explicit VoiceDeepener (const Info& i) : EffectBase (i)
+        {
+            amount  = addFloat ("amount", "Intensita'", 0.0f, 100.0f, 50.0f, "%", 0);
+            mode    = addChoice ("mode", "Modalita'", { "Normale", "Incisiva (piu' bassi e piu' presenza)" }, 0);
+            outGain = addFloat ("gain", "Guadagno di output", -24.0f, 24.0f, 0.0f, "dB", 1);
+        }
+
+        // --- costanti del ritardo variabile (a 48 kHz, scalate con la frequenza) ---
+        double dMinMs = 4.0, jumpMinMs = 2.5, jumpMaxMs = 12.5, fadeMs = 5.0;   // modificabili solo dai test (prima di prepareToPlay)
+
+        void prepareToPlay (double sr, int) override
+        {
+            sampleRate = sr;
+            for (auto& b : buf) std::fill (std::begin (b), std::end (b), 0.0f);
+            w = 0;
+            dMin = dMinMs * sr / 1000.0;
+            jumpMin = jumpMinMs * sr / 1000.0;
+            jumpMax = jumpMaxMs * sr / 1000.0;
+            fadeLen = jmax (16, (int) (fadeMs * sr / 1000.0));
+            dTrigger = dMin + jumpMax;
+            dCentre = dMin + 0.5 * jumpMax;
+            lastJump = 0.006 * sr; spliceWait = 0;
+            lookahead = jmax (1, (int) std::round (0.001 * sr));
+            delayHeads = latencyHeads();
+            dA = delayHeads; fadePos = -1;
+            for (auto& e : env) e = 0.0;
+            for (auto& g : gainDb) g = 0.0;
+            limG = 1.0;
+            detX1.set (sr, xLow); detX2.set (sr, xHigh); bandX1.set (sr, xLow); bandX2.set (sr, xHigh); bandAp.set (sr, xHigh);
+            detX1.reset(); detX2.reset(); bandX1.reset(); bandX2.reset(); bandAp.reset();
+            for (auto& s : lp) s.reset();
+            holdT.assign ((size_t) lookahead + 2, 0); holdV.assign ((size_t) lookahead + 2, 1.0f); holdHead = holdTail = 0;
+            boxV.assign ((size_t) lookahead, 1.0f); boxSum = (double) lookahead; boxPos = 0; limT = 0;
+            limRing = jmax (1, lookahead - 1);   // ritardo del limitatore: la rampa del guadagno finisce esattamente sul picco
+            limDelay.assign ((size_t) 2 * (size_t) limRing, 0.0f);
+            limW = 0;
+            preDelay = std::round (preDelayMs * 0.001 * sr);
+            lastAmount = -1.0f; lastMode = -1;
+            // + 1 ms: ritardo di gruppo dei filtri di incrocio sulla voce (misurato sulle registrazioni)
+            setLatencySamples ((int) std::round (delayHeads + preDelay + 0.001 * sr) + limRing);
+        }
+
+        /** Ritardo medio delle testine (meta' tra il minimo dopo una giunta e il punto della giunta). */
+        /** Ritardo medio delle testine: costante (centro dell'oscillazione), qualunque sia il periodo della voce. */
+        double latencyHeads() const { return dCentre; }
+
+        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        {
+            const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
+            if (n == 0 || nc == 0) return;
+            const float a = amount->get() * 0.01f;
+            const int m = mode->getIndex();
+            if (a != lastAmount || m != lastMode) updateCurves (a, m);
+            const double r = std::pow (2.0, -a / 12.0);   // 100% = un semitono sotto
+            // +0,25 dB a regime (pari al riferimento sulla voce vera), che sparisce verso 0%: a 0% l'effetto e' trasparente
+            const double trim = 0.25 * jmin (1.0, a * 4.0);
+            const float out = (float) fromDb (outGain->get());
+            const double atk = std::exp (-1.0 / (atkMs * 0.001 * sampleRate)), rel = std::exp (-1.0 / (relMs * 0.001 * sampleRate));
+            const double envC = std::exp (-1.0 / (envMs * 0.001 * sampleRate));
+            const double limRel = std::exp (-1.0 / (0.050 * sampleRate));
+            const float ceilLin = (float) fromDb (ceilingDb);
+            float maxLimGr = 0.0f;
+
+            for (int i = 0; i < n; ++i)
+            {
+                float x[2];
+                for (int c = 0; c < 2; ++c) x[c] = b.getSample (jmin (c, nc - 1), i);
+                for (int c = 0; c < 2; ++c) buf[c][w & mask] = x[c];
+                // rilevatore a 3 bande sull'ingresso: vede i cambi di livello prima che escano dalle testine
+                {
+                    double p[3] {};
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        float lo, rest, mi, hi;
+                        detX1.split (x[c], c, lo, rest);
+                        detX2.split (rest, c, mi, hi);
+                        p[0] += (double) lo * lo; p[1] += (double) mi * mi; p[2] += (double) hi * hi;
+                    }
+                    for (int k = 0; k < 3; ++k) env[k] = 0.5 * p[k] + envC * (env[k] - 0.5 * p[k]);
+                }
+
+                // 1) intonazione: testina che legge piu' lenta; quando il ritardo e' troppo, giunta su un punto che combacia
+                float y[2];
+                // giunta quando il ritardo supera il centro di mezzo periodo: cosi' oscilla sempre attorno allo stesso valore
+                if (fadePos < 0 && r < 1.0 && dA >= dCentre + 0.5 * lastJump && --spliceWait <= 0) startSplice();
+                // intonazione invariata (0%): il ritardo torna al valore centrale dichiarato, con una sfumatura
+                if (fadePos < 0 && r >= 1.0 && std::abs (dA - dCentre) > 0.5) { dB = dCentre; fadePos = 0; }
+                for (int c = 0; c < 2; ++c)
+                {
+                    float v = read (c, dA + preDelay);
+                    if (fadePos >= 0)
+                    {
+                        const float t = (float) fadePos / (float) fadeLen;
+                        const float g = 0.5f - 0.5f * std::cos (MathConstants<float>::pi * t);
+                        v = v * (1.0f - g) + read (c, dB + preDelay) * g;
+                    }
+                    y[c] = v;
+                }
+                if (fadePos >= 0 && ++fadePos >= fadeLen) { dA = dB; fadePos = -1; }
+                dA += 1.0 - r;
+                if (fadePos >= 0) dB += 1.0 - r;
+                ++w;
+
+                {
+                    // 2) livellamento a 3 bande (crossover Linkwitz-Riley): ogni banda segue il proprio livello,
+                    //    guadagno = K - s * livello (rapporto basso, senza soglia); la banda bassa ha piu' guadagno
+                    float g[3];
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const double lv = jmax (10.0 * std::log10 (env[k] + 1.0e-12), floorDb);
+                        const double target = jlimit (-30.0, 48.0, kBand[k] - sBand[k] * lv);
+                        const double coef = target < gainDb[k] ? atk : rel;
+                        gainDb[k] = target + coef * (gainDb[k] - target);
+                        g[k] = (float) fromDb (gainDb[k] + trim) * out;   // trim: pari al riferimento sulla voce vera
+                    }
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        float lo, rest, mi, hi;
+                        bandX1.split (y[c], c, lo, rest);
+                        bandX2.split (rest, c, mi, hi);
+                        lo = bandAp.process (lo, c);   // stessa fase delle altre due bande
+                        y[c] = lp[c].process (g[0] * lo + g[1] * mi + g[2] * hi, 0);
+                    }
+                    // 3) limitatore d'uscita (look-ahead 1 ms)
+                    const float pk = jmax (std::abs (y[0]), std::abs (y[1]));
+                    const float req = pk > ceilLin ? ceilLin / pk : 1.0f;
+                    const float gl = limiterGain (req, limRel);
+                    maxLimGr = jmax (maxLimGr, 1.0f - gl);
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        auto& d = limDelay[(size_t) (c * limRing + limW)];
+                        const float delayed = d;
+                        d = y[c];
+                        y[c] = delayed * gl;
+                    }
+                    limW = (limW + 1) % limRing;
+                }
+                for (int c = 0; c < nc; ++c) b.setSample (c, i, y[c]);
+            }
+            meterA = (float) gainDb[1];             // guadagno della banda centrale (voce), dB
+            meterB = maxLimGr;
+        }
+
+        /** Ritardo attuale del percorso audio in campioni (testine + anticipo + limitatore), per i test. */
+        double currentDelay() const { return dA + preDelay + limRing; }
+        double currentRatio() const { return std::pow (2.0, -amount->get() * 0.01 / 12.0); }
+
+        bool readAudition (const XmlElement&) override { return false; }
+        void writeAudition (XmlElement&) override {}
+        AudioProcessorEditor* createEditor() override;
+
+        AudioParameterFloat *amount, *outGain;
+        AudioParameterChoice* mode;
+
+        // curve (pubbliche per i test di confronto)
+        static constexpr double xLow = 475.0, xHigh = 5000.0;
+        double sBand[3] {}, kBand[3] {}, floorDb = -100.0, relMs = 18.0, atkMs = 8.0, envMs = 15.0, ceilingDb = -0.45, preDelayMs = 5.0;
+
+        void updateCurves (float a, int m)
+        {
+            lastAmount = a; lastMode = m;
+            // tabelle misurate per banda (intensita' 0, 25, 50, 75, 100%): pendenza s e costante K, guadagno = K - s * livello
+            static const double xs[5] = { 0.0, 0.25, 0.5, 0.75, 1.0 };
+            static const double sT[2][3][5] = { { { 0.0, 0.0366, 0.0796, 0.1219, 0.1663 }, { 0.0, 0.0383, 0.0735, 0.1086, 0.1436 }, { 0.0, 0.0278, 0.0606, 0.0904, 0.1183 } },
+                  { { 0.0, 0.0934, 0.1937, 0.3042, 0.3911 }, { 0.0, 0.0852, 0.1675, 0.2488, 0.3366 }, { 0.0, 0.072, 0.1493, 0.2241, 0.2953 } } };
+            static const double kT[2][3][5] = { { { 0.0, 0.697, 1.237, 1.802, 2.311 }, { 0.0, -0.864, -1.553, -2.17, -2.873 }, { 0.0, -0.545, -1.028, -1.479, -1.845 } },
+                  { { 0.0, 1.442, 2.696, 3.363, 0.423 }, { 0.0, -1.708, -3.23, -4.592, -6.37 }, { 0.0, -1.246, -2.435, -3.635, -4.646 } } };
+            auto interp = [&] (const double* t)
+            {
+                for (int k = 0; k < 4; ++k)
+                    if (a <= xs[k + 1]) return t[k] + (t[k + 1] - t[k]) * (a - xs[k]) / (xs[k + 1] - xs[k]);
+                return t[4];
+            };
+            for (int k = 0; k < 3; ++k) { sBand[k] = interp (sT[m][k]); kBand[k] = interp (kT[m][k]); }
+            const double lpHz = 20600.0 * std::pow (2.0, -a / 12.0);
+            for (auto& s : lp) s.c = lpHz < 0.45 * sampleRate ? Biquad::pass2 (sampleRate, lpHz, 0.7071, false) : Biquad {};
+        }
+
+    private:
+        static constexpr int size = 1 << 13, mask = size - 1;
+        float buf[2][size] {};
+        int64 w = 0;
+        double sampleRate = 48000.0, dMin = 192, jumpMin = 240, jumpMax = 720, dTrigger = 912, delayHeads = 600;
+        double dA = 600, dB = 600, preDelay = 0, dCentre = 492, lastJump = 288;
+        int spliceWait = 0;
+        int fadeLen = 240, fadePos = -1;
+        StereoBiquad lp[2];
+        LR4 detX1, detX2, bandX1, bandX2;
+        LR4AllPass bandAp;
+        double env[3] {}, gainDb[3] {};
+        float lastAmount = -1.0f; int lastMode = -1;
+
+        // limitatore: minimo scorrevole + media mobile (entrambi lunghi "lookahead"), poi rilascio
+        int lookahead = 48, limW = 0, limRing = 47;
+        double boxSum = 0.0, limG = 1.0;
+        // code a dimensione fissa (preparate in prepareToPlay): niente allocazioni nel thread audio
+        std::vector<int64> holdT; std::vector<float> holdV; int holdHead = 0, holdTail = 0;   // minimo scorrevole (coda monotona)
+        std::vector<float> boxV; int boxPos = 0;
+        std::vector<float> limDelay;
+        int64 limT = 0;
+
+        float limiterGain (float req, double relC)
+        {
+            const int cap = (int) holdV.size();
+            // minimo sugli ultimi "lookahead" campioni
+            while (holdTail != holdHead && holdV[(size_t) ((holdTail - 1 + cap) % cap)] >= req) holdTail = (holdTail - 1 + cap) % cap;
+            holdT[(size_t) holdTail] = limT; holdV[(size_t) holdTail] = req; holdTail = (holdTail + 1) % cap;
+            while (holdT[(size_t) holdHead] <= limT - lookahead) holdHead = (holdHead + 1) % cap;
+            ++limT;
+            const float mn = holdV[(size_t) holdHead];
+            // media mobile della stessa lunghezza: la discesa del guadagno e' una rampa, finisce sul picco
+            boxSum += mn - boxV[(size_t) boxPos]; boxV[(size_t) boxPos] = mn; boxPos = (boxPos + 1) % lookahead;
+            const double avg = boxSum / (double) lookahead;
+            limG = avg < limG ? avg : avg + relC * (limG - avg);
+            return (float) limG;
+        }
+
+        inline float read (int c, double d) const
+        {
+            const double pos = (double) w - d;
+            const int64 i = (int64) std::floor (pos);
+            const float f = (float) (pos - (double) i);
+            const float* s = buf[c];
+            const float xm1 = s[(i - 1) & mask], x0 = s[i & mask], x1 = s[(i + 1) & mask], x2 = s[(i + 2) & mask];
+            // Hermite a 4 punti
+            const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+            return ((c3 * f + c2) * f + c1) * f + x0;
+        }
+
+        /** Sceglie di quanto saltare in avanti: la correlazione piu' alta tra il punto attuale e quello nuovo,
+            preferendo il salto piu' lungo tra quelli quasi migliori (ritardo medio piu' basso). */
+        void startSplice()
+        {
+            const int win = fadeLen;
+            const int lMax = (int) jmin (jumpMax, dA - dMin), lMin = (int) jumpMin;
+            if (lMax <= lMin) { dB = jmax (dMin, dA - jumpMin); fadePos = 0; lastJump = dA - dB; return; }
+            const double base = (double) w - dA - preDelay;
+            const int64 b0 = (int64) std::floor (base);
+            auto mid = [&] (int64 k) { return buf[0][k & mask] + buf[1][k & mask]; };
+            double e0 = 1.0e-12;
+            for (int k = 0; k < win; ++k) { const float v = mid (b0 + k); e0 += (double) v * v; }
+            // silenzio (sotto circa -70 dBFS): la giunta non si sente, si torna subito al ritardo centrale
+            if (e0 / win < 4.0e-7)
+            {
+                const double L = jlimit ((double) lMin, (double) lMax, dA - dCentre);
+                dB = dA - L; lastJump = L; fadePos = 0;
+                return;
+            }
+            double scores[1024]; int count = 0; double best = -2.0;
+            for (int L = lMin; L <= lMax && count < 1024; L += 2, ++count)
+            {
+                double xy = 0.0, e1 = 1.0e-12;
+                for (int k = 0; k < win; k += 2)
+                {
+                    const float u = mid (b0 + k), v = mid (b0 + L + k);
+                    xy += (double) u * v; e1 += (double) v * v;
+                }
+                scores[count] = xy / std::sqrt (e0 * e1);
+                best = jmax (best, scores[count]);
+            }
+            // il salto piu' corto tra quelli quasi migliori = un periodo della voce: il ritardo resta quasi fermo
+            int pick = 0;
+            for (int k = 0; k < count; ++k)
+                if (scores[k] >= best - 0.05 && (k == 0 || scores[k] >= scores[k - 1]) && (k + 1 >= count || scores[k] >= scores[k + 1])) { pick = k; break; }
+            // rifinitura al campione e poi alla frazione di campione (parabola sui tre vicini)
+            auto corrAt = [&] (int L)
+            {
+                double xy = 0.0, e1 = 1.0e-12;
+                for (int k = 0; k < win; ++k) { const float u = mid (b0 + k), v = mid (b0 + L + k); xy += (double) u * v; e1 += (double) v * v; }
+                return xy / std::sqrt (e0 * e1);
+            };
+            int L = lMin + 2 * pick;
+            double cBest = corrAt (L);
+            for (int dl : { -1, 1 }) if (L + dl >= lMin && L + dl <= lMax) { const double c = corrAt (L + dl); if (c > cBest) { cBest = c; L += dl; } }
+            double frac = 0.0;
+            if (L - 1 >= lMin && L + 1 <= lMax)
+            {
+                const double cm = corrAt (L - 1), cp = corrAt (L + 1), den = cm - 2.0 * cBest + cp;
+                if (den < -1.0e-9) frac = jlimit (-0.5, 0.5, 0.5 * (cm - cp) / den);
+            }
+            // nessun punto che combacia bene nel tratto disponibile (voce piu' grave del salto possibile): si aspetta un po'
+            if (cBest < 0.7 && dA < dTrigger) { spliceWait = 64; return; }
+            if (cBest < 0.7)
+            {
+                // nessun punto buono neanche aspettando (suono non periodico): si torna al ritardo centrale
+                const double Lc = jlimit ((double) lMin, (double) lMax, dA - dCentre);
+                dB = dA - Lc; lastJump = Lc; fadePos = 0;
+                return;
+            }
+            // il punto di partenza dell'analisi e' "base" (frazionario): si salta della stessa quantita'
+            dB = dA - ((double) L + frac);
+            lastJump = (double) L + frac;
+            fadePos = 0;
+        }
+    };
+}

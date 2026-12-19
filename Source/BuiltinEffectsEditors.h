@@ -282,6 +282,54 @@ namespace AuditionFx
         String lastStatus;
     };
 
+    //==============================================================================
+    class VoiceDeepenerEditor : public EditorBase
+    {
+    public:
+        explicit VoiceDeepenerEditor (VoiceDeepener& v) : EditorBase (v, 560, 270), p (v)
+        {
+            amt = &knob (*v.amount, "Intensita':", false);
+            amt->setTooltip ("0% = invariato. 50% = mezzo semitono sotto, bassi piu' pieni, voce piu' costante; 100% = un semitono sotto.");
+            modeBox = &combo (*v.mode);
+            modeBox->setTooltip ("Normale: naturale. Incisiva: circa il doppio dei bassi e del livellamento.");
+            gain = &knob (*v.outGain, "Guadagno di output:", false);
+            resized();
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (14);
+            r.removeFromBottom (18);
+            placeRow (*amt, r.removeFromTop (40));
+            auto x = r.removeFromTop (38); modeLabel = x.removeFromLeft (150); modeBox->setBounds (x.reduced (6, 5).withWidth (370));
+            placeRow (*gain, r.removeFromTop (40));
+            r.removeFromTop (12);
+            info = r.removeFromTop (36).withTrimmedLeft (156);
+        }
+        void paintExtra (Graphics& g) override
+        {
+            g.setColour (Palette::text);
+            g.setFont (FontOptions (13.0f));
+            g.drawText ("Modalita':", modeLabel, Justification::centredRight);
+            g.setColour (Palette::textDim);
+            g.setFont (FontOptions (12.0f));
+            const double st = -p.amount->get() * 0.01;
+            g.drawFittedText ("Intonazione " + String (st, 2) + " semitoni, voce " + (p.meterA.load() >= 0 ? "+" : "") + String (p.meterA.load(), 1)
+                              + " dB. Latenza " + String (p.getLatencySamples() * 1000.0 / jmax (1.0, p.getSampleRate()), 1) + " ms.", info, Justification::topLeft, 2);
+        }
+        void repaintChanged() override
+        {
+            const float v = std::round (p.meterA.load() * 2.0f);
+            if (v != last) { last = v; repaint(); }
+        }
+    private:
+        VoiceDeepener& p;
+        Slider *amt = nullptr, *gain = nullptr;
+        ComboBox* modeBox = nullptr;
+        Rectangle<int> modeLabel, info;
+        float last = std::numeric_limits<float>::quiet_NaN();
+    };
+
+    inline AudioProcessorEditor* VoiceDeepener::createEditor()       { return new VoiceDeepenerEditor (*this); }
     inline AudioProcessorEditor* StereoWider::createEditor()         { return new WiderEditor (*this); }
     inline AudioProcessorEditor* MultibandCompressor::createEditor() { return new MultibandEditor (*this); }
     inline AudioProcessorEditor* DeEsser::createEditor()             { return new DeEsserEditor (*this); }

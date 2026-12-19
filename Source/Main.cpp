@@ -115,7 +115,8 @@ public:
         }
         if (args[0] == "--test-plugin" && args.size() > 3)
         {
-            juce::File (args[3].unquoted()).replaceWithText (PluginProbe::run (juce::File (args[1].unquoted()), args[2].unquoted()));
+            PluginProbe::sweepTiming = args.size() > 6 && args[6] == "tempi";
+            juce::File (args[3].unquoted()).replaceWithText (PluginProbe::run (juce::File (args[1].unquoted()), args[2].unquoted(), args.size() > 4 && args[4] == "dettagli", args.size() > 4 && args[4] == "confronta", args.size() > 5 && args[4] == "voce" ? juce::File (args[5].unquoted()) : juce::File(), args.size() > 4 && args[4] == "bande" ? 1 : args.size() > 4 && args[4] == "mappa" ? 2 : args.size() > 4 && args[4] == "mappa-nostro" ? 3 : args.size() > 4 && args[4] == "impulso" ? 4 : 0));
             quit();
             return;
         }

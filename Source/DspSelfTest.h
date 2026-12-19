@@ -604,6 +604,67 @@ namespace DspSelfTest
         return log;
     }
 
+    /** Voce profonda: intonazione, ritardo reale = dichiarato, nessun valore non valido, CPU. */
+    inline String voiceDeepenerTest()
+    {
+        String log;
+        MidiBuffer midi;
+        for (double sr : { 48000.0, 44100.0 })
+        {
+            auto fx = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[9]));
+            setParam (*fx, "amount", 46.0f);
+            setParam (*fx, "mode", 1.0f);
+            fx->setRateAndBufferSizeDetails (sr, 256);
+            fx->prepareToPlay (sr, 256);
+            // voce sintetica a sillabe (140 Hz) per 6 s
+            const int n = (int) (sr * 6);
+            std::vector<float> in ((size_t) n), out ((size_t) n);
+            Random rnd (4);
+            for (int i = 0; i < n; ++i)
+            {
+                double s = 0; for (int k = 1; k * 140 < 6000; ++k) s += std::sin (MathConstants<double>::twoPi * 140.0 * k * i / sr + k) / k;
+                // sillabe nette: 120 ms di voce ogni 300 ms, rampe da 3 ms (attacchi precisi per misurare il ritardo)
+                const double t = std::fmod (i / sr, 0.3);
+                const double env = t < 0.003 ? t / 0.003 : t < 0.117 ? 1.0 : t < 0.12 ? (0.12 - t) / 0.003 : 0.0;
+                in[(size_t) i] = (float) (0.05 * s * env);
+            }
+            AudioBuffer<float> b (2, 256);
+            double cpu = 0; bool finite = true;
+            auto* vdp = dynamic_cast<AuditionFx::VoiceDeepener*> (fx.get());
+            double dSum = 0, dMinS = 1e9, dMaxS = 0; int dN = 0;
+            for (int pos = 0; pos + 256 <= n; pos += 256)
+            {
+                for (int i = 0; i < 256; ++i) { b.setSample (0, i, in[(size_t) (pos + i)]); b.setSample (1, i, in[(size_t) (pos + i)]); }
+                const auto t0 = Time::getHighResolutionTicks();
+                fx->processBlock (b, midi);
+                cpu += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                for (int i = 0; i < 256; ++i) { out[(size_t) (pos + i)] = b.getSample (0, i); finite = finite && std::isfinite (b.getSample (0, i)); }
+                if (pos > sr) { const double d = vdp->currentDelay(); dSum += d; dMinS = jmin (dMinS, d); dMaxS = jmax (dMaxS, d); ++dN; }
+            }
+            // ritardo dagli inviluppi da 1 ms
+            auto envOf = [] (const std::vector<float>& v, int w) { std::vector<double> e; for (size_t i = 0; i + (size_t) w <= v.size(); i += (size_t) w) { double s = 0; for (int k = 0; k < w; ++k) s += v[i + (size_t) k] * v[i + (size_t) k]; e.push_back (std::sqrt (s)); } return e; };
+            const int w = (int) (sr / 1000.0);
+            auto ei = envOf (in, w), eo = envOf (out, w);
+            int best = 0; double bc = -1;
+            for (int lag = 0; lag < 60; ++lag) { double c = 0; for (size_t i = 0; i + (size_t) lag < eo.size(); ++i) c += ei[i] * eo[i + (size_t) lag]; if (c > bc) { bc = c; best = lag; } }
+            // intonazione: sinusoide 200 Hz
+            fx->prepareToPlay (sr, 256);
+            std::vector<float> so;
+            for (int pos = 0; pos < (int) (sr * 3); pos += 256)
+            {
+                for (int i = 0; i < 256; ++i) { const float v = 0.1f * (float) std::sin (MathConstants<double>::twoPi * 200.0 * (pos + i) / sr); b.setSample (0, i, v); b.setSample (1, i, v); }
+                fx->processBlock (b, midi);
+                for (int i = 0; i < 256; ++i) so.push_back (b.getSample (0, i));
+            }
+            int zc = 0; for (size_t i = (size_t) sr + 1; i < (size_t) (2.5 * sr); ++i) if (so[i - 1] < 0 && so[i] >= 0) ++zc;
+            log << "Voce profonda a " << String (sr, 0) << " Hz (46%, Incisiva): intonazione " << String (zc / 1.5 / 200.0, 4) << " (atteso "
+                << String (std::pow (2.0, -0.46 / 12.0), 4) << "), ritardo interno medio " << String (dSum / jmax (1, dN) * 1000.0 / sr, 1) << " ms (da "
+                << String (dMinS * 1000.0 / sr, 1) << " a " << String (dMaxS * 1000.0 / sr, 1) << ") + 1 ms dei filtri, dagli inviluppi " << best << " ms (falsato dal livellamento), dichiarato " << String (fx->getLatencySamples() * 1000.0 / sr, 1)
+                << " ms, valori validi " << (finite ? "si'" : "NO") << ", CPU stereo " << String (cpu / (n / sr) * 100.0, 2) << "%\n";
+        }
+        return log;
+    }
+
     /** Costo di creazione della riduzione rumore: tempo e memoria per istanza, per motore. */
     inline String nrCreationTest()
     {
@@ -902,6 +963,8 @@ namespace DspSelfTest
         log << "\n== Mono automatico ==\n" << autoMonoTest();
         mark ("Cambi rapidi");
         log << switchTest();
+        mark ("Voce profonda");
+        log << "\n== Voce profonda ==\n" << voiceDeepenerTest();
         mark ("Creazione");
         log << "\n== Creazione ==\n" << nrCreationTest();
         mark ("CPU (percentuale di un core)");

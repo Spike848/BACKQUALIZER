@@ -192,7 +192,609 @@ namespace PluginProbe
         return s;
     }
 
-    inline String run (const File& project, const String& nameSub)
+
+    /** Frequenza del picco piu' forte (interpolazione parabolica), FFT 2^16. */
+    inline double peakFreq (const Vec& v, size_t from, double sr, double fLo = 20, double fHi = 20000)
+    {
+        const int order = 16, N = 1 << order;
+        Vec seg (v.begin() + (long) from, v.begin() + (long) jmin (v.size(), from + (size_t) N));
+        seg.resize ((size_t) N, 0.0f);
+        auto P = powerSpectrum (seg, order);
+        int best = 2;
+        for (int k = jmax (2, (int) (fLo * N / sr)); k < jmin (N / 2 - 1, (int) (fHi * N / sr)); ++k) if (P[(size_t) k] > P[(size_t) best]) best = k;
+        const double a = std::log (P[(size_t) best - 1] + 1e-30), b = std::log (P[(size_t) best] + 1e-30), c = std::log (P[(size_t) best + 1] + 1e-30);
+        return (best + 0.5 * (a - c) / (a - 2 * b + c)) * sr / N;
+    }
+
+    inline Vec sine (double sr, double secs, double f, double amp)
+    {
+        Vec v ((size_t) (sr * secs));
+        for (size_t i = 0; i < v.size(); ++i) v[i] = (float) (amp * std::sin (MathConstants<double>::twoPi * f * (double) i / sr));
+        return v;
+    }
+
+    /** Misure fini per clonare il comportamento (righe facili da leggere a macchina). */
+    inline String details (AudioPluginInstance& p, int procIdx, int modeIdx)
+    {
+        String out;
+        const double sr = 48000.0;
+        auto& params = p.getParameters();
+        auto* proc = params[procIdx];
+        auto* mode = modeIdx >= 0 ? params[modeIdx] : nullptr;
+        const float pOrig = proc->getValue(), mOrig = mode != nullptr ? mode->getValue() : 0.0f;
+        Probe pr { p };
+        const size_t at = (size_t) (1.5 * sr);
+
+        // intonazione: rapporto per ogni valore della manopola, a varie frequenze e livelli
+        for (float m : { 0.0f, 1.0f })
+        {
+            if (mode != nullptr) mode->setValueNotifyingHost (m);
+            for (int s = 0; s <= 10; ++s)
+            {
+                proc->setValueNotifyingHost (s / 10.0f);
+                out << "PITCH mode " << m << " proc " << s * 10;
+                for (double f : { 120.0, 200.0, 1000.0, 4000.0 })
+                {
+                    auto o = pr.run (sine (sr, 3.0, f, 0.1));
+                    out << " " << f << ":" << String (peakFreq (o, at, sr) / f, 5);
+                }
+                out << "\n";
+            }
+        }
+        proc->setValueNotifyingHost (0.5f);
+        if (mode != nullptr) mode->setValueNotifyingHost (1.0f);
+        out << "PITCHLEVEL";
+        for (double a : { 0.003, 0.03, 0.3 }) { auto o = pr.run (sine (sr, 3.0, 200, a)); out << " amp" << a << ":" << String (peakFreq (o, at, sr) / 200.0, 5); }
+        out << "\n";
+
+        // formanti: voce a 100 Hz con formante stretta a 1000 Hz e 2500 Hz; picco dell'inviluppo sulle armoniche
+        {
+            const int n = (int) (sr * 3);
+            Vec v ((size_t) n, 0.0f);
+            for (int k = 1; k * 100 < 6000; ++k)
+            {
+                const double f = k * 100.0;
+                const double w = 0.02 + 1.0 / (1.0 + std::pow ((f - 1000.0) / 60.0, 2.0)) + 0.5 / (1.0 + std::pow ((f - 2500.0) / 80.0, 2.0));
+                for (int i = 0; i < n; ++i) v[(size_t) i] += (float) (0.02 * w * std::sin (MathConstants<double>::twoPi * f * i / sr + k));
+            }
+            for (float pv : { 0.0f, 0.5f, 1.0f })
+            {
+                proc->setValueNotifyingHost (pv);
+                auto o = pr.run (v);
+                // ampiezza di ogni armonica (frequenza = k * f0 di uscita)
+                const double f0 = 100.0 * (pv == 0.0f ? 1.0 : peakFreq (o, at, sr, 80, 120) / 100.0);
+                const int order = 16, N = 1 << order;
+                Vec seg (o.begin() + (long) at, o.begin() + (long) at + N);
+                auto P = powerSpectrum (seg, order);
+                auto amp = [&] (double f) { const int k = (int) std::round (f * N / sr); double m = 0; for (int j = k - 3; j <= k + 3; ++j) m = jmax (m, P[(size_t) j]); return 10 * std::log10 (m + 1e-30); };
+                out << "FORMANT proc " << pv * 100 << " f0 " << String (f0, 2) << " harm";
+                for (int k = 6; k <= 30; ++k) out << " " << String (k * f0, 0) << ":" << String (amp (k * f0), 1);
+                out << "\n";
+            }
+        }
+
+        // curva in frequenza: rumore a due livelli, bande di 1/6 d'ottava
+        for (float m : { 0.0f, 1.0f })
+            for (float pv : { 0.25f, 0.5f, 0.75f, 1.0f })
+                for (double lv : { -46.0, -26.0 })
+                {
+                    if (mode != nullptr) mode->setValueNotifyingHost (m);
+                    proc->setValueNotifyingHost (pv);
+                    auto nz = noise (sr, 5.0, std::pow (10.0, lv / 20.0), 7);
+                    auto o = pr.run (nz);
+                    auto Pi = powerSpectrum (nz, 14, at), Po = powerSpectrum (o, 14, at);
+                    out << "EQ mode " << m << " proc " << pv * 100 << " level " << lv;
+                    for (double f = 31.25; f < 20000; f *= std::pow (2.0, 1.0 / 6.0))
+                    {
+                        const int N = 1 << 14;
+                        const int k0 = (int) (f * std::pow (2.0, -1.0 / 12.0) * N / sr), k1 = (int) (f * std::pow (2.0, 1.0 / 12.0) * N / sr);
+                        double si = 0, so = 0; for (int k = jmax (1, k0); k <= jmax (k0, k1); ++k) { si += Pi[(size_t) k]; so += Po[(size_t) k]; }
+                        out << " " << String (f, 0) << ":" << String (10 * std::log10 ((so + 1e-30) / (si + 1e-30)), 2);
+                    }
+                    out << "\n";
+                }
+
+        // curva statica dei livelli: voce, per modo e manopola
+        for (float m : { 0.0f, 1.0f })
+            for (float pv : { 0.25f, 0.5f, 1.0f })
+            {
+                if (mode != nullptr) mode->setValueNotifyingHost (m);
+                proc->setValueNotifyingHost (pv);
+                out << "DYN mode " << m << " proc " << pv * 100;
+                for (double lv = -60; lv <= 0; lv += 6)
+                {
+                    auto v = voice (sr, 3.0, 140, std::pow (10.0, lv / 20.0), false);
+                    auto o = pr.run (v);
+                    out << " " << lv << ":" << String (db (rms (o, at)) - db (rms (v, at)), 2);
+                }
+                out << "\n";
+            }
+
+        // tempi: voce fissa che salta -40 -> -10 dBFS a 2 s e torna a -40 a 4 s; guadagno ogni 10 ms
+        {
+            if (mode != nullptr) mode->setValueNotifyingHost (1.0f);
+            proc->setValueNotifyingHost (0.5f);
+            auto v = voice (sr, 6.0, 140, 1.0, false);
+            Vec env (v.size());
+            for (size_t i = 0; i < v.size(); ++i) { const double t = i / sr; const double g = (t >= 2.0 && t < 4.0) ? 0.316 : 0.01; v[i] = (float) (v[i] * g * 0.05 / 1.0); env[i] = (float) g; }
+            // normalizza: voce di partenza a rms 1 -> 0.05
+            auto o = pr.run (v);
+            const int lat = p.getLatencySamples();
+            out << "TIME lat " << lat << " gain(dB) ogni 10 ms da 1.8 s:";
+            for (double t = 1.8; t < 5.0; t += 0.01)
+            {
+                const size_t a = (size_t) (t * sr), w = (size_t) (0.01 * sr);
+                if (a + (size_t) lat + w >= o.size()) break;
+                double si = 0, so = 0;
+                for (size_t i = 0; i < w; ++i) { si += (double) v[a + i] * v[a + i]; so += (double) o[a + i + (size_t) lat] * o[a + i + (size_t) lat]; }
+                out << " " << String (10 * std::log10 ((so + 1e-30) / (si + 1e-30)), 1);
+            }
+            out << "\n";
+        }
+        proc->setValueNotifyingHost (pOrig);
+        if (mode != nullptr) mode->setValueNotifyingHost (mOrig);
+        return out;
+    }
+
+
+    /** Misure comuni per il confronto (stessi segnali per i due plugin). */
+    struct Meas { double ratio = 0, offHarm = 0, offHarmVib = 0; std::vector<double> eq46, eq26, dyn, timeUp, timeDown; double latency = 0; };
+
+    inline std::vector<double> thirdOct (const Vec& in, const Vec& o, size_t from, double sr)
+    {
+        auto Pi = powerSpectrum (in, 14, from), Po = powerSpectrum (o, 14, from);
+        std::vector<double> r;
+        const int N = 1 << 14;
+        for (double f = 50; f < 17000; f *= std::pow (2.0, 1.0 / 3.0))
+        {
+            const int k0 = (int) (f * std::pow (2.0, -1.0 / 6.0) * N / sr), k1 = (int) (f * std::pow (2.0, 1.0 / 6.0) * N / sr);
+            double si = 0, so = 0; for (int k = jmax (1, k0); k <= jmax (k0, k1); ++k) { si += Pi[(size_t) k]; so += Po[(size_t) k]; }
+            r.push_back (10 * std::log10 ((so + 1e-30) / (si + 1e-30)));
+        }
+        return r;
+    }
+
+    inline Meas measure (AudioPluginInstance& p)
+    {
+        const double sr = 48000.0;
+        Probe pr { p };
+        Meas m;
+        const size_t at = (size_t) (1.5 * sr);
+        m.latency = p.getLatencySamples();
+        m.ratio = peakFreq (pr.run (sine (sr, 3.0, 200, 0.1)), at, sr) / 200.0;
+        // disturbi dello spostamento: energia fuori dalle armoniche (voce fissa 140 Hz), rispetto al totale
+        {
+            auto v = voice (sr, 3.0, 140, 0.05, false);
+            auto o = pr.run (v);
+            const int order = 16, N = 1 << order;
+            Vec seg (o.begin() + (long) at, o.begin() + (long) at + N);
+            auto P = powerSpectrum (seg, order);
+            const double f0 = 140.0 * m.ratio;
+            double on = 0, tot = 0;
+            for (int k = (int) (60.0 * N / sr); k < (int) (8000.0 * N / sr); ++k)
+            {
+                const double f = k * sr / N, h = f / f0, dist = std::abs (h - std::round (h)) * f0;
+                tot += P[(size_t) k]; if (dist < 4.0) on += P[(size_t) k];
+            }
+            m.offHarm = 10 * std::log10 ((tot - on) / tot + 1e-12);
+        }
+        // voce con vibrato (5 Hz, +-3%) e sillabe: energia che cambia tra blocchi da 20 ms rispetto all'ingresso? si misura
+        // la "ruvidita'": differenza media tra spettri successivi (dB), uscita meno ingresso
+        {
+            const int n = (int) (sr * 4.0);
+            Vec v ((size_t) n, 0.0f);
+            double ph[64] {};
+            for (int i = 0; i < n; ++i)
+            {
+                const double f0 = 140.0 * (1.0 + 0.03 * std::sin (MathConstants<double>::twoPi * 5.0 * i / sr));
+                double s = 0;
+                for (int k = 1; k < 60 && k * f0 < 9000; ++k)
+                {
+                    ph[k] += MathConstants<double>::twoPi * k * f0 / sr;
+                    const double f = k * f0;
+                    double w = 0.03; const double F[3] = { 700, 1220, 2600 }, B[3] = { 110, 120, 160 }, G[3] = { 1.0, 0.6, 0.3 };
+                    for (int j = 0; j < 3; ++j) w += G[j] / (1.0 + std::pow ((f - F[j]) / B[j], 2.0));
+                    s += w / std::sqrt ((double) k) * std::sin (ph[k]);
+                }
+                v[(size_t) i] = (float) (0.01 * s);
+            }
+            auto o = pr.run (v);
+            auto rough = [&] (const Vec& x)
+            {
+                const int N = 1024; dsp::FFT f (10); std::vector<float> b ((size_t) N * 2); std::vector<double> prev (N / 2, 0.0);
+                double acc = 0; int cnt = 0;
+                for (size_t s = (size_t) sr; s + N < x.size(); s += 480)
+                {
+                    std::fill (b.begin(), b.end(), 0.0f);
+                    for (int i = 0; i < N; ++i) b[(size_t) i] = x[s + (size_t) i] * (float) (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / N));
+                    f.performFrequencyOnlyForwardTransform (b.data());
+                    double d = 0; int nb = 0;
+                    for (int k = 3; k < 300; ++k) { const double l = 20 * std::log10 (b[(size_t) k] + 1e-9); if (cnt > 0) { d += std::abs (l - prev[(size_t) k]); ++nb; } prev[(size_t) k] = l; }
+                    if (cnt > 0) acc += d / nb;
+                    ++cnt;
+                }
+                return acc / jmax (1, cnt - 1);
+            };
+            m.offHarmVib = rough (o) - rough (v);
+        }
+        for (double lv : { -46.0, -26.0 })
+        {
+            auto nz = noise (sr, 5.0, std::pow (10.0, lv / 20.0), 7);
+            auto o = pr.run (nz);
+            (lv < -30 ? m.eq46 : m.eq26) = thirdOct (nz, o, at, sr);
+        }
+        for (double lv = -102; lv <= 0; lv += 6)
+        {
+            auto v = voice (sr, 3.0, 140, std::pow (10.0, lv / 20.0), false);
+            auto o = pr.run (v);
+            m.dyn.push_back (db (rms (o, at)) - db (rms (v, at)));
+        }
+        // gradino -66 -> -36 dBFS a 2 s, ritorno a 4 s: guadagno (dB) a 0, 10, 20, 50, 100, 200, 400 ms dopo
+        auto v = voice (sr, 6.0, 140, 1.0, false);
+        for (size_t i = 0; i < v.size(); ++i) { const double t = i / sr; v[i] = (float) (v[i] * ((t >= 2.0 && t < 4.0) ? 0.316 : 0.01) * 0.05); }
+        auto o = pr.run (v);
+        const int lat = p.getLatencySamples();
+        auto gainAt = [&] (double t)
+        {
+            const size_t a = (size_t) (t * sr), w = (size_t) (0.01 * sr);
+            double si = 0, so = 0;
+            for (size_t i = 0; i < w && a + i + (size_t) lat < o.size(); ++i) { si += (double) v[a + i] * v[a + i]; so += (double) o[a + i + (size_t) lat] * o[a + i + (size_t) lat]; }
+            return 10 * std::log10 ((so + 1e-30) / (si + 1e-30));
+        };
+        for (double d : { 0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4 }) { m.timeUp.push_back (gainAt (2.02 + d)); m.timeDown.push_back (gainAt (4.02 + d)); }
+        return m;
+    }
+
+    inline String fmtVec (const std::vector<double>& v, int dec = 1)
+    {
+        String s; for (auto x : v) s << (x >= 0 ? "+" : "") << String (x, dec) << " "; return s;
+    }
+
+    /** Confronto ERA (o altro) contro "Voce profonda" con impostazioni corrispondenti. */
+    inline String compare (AudioPluginInstance& ref, int procIdx, int modeIdx)
+    {
+        String out;
+        auto mine = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[9]));
+        auto* vd = dynamic_cast<AuditionFx::VoiceDeepener*> (mine.get());
+        mine->setRateAndBufferSizeDetails (48000.0, 256);
+        auto& params = ref.getParameters();
+        double totErr = 0; int totN = 0;
+        for (int m : { 0, 1 })
+            for (float a : { 0.25f, 0.46f, 0.75f, 1.0f })
+            {
+                params[procIdx]->setValueNotifyingHost (a);
+                if (modeIdx >= 0) params[modeIdx]->setValueNotifyingHost ((float) m);
+                AuditionFx::EffectBase::setReal (*vd->amount, a * 100.0f);
+                vd->mode->setValueNotifyingHost ((float) m);
+                mine->prepareToPlay (48000.0, 256);
+                auto A = measure (ref), B = measure (*mine);
+                auto diff = [] (const std::vector<double>& x, const std::vector<double>& y)
+                { std::vector<double> d; for (size_t i = 0; i < x.size(); ++i) d.push_back (y[i] - x[i]); return d; };
+                auto rmsOf = [] (const std::vector<double>& d) { double s = 0; for (auto x : d) s += x * x; return std::sqrt (s / jmax ((size_t) 1, d.size())); };
+                const auto e46 = diff (A.eq46, B.eq46), e26 = diff (A.eq26, B.eq26), ed = diff (A.dyn, B.dyn);
+                totErr += rmsOf (e46) + rmsOf (e26) + rmsOf (ed); totN += 3;
+                out << "== modo " << m << " intensita' " << a * 100 << "% ==\n";
+                out << "  fuori armoniche (dB): rif " << String (A.offHarm, 1) << " nostro " << String (B.offHarm, 1)
+                    << "; ruvidita' col vibrato (dB in piu' dell'ingresso): rif " << String (A.offHarmVib, 2) << " nostro " << String (B.offHarmVib, 2) << "\n";
+                out << "  intonazione: rif " << String (A.ratio, 5) << " nostro " << String (B.ratio, 5) << "; latenza rif " << A.latency << " nostro " << B.latency << "\n";
+                out << "  EQ -46 (nostro - rif, terzi 50 Hz..16 kHz): " << fmtVec (e46) << " | rms " << String (rmsOf (e46), 2) << "\n";
+                out << "  EQ -26: " << fmtVec (e26) << " | rms " << String (rmsOf (e26), 2) << "\n";
+                out << "  livelli -102..0 rif:    " << fmtVec (A.dyn) << "\n  livelli -102..0 nostro: " << fmtVec (B.dyn) << " | rms diff " << String (rmsOf (ed), 2) << "\n";
+                out << "  salita (0,10,20,50,100,200,400 ms) rif " << fmtVec (A.timeUp) << " nostro " << fmtVec (B.timeUp) << "\n";
+                out << "  discesa rif " << fmtVec (A.timeDown) << " nostro " << fmtVec (B.timeDown) << "\n";
+            }
+        out << "\nERRORE MEDIO (rms dB): " << String (totErr / jmax (1, totN), 2) << "\n";
+        return out;
+    }
+
+
+    /** Confronto su una registrazione vera: spettrogrammi in terzi d'ottava, livello nel tempo, ritardo effettivo. */
+    inline bool sweepTiming = false;
+    inline String compareFile (AudioPluginInstance& ref, int procIdx, int modeIdx, const File& wav, float amountPct, int modeSel)
+    {
+        String out;
+        AudioFormatManager afm; afm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> rd (afm.createReaderFor (wav));
+        if (rd == nullptr) return "File audio non leggibile: " + wav.getFileName() + "\n";
+        const double sr = 48000.0;
+        const int total = (int) jmin<int64> (rd->lengthInSamples, (int64) (rd->sampleRate * 600));
+        AudioBuffer<float> fb ((int) rd->numChannels, total);
+        rd->read (&fb, 0, total, 0, true, true);
+        // tratto di 30 s con piu' energia (passi di 5 s)
+        const int seg = (int) (rd->sampleRate * 30);
+        int bestStart = 0; double bestE = -1;
+        for (int s = 0; s + seg <= total; s += (int) (rd->sampleRate * 5))
+        {
+            double e = 0; for (int c = 0; c < fb.getNumChannels(); ++c) e += fb.getRMSLevel (c, s, seg);
+            if (e > bestE) { bestE = e; bestStart = s; }
+        }
+        Vec in ((size_t) jmin (seg, total));
+        for (size_t i = 0; i < in.size(); ++i)
+        {
+            float v = 0; for (int c = 0; c < fb.getNumChannels(); ++c) v += fb.getSample (c, bestStart + (int) i);
+            in[i] = v / (float) fb.getNumChannels();
+        }
+        // normalizza: parti attive a -26 dBFS rms
+        { double s = 0; int n = 0; for (size_t i = 0; i + 480 < in.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += in[i + k] * in[i + k]; e /= 480; if (e > 1e-6) { s += e; ++n; } }
+          const double g = std::pow (10.0, -26.0 / 20.0) / std::sqrt (s / jmax (1, n) + 1e-20); for (auto& x : in) x = (float) (x * g); }
+        out << "File: " << wav.getFileName() << " (" << String (rd->sampleRate, 0) << " Hz, " << (int) rd->numChannels << " canali), tratto da " << String (bestStart / rd->sampleRate, 0) << " s\n";
+
+        auto mine = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[9]));
+        auto* vd = dynamic_cast<AuditionFx::VoiceDeepener*> (mine.get());
+        mine->setRateAndBufferSizeDetails (sr, 256);
+        ref.getParameters()[procIdx]->setValueNotifyingHost (amountPct / 100.0f);
+        if (modeIdx >= 0) ref.getParameters()[modeIdx]->setValueNotifyingHost ((float) modeSel);
+        AuditionFx::EffectBase::setReal (*vd->amount, amountPct);
+        vd->mode->setValueNotifyingHost ((float) modeSel);
+        mine->prepareToPlay (sr, 256);
+        Probe pa { ref }, pb { *mine };
+        auto oa = pa.run (in), ob = pb.run (in);
+        if (sweepTiming)
+        {
+            // stessa misura del livello nel tempo per vari tempi: quale segue meglio il riferimento
+            auto lev = [&] (const Vec& v, int off) { std::vector<double> L; for (size_t s = (size_t) off; s + 480 < v.size(); s += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += v[s + k] * v[s + k]; L.push_back (10 * std::log10 (e / 480 + 1e-20)); } return L; };
+            const int da = [&] { int best = 0; double bc = -1; for (int lag = 0; lag < 6000; lag += 24) { double c = 0; for (size_t i = 0; i + (size_t) lag < oa.size(); i += 16) c += std::abs (in[i]) * std::abs (oa[i + (size_t) lag]); if (c > bc) { bc = c; best = lag; } } return best; }();
+            auto La = lev (oa, da), Li = lev (in, 0);
+            double mx = -200; for (auto x : Li) mx = jmax (mx, x);
+            String s;
+            // riferimento interno: il nostro con giunte di base, per misurare quanto contano le sole giunte
+            Vec base;
+            {
+                vd->envMs = 15; vd->atkMs = 30; vd->relMs = 18; vd->preDelayMs = 0; vd->jumpMinMs = 2.5; vd->jumpMaxMs = 12.5; vd->fadeMs = 3;
+                mine->prepareToPlay (sr, 256); base = pb.run (in);
+            }
+            // ERA contro se stesso con le giunte in punti diversi (ingresso spostato di 37 ms)
+            {
+                const int sh = 37 * 48;
+                Vec in2 ((size_t) sh, 0.0f); in2.insert (in2.end(), in.begin(), in.end());
+                auto o2 = pa.run (in2);
+                Vec o2s (o2.begin() + sh, o2.end());
+                auto L2 = lev (o2s, da);
+                double d = 0; int n = 0;
+                for (size_t f = 0; f < jmin (La.size(), L2.size(), Li.size()); ++f) if (Li[f] > mx - 40) { d += std::abs (L2[f] - La[f]); ++n; }
+                s << "BASE riferimento contro se stesso (giunte spostate): " << String (d / jmax (1, n), 3) << "\n";
+            }
+            const double envMs = 15.0, atkMs = 30.0, relMs = 18.0;
+            for (double pre : { 0.0, 5.0 })
+            for (auto jm : std::vector<std::array<double, 3>> { { 2.5, 12.5, 2 }, { 2.5, 12.5, 5 } })
+                    {
+                        vd->envMs = envMs; vd->atkMs = atkMs; vd->relMs = relMs; vd->preDelayMs = pre;
+                        vd->jumpMinMs = jm[0]; vd->jumpMaxMs = jm[1]; vd->fadeMs = jm[2];
+                        mine->prepareToPlay (sr, 256);
+                        auto o = pb.run (in);
+                        const int db_ = [&] { int best = 0; double bc = -1; for (int lag = 0; lag < 6000; lag += 8) { double c = 0; for (size_t i = 0; i + (size_t) lag < o.size(); i += 16) c += std::abs (in[i]) * std::abs (o[i + (size_t) lag]); if (c > bc) { bc = c; best = lag; } } return best; }();
+                        auto Lb = lev (o, db_);
+                        double d = 0; int n = 0;
+                        for (size_t f = 0; f < jmin (La.size(), Lb.size(), Li.size()); ++f) if (Li[f] > mx - 40) { d += std::abs (Lb[f] - La[f]); ++n; }
+                        // anche contro il nostro di base
+                        auto Lbase = lev (base, db_);
+                        double d2 = 0; int n2 = 0;
+                        for (size_t f = 0; f < jmin (Lbase.size(), Lb.size(), Li.size()); ++f) if (Li[f] > mx - 40) { d2 += std::abs (Lb[f] - Lbase[f]); ++n2; }
+                        s << "SPLICE anticipo " << pre << " salto " << jm[0] << "-" << jm[1] << " ms, sfumatura " << jm[2] << " ms: vs riferimento " << String (d / jmax (1, n), 3)
+                          << ", vs nostro di base " << String (d2 / jmax (1, n2), 3) << ", latenza " << mine->getLatencySamples() / 48.0 << " ms\n";
+                    }
+            return out + s;
+        }
+
+        // inviluppi da 5 ms (in dB) e ritardo per correlazione degli inviluppi
+        auto envOf = [] (const Vec& v) { std::vector<double> e; for (size_t i = 0; i + 240 <= v.size(); i += 240) { double s = 0; for (int k = 0; k < 240; ++k) s += v[i + k] * v[i + k]; e.push_back (std::sqrt (s / 240)); } return e; };
+        auto ei = envOf (in), ea = envOf (oa), eb = envOf (ob);
+        auto lagOf = [&] (const std::vector<double>& e)
+        {
+            int best = 0; double bc = -1;
+            for (int lag = 0; lag < 40; ++lag) { double c = 0; for (size_t i = 0; i + (size_t) lag < e.size(); ++i) c += ei[i] * e[i + (size_t) lag]; if (c > bc) { bc = c; best = lag; } }
+            // rifinitura al campione: correlazione sugli inviluppi da 1 ms attorno al migliore
+            auto env1 = [] (const Vec& v) { std::vector<double> r; for (size_t i = 0; i + 48 <= v.size(); i += 48) { double s = 0; for (int k = 0; k < 48; ++k) s += v[i + k] * v[i + k]; r.push_back (std::sqrt (s / 48)); } return r; };
+            return best * 240;
+        };
+        const int la = lagOf (ea), lb = lagOf (eb);
+        // rifinitura fine con inviluppi da 1 ms
+        auto fine = [&] (const Vec& o, int coarse)
+        {
+            std::vector<double> a, b;
+            for (size_t i = 0; i + 48 <= in.size(); i += 48) { double s = 0; for (int k = 0; k < 48; ++k) s += in[i + k] * in[i + k]; a.push_back (std::sqrt (s)); }
+            for (size_t i = 0; i + 48 <= o.size(); i += 48) { double s = 0; for (int k = 0; k < 48; ++k) s += o[i + k] * o[i + k]; b.push_back (std::sqrt (s)); }
+            int best = coarse / 48; double bc = -1;
+            for (int lag = jmax (0, coarse / 48 - 8); lag <= coarse / 48 + 8; ++lag) { double c = 0; for (size_t i = 0; i + (size_t) lag < b.size() && i < a.size(); ++i) c += a[i] * b[i + (size_t) lag]; if (c > bc) { bc = c; best = lag; } }
+            return best * 48;
+        };
+        const int fa = fine (oa, la), fbb = fine (ob, lb);
+        out << "Ritardo effettivo (dagli inviluppi): riferimento " << String (fa / 48.0, 1) << " ms (dichiarato " << String (ref.getLatencySamples() / 48.0, 1)
+            << "), nostro " << String (fbb / 48.0, 1) << " ms (dichiarato " << String (mine->getLatencySamples() / 48.0, 1) << ")\n";
+
+        // spettrogrammi allineati
+        const int N = 2048, hop = 512; dsp::FFT fft (11);
+        auto bandsOf = [&] (const Vec& v, int off, std::vector<std::vector<double>>& S, std::vector<double>& lev)
+        {
+            std::vector<float> b ((size_t) N * 2);
+            for (size_t s = (size_t) off; s + N < v.size(); s += hop)
+            {
+                std::fill (b.begin(), b.end(), 0.0f);
+                for (int i = 0; i < N; ++i) b[(size_t) i] = v[s + (size_t) i] * (float) (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / N));
+                fft.performFrequencyOnlyForwardTransform (b.data());
+                std::vector<double> row; double tot = 0;
+                for (double f = 63; f < 16000; f *= std::pow (2.0, 1.0 / 3.0))
+                {
+                    const int k0 = (int) (f * std::pow (2.0, -1.0 / 6.0) * N / sr), k1 = (int) (f * std::pow (2.0, 1.0 / 6.0) * N / sr);
+                    double e = 0; for (int k = jmax (1, k0); k <= jmax (k0, k1); ++k) e += (double) b[(size_t) k] * b[(size_t) k];
+                    row.push_back (10 * std::log10 (e + 1e-20)); tot += e;
+                }
+                S.push_back (row); lev.push_back (10 * std::log10 (tot + 1e-20));
+            }
+        };
+        std::vector<std::vector<double>> Si, Sa, Sb; std::vector<double> Li, La, Lb;
+        bandsOf (in, 0, Si, Li); bandsOf (oa, fa, Sa, La); bandsOf (ob, fbb, Sb, Lb);
+        const size_t nf = jmin (Si.size(), jmin (Sa.size(), Sb.size()));
+        double maxL = -200; for (size_t f = 0; f < nf; ++f) maxL = jmax (maxL, Li[f]);
+        double dAB = 0, dAI = 0, dLev = 0, dLevAI = 0; int cnt = 0, cntL = 0;
+        std::vector<double> perBand (Si[0].size(), 0.0), pbLoud (Si[0].size(), 0.0), pbQuiet (Si[0].size(), 0.0), pbHf (Si[0].size(), 0.0);
+        int nLoud = 0, nQuiet = 0, nHf = 0;
+        std::vector<double> sortedL; for (size_t f = 0; f < nf; ++f) if (Li[f] >= maxL - 40) sortedL.push_back (Li[f]);
+        std::sort (sortedL.begin(), sortedL.end());
+        const double medL = sortedL.empty() ? 0 : sortedL[sortedL.size() / 2];
+        for (size_t f = 0; f < nf; ++f)
+        {
+            if (Li[f] < maxL - 40) continue;   // solo dove c'e' segnale
+            ++cntL; dLev += std::abs (Lb[f] - La[f]); dLevAI += std::abs (La[f] - Li[f]);
+            {
+                // frame "sibilante": piu' energia sopra 2 kHz che sotto 500 Hz
+                double lo = 0, hi = 0; for (size_t k = 0; k < Si[f].size(); ++k) { const double e = std::pow (10.0, Si[f][k] / 10.0); if (k < 9) lo += e; if (k >= 15) hi += e; }
+                const bool hf = hi > lo;
+                for (size_t k = 0; k < Si[f].size(); ++k)
+                {
+                    const double d = Sb[f][k] - Sa[f][k];
+                    if (hf) pbHf[k] += d; else if (Li[f] >= medL) pbLoud[k] += d; else pbQuiet[k] += d;
+                }
+                if (hf) ++nHf; else if (Li[f] >= medL) ++nLoud; else ++nQuiet;
+            }
+            for (size_t k = 0; k < Si[f].size(); ++k)
+            {
+                if (Sa[f][k] < maxL - 60) continue;
+                dAB += std::abs (Sb[f][k] - Sa[f][k]); dAI += std::abs (Sa[f][k] - Si[f][k]); perBand[k] += Sb[f][k] - Sa[f][k]; ++cnt;
+            }
+        }
+        out << "Differenza media nostro vs riferimento, per banda e fotogramma da 10 ms: " << String (dAB / jmax (1, cnt), 2) << " dB"
+            << " (per confronto: riferimento vs voce originale " << String (dAI / jmax (1, cnt), 2) << " dB)\n";
+        out << "Livello nel tempo: differenza media " << String (dLev / jmax (1, cntL), 2) << " dB (riferimento vs originale " << String (dLevAI / jmax (1, cntL), 2) << " dB)\n";
+        out << "Scarto medio per banda (nostro - rif, 63 Hz..16 kHz): ";
+        for (auto& x : perBand) out << String (x / jmax (1, cntL), 1) << " ";
+        out << "\n  fotogrammi forti (" << nLoud << "): "; for (auto& x : pbLoud) out << String (x / jmax (1, nLoud), 1) << " ";
+        out << "\n  fotogrammi deboli (" << nQuiet << "): "; for (auto& x : pbQuiet) out << String (x / jmax (1, nQuiet), 1) << " ";
+        out << "\n  fotogrammi sibilanti (" << nHf << "): "; for (auto& x : pbHf) out << String (x / jmax (1, nHf), 1) << " ";
+        out << "\n";
+        return out;
+    }
+
+
+    /** Due toni: uno forte in basso, uno debole che cambia frequenza e livello. Guadagno del tono debole. */
+    inline String bandProbe (AudioPluginInstance& p)
+    {
+        String out;
+        const double sr = 48000.0;
+        Probe pr { p };
+        const double r = peakFreq (pr.run (sine (sr, 3.0, 200, 0.1)), (size_t) (1.5 * sr), sr) / 200.0;
+        auto toneGain = [&] (const Vec& in, const Vec& o, double f)
+        {
+            const size_t at = (size_t) (1.5 * sr);
+            const int order = 15, N = 1 << order;
+            Vec a (in.begin() + (long) at, in.begin() + (long) at + N), b (o.begin() + (long) at, o.begin() + (long) at + N);
+            auto Pi = powerSpectrum (a, order), Po = powerSpectrum (b, order);
+            auto sumAround = [&] (const std::vector<double>& P, double ff) { const int k = (int) std::round (ff * N / sr); double s = 0; for (int j = k - 6; j <= k + 6; ++j) s += P[(size_t) j]; return s; };
+            return 10 * std::log10 (sumAround (Po, f * r) / sumAround (Pi, f));
+        };
+        auto two = [&] (double fA, double lA, double fB, double lB)
+        {
+            Vec v ((size_t) (sr * 3.0));
+            const double aA = std::sqrt (2.0) * std::pow (10.0, lA / 20.0), aB = std::sqrt (2.0) * std::pow (10.0, lB / 20.0);
+            for (size_t i = 0; i < v.size(); ++i)
+                v[i] = (float) (aA * std::sin (MathConstants<double>::twoPi * fA * i / sr) + aB * std::sin (MathConstants<double>::twoPi * fB * i / sr));
+            return v;
+        };
+        out << "Rapporto " << String (r, 5) << "\n";
+        out << "Tono debole (-60 dBFS) con tono forte a 300 Hz -20 dBFS: guadagno del debole secondo la frequenza\n ";
+        for (double f : { 500.0, 800.0, 1200.0, 1800.0, 2500.0, 3500.0, 5000.0, 7000.0, 10000.0, 14000.0 })
+        {
+            auto v = two (300, -20, f, -60); auto o = pr.run (v);
+            out << " " << f << ":" << String (toneGain (v, o, f), 1) << " (forte " << String (toneGain (v, o, 300), 1) << ")";
+        }
+        out << "\n\nGuadagno tono a 6 kHz secondo il suo livello (righe) e il livello del 300 Hz (colonne -60, -40, -20, -10):\n";
+        for (double lB : { -80.0, -70.0, -60.0, -50.0, -40.0, -30.0, -20.0 })
+        {
+            out << "  6k " << lB << ":";
+            for (double lA : { -60.0, -40.0, -20.0, -10.0 }) { auto v = two (300, lA, 6000, lB); auto o = pr.run (v); out << " " << String (toneGain (v, o, 6000), 1) << "/" << String (toneGain (v, o, 300), 1); }
+            out << "\n";
+        }
+        out << "\nGuadagno tono a 1500 Hz secondo il suo livello (stesse colonne):\n";
+        for (double lB : { -70.0, -50.0, -30.0, -20.0 })
+        {
+            out << "  1k5 " << lB << ":";
+            for (double lA : { -60.0, -40.0, -20.0, -10.0 }) { auto v = two (300, lA, 1500, lB); auto o = pr.run (v); out << " " << String (toneGain (v, o, 1500), 1) << "/" << String (toneGain (v, o, 300), 1); }
+            out << "\n";
+        }
+        out << "\nTono singolo, guadagno secondo frequenza e livello:\n";
+        for (double f : { 150.0, 400.0, 1000.0, 3000.0, 8000.0 })
+        {
+            out << "  " << f << " Hz:";
+            for (double l : { -70.0, -50.0, -30.0, -10.0 }) { auto v = sine (sr, 3.0, f, std::sqrt (2.0) * std::pow (10.0, l / 20.0)); auto o = pr.run (v); out << " " << l << ":" << String (toneGain (v, o, f), 1); }
+            out << "\n";
+        }
+        return out;
+    }
+
+
+    /** Mappa per la stima: guadagni di toni singoli e di coppie, in tutte le impostazioni. Righe leggibili a macchina. */
+    inline String gainMap (AudioPluginInstance& p, std::function<void (int, float)> set)
+    {
+        String out;
+        const double sr = 48000.0;
+        Probe pr { p };
+        auto gainAt = [&] (const Vec& in, const Vec& o, double f, double r)
+        {
+            const size_t at = (size_t) (1.0 * sr);
+            const int order = 15, N = 1 << order;
+            Vec a (in.begin() + (long) at, in.begin() + (long) at + N), b (o.begin() + (long) at, o.begin() + (long) at + N);
+            auto Pi = powerSpectrum (a, order), Po = powerSpectrum (b, order);
+            auto sumAround = [&] (const std::vector<double>& P, double ff) { const int k = (int) std::round (ff * N / sr); double s = 0; for (int j = k - 6; j <= k + 6; ++j) s += P[(size_t) j]; return s; };
+            return 10 * std::log10 (sumAround (Po, f * r) / sumAround (Pi, f));
+        };
+        auto tones = [&] (std::vector<std::pair<double, double>> t)
+        {
+            Vec v ((size_t) (sr * 1.8));
+            for (auto& [f, l] : t) { const double a = std::sqrt (2.0) * std::pow (10.0, l / 20.0); for (size_t i = 0; i < v.size(); ++i) v[i] += (float) (a * std::sin (MathConstants<double>::twoPi * f * i / sr + f)); }
+            return v;
+        };
+        for (int m : { 0, 1 })
+            for (float a : { 0.25f, 0.5f, 0.75f, 1.0f })
+            {
+                set (m, a);
+                const double r = std::pow (2.0, -a / 12.0);
+                for (double f : { 100.0, 150.0, 250.0, 400.0, 650.0, 1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 10000.0 })
+                    for (double l : { -70.0, -50.0, -30.0, -10.0 })
+                    {
+                        auto v = tones ({ { f, l } }); auto o = pr.run (v);
+                        out << "TONE " << m << " " << a << " " << f << " " << l << " " << String (gainAt (v, o, f, r), 2) << "\n";
+                    }
+                auto pair = [&] (double fs, double ls, double fw, double lw)
+                {
+                    auto v = tones ({ { fs, ls }, { fw, lw } }); auto o = pr.run (v);
+                    out << "TWO " << m << " " << a << " " << fs << " " << ls << " " << fw << " " << lw << " " << String (gainAt (v, o, fw, r), 2) << " " << String (gainAt (v, o, fs, r), 2) << "\n";
+                };
+                for (double ls : { -40.0, -20.0 }) for (double fw : { 500.0, 800.0, 1200.0, 1800.0, 2500.0, 3500.0, 5000.0, 7000.0, 10000.0 }) pair (300, ls, fw, -60);
+                for (double fw : { 100.0, 300.0, 1000.0, 3000.0 }) pair (6000, -20, fw, -60);
+                for (double fw : { 300.0, 600.0, 3000.0, 6000.0 }) pair (1500, -20, fw, -60);
+            }
+        return out;
+    }
+
+
+    /** Risposta a un colpo isolato: inviluppo dell'uscita attorno al picco (2 ms per passo), in dB dal picco. */
+    inline String clickShape (AudioPluginInstance& p)
+    {
+        const double sr = 48000.0;
+        Probe pr { p };
+        String out;
+        for (int kind = 0; kind < 2; ++kind)
+        {
+            Vec v ((size_t) (sr * 2.0), 0.0f);
+            const size_t t0 = (size_t) sr;
+            if (kind == 0) v[t0] = 0.5f;   // impulso
+            else for (int i = 0; i < 480; ++i) v[t0 + (size_t) i] = 0.3f * (float) std::sin (MathConstants<double>::twoPi * 1000.0 * i / sr) * (float) (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / 480));   // 10 ms di 1 kHz
+            auto o = pr.run (v);
+            size_t pk = 0; for (size_t i = 0; i < o.size(); ++i) if (std::abs (o[i]) > std::abs (o[pk])) pk = i;
+            double pe = 0; for (int k = -48; k < 48; ++k) pe = jmax (pe, (double) o[pk + (size_t) k] * o[pk + (size_t) k]);
+            out << (kind == 0 ? "  impulso" : "  colpo 1 kHz 10 ms") << ", picco a " << String (((double) pk - (double) t0) / 48.0, 1) << " ms; da -60 a +80 ms (dB):";
+            for (int ms = -60; ms <= 80; ms += 4)
+            {
+                double e = 0; const long a = (long) pk + (long) (ms * 48);
+                for (int k = 0; k < 192; ++k) if (a + k >= 0 && a + k < (long) o.size()) e = jmax (e, (double) o[(size_t) (a + k)] * o[(size_t) (a + k)]);
+                out << " " << String (10 * std::log10 (e / pe + 1e-12), 0);
+            }
+            out << "\n";
+        }
+        return out;
+    }
+
+    inline String run (const File& project, const String& nameSub, bool detailed = false, bool cmp = false, const File& wav = {}, int bands = 0)
     {
         String out;
         auto xml = XmlDocument::parse (project);
@@ -238,6 +840,54 @@ namespace PluginProbe
         }
         if (params.isEmpty()) out << "  (nessuno)\n";
 
+        if (detailed || cmp || wav != File() || bands > 0)
+        {
+            int modeIdx = -1;
+            for (int i = 0; i < params.size(); ++i) if (params[i]->getName (64).containsIgnoreCase ("mode")) modeIdx = i;
+            if (bands == 4)
+            {
+                params[jmax (0, knob)]->setValueNotifyingHost (0.46f);
+                if (modeIdx >= 0) params[modeIdx]->setValueNotifyingHost (1.0f);
+                String s = "RIFERIMENTO\n" + clickShape (p);
+                auto mine = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[9]));
+                auto* vd = dynamic_cast<AuditionFx::VoiceDeepener*> (mine.get());
+                mine->setRateAndBufferSizeDetails (48000.0, 256);
+                AuditionFx::EffectBase::setReal (*vd->amount, 46.0f); vd->mode->setValueNotifyingHost (1.0f);
+                mine->prepareToPlay (48000.0, 256);
+                return out + s + "NOSTRO\n" + clickShape (*mine);
+            }
+            if (bands == 2 || bands == 3)
+            {
+                if (bands == 2)
+                    return out + gainMap (p, [&] (int m, float a) { params[jmax (0, knob)]->setValueNotifyingHost (a); if (modeIdx >= 0) params[modeIdx]->setValueNotifyingHost ((float) m); });
+                auto mine = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[9]));
+                auto* vd = dynamic_cast<AuditionFx::VoiceDeepener*> (mine.get());
+                mine->setRateAndBufferSizeDetails (48000.0, 256);
+                return out + gainMap (*mine, [&] (int m, float a) { AuditionFx::EffectBase::setReal (*vd->amount, a * 100.0f); vd->mode->setValueNotifyingHost ((float) m); mine->prepareToPlay (48000.0, 256); });
+            }
+            if (bands > 0)
+            {
+                String s;
+                for (int target = 0; target < 2; ++target)
+                {
+                    params[jmax (0, knob)]->setValueNotifyingHost (0.46f);
+                    if (modeIdx >= 0) params[modeIdx]->setValueNotifyingHost (1.0f);
+                    if (target == 0) s << "=== RIFERIMENTO (46%, Punchy) ===\n" << bandProbe (p);
+                    else
+                    {
+                        auto mine = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[9]));
+                        auto* vd = dynamic_cast<AuditionFx::VoiceDeepener*> (mine.get());
+                        mine->setRateAndBufferSizeDetails (48000.0, 256);
+                        AuditionFx::EffectBase::setReal (*vd->amount, 46.0f); vd->mode->setValueNotifyingHost (1.0f);
+                        mine->prepareToPlay (48000.0, 256);
+                        s << "\n=== NOSTRO ===\n" << bandProbe (*mine);
+                    }
+                }
+                return out + s;
+            }
+            if (wav != File()) return out + compareFile (p, jmax (0, knob), modeIdx, wav, 46.0f, 1);
+            return out + (cmp ? compare (p, jmax (0, knob), modeIdx) : details (p, jmax (0, knob), modeIdx));
+        }
         Probe pr { p };
         // 1) ritardo reale
         auto nz = noise (sr, 2.5, 0.05);

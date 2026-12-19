@@ -162,4 +162,10 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - **Riduzione rumore con meno latenza**: ogni motore ha il suo ritardo invece di essere allineato al piu' lento: DeepFilterNet 40 ms, RNNoise 30 ms, Spettrale 25 ms. Cambiando motore la latenza della traccia cambia (si sente un piccolo salto solo in quel momento).
 - **Mono automatico** nella riduzione rumore: con L e R identici da 1 secondo (microfono duplicato su due canali) si elabora un canale solo, con meta' CPU, e lo si copia sull'altro; quando tornano diversi il canale destro riparte dallo stesso punto con una sfumatura, senza salti. Avviso nell'editor ("elaborati una volta sola").
 - `--test-startup` misura anche la memoria e la CPU di ogni plugin della sessione con audio simulato (tutte le tracce suonano, anche quelle mute) e mostra la latenza di ciascun plugin.
+- **Voce profonda** (nuovo effetto integrato): clone di ERA 5 Voice Deepener ricavato dalle misure, con latenza 17 ms invece di 95 ms.
+  - Intonazione: -Intensita' x 1 semitono (formanti comprese), con testine a giunte sincronizzate al periodo della voce: il ritardo oscilla attorno a un valore costante, quello dichiarato.
+  - Livellamento a 3 bande (incroci Linkwitz-Riley a 475 Hz e 5 kHz): ogni banda segue il proprio livello con rapporto basso e senza soglia; la banda bassa riceve piu' guadagno ("voce piu' piena"). Tabelle per modalita' (Normale / Incisiva = Normal / Punchy) e intensita'.
+  - Limitatore d'uscita con look-ahead 1 ms.
+  - Scarto da ERA 5 misurato: 0,3 dB medi su toni, rumore e livelli; su voce vera ogni banda entro +-0,5 dB e scarto nel tempo pari a quello di ERA 5 con se stesso.
+- `--test-plugin "sessione" "nome" "risultato.txt" [dettagli | confronta | bande | mappa | impulso | voce "file audio" [tempi]]`: analisi a scatola chiusa di un plugin della sessione e confronto con "Voce profonda".
 - Riferimenti del test grafico nella cartella `Test/riferimenti-ui`: `"BACKQUALIZER.exe" --test-ui "cartella" "Test/riferimenti-ui"` confronta pixel per pixel. `--test-screens` salva anche `main_azioni.png` e `main_annullato.png` (selezione, clip, Annulla).
