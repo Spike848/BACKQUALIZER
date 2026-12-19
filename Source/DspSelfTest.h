@@ -373,7 +373,7 @@ namespace DspSelfTest
                     AudioBuffer<float> b (2, 256);
                     Random rnd (5);
                     const int blocks = (int) (sr * 6 / 256);
-                    std::vector<float> in, out;
+                    std::vector<float> in, out, outR;
                     double eIn = 0, eOut = 0, ph = 0;
                     for (int bl = 0; bl < blocks; ++bl)
                     {
@@ -394,8 +394,9 @@ namespace DspSelfTest
                         if (voice) for (int i = 0; i < 256; ++i) in.push_back (b.getSample (0, i));
                         nr->processBlock (b, midi);
                         if (noiseWindow) eOut += b.getRMSLevel (0, 0, 256);
-                        if (voice) for (int i = 0; i < 256; ++i) out.push_back (b.getSample (0, i));
+                        if (voice) for (int i = 0; i < 256; ++i) { out.push_back (b.getSample (0, i)); outR.push_back (b.getSample (1, i)); }
                     }
+                    // allineamento L/R: stesso segnale sui due canali, il ritardo di R deve essere lo stesso di L
                     int bestLag = 0; double best = -1.0;
                     for (int lag = 0; lag < (int) (sr * 0.08); ++lag)
                     {
@@ -403,11 +404,78 @@ namespace DspSelfTest
                         for (size_t i = (size_t) (sr * 0.5); i + (size_t) lag < out.size() && i < (size_t) (sr * 2.0); ++i) s += in[i] * out[i + (size_t) lag];
                         if (s > best) { best = s; bestLag = lag; }
                     }
+                    int bestLagR = 0; best = -1.0;
+                    for (int lag = 0; lag < (int) (sr * 0.08); ++lag)
+                    {
+                        double s = 0;
+                        for (size_t i = (size_t) (sr * 0.5); i + (size_t) lag < outR.size() && i < (size_t) (sr * 2.0); ++i) s += in[i] * outR[i + (size_t) lag];
+                        if (s > best) { best = s; bestLagR = lag; }
+                    }
                     log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : "RNNoise") << " a " << String ((int) sr) << " Hz, intensita' media: rumore "
                         << String (Decibels::gainToDecibels (eOut / jmax (1.0e-12, eIn)), 1) << " dB; ritardo misurato "
-                        << bestLag << " campioni, dichiarato " << nr->getLatencySamples() << "\n";
+                        << bestLag << " (R " << bestLagR << ") campioni, dichiarato " << nr->getLatencySamples() << "\n";
                 }
         }
+        return log;
+    }
+
+    /** 6 tracce con riduzione rumore DeepFilterNet: un core contro piu' core. L'uscita deve essere identica. */
+    inline String multiCoreTest (bool deepFilter = true)
+    {
+        String log;
+        std::vector<float> outs[2];
+        double secs[2] {}, worst[2] {};
+        int parallel[2] {};
+        for (int mc = 0; mc < 2; ++mc)
+        {
+            AudioPluginFormatManager fm;
+            AudioEngine engine (fm);
+            engine.prepareForTest (48000.0, 256, 2, 2);
+            engine.multiCoreEnabled = mc == 1;
+            for (int k = 0; k < 6; ++k)
+            {
+                auto* t = engine.addTrack ("T" + String (k), Colours::white);
+                t->inRoute = { "", 0, true };
+                engine.applyRouting (*t, nullptr, nullptr, true, false);
+                String err;
+                if (deepFilter)
+                {
+                    auto* s = engine.addPlugin (*t, AuditionFx::describe (AuditionFx::infos()[8]), err);
+                    if (s != nullptr) setParam (*s->instance, "intensity", (float) (k % 5));
+                }
+                else
+                    for (int j = 0; j < 40; ++j) engine.addPlugin (*t, AuditionFx::describe (AuditionFx::infos()[6]), err);
+                auto* e = engine.addPlugin (*t, AuditionFx::describe (AuditionFx::infos()[1]), err);
+                if (e != nullptr) { setParam (*e->instance, "b1On", 1.0f); setParam (*e->instance, "b1Gain", (float) k); }
+            }
+            AudioBuffer<float> in (2, 256), out (2, 256);
+            Random rnd (7);
+            const int blocks = 48000 * 5 / 256;
+            for (int bl = 0; bl < blocks; ++bl)
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float x = (rnd.nextFloat() - 0.5f) * 0.1f + 0.2f * (float) std::sin ((bl * 256 + i) * 0.03);
+                    in.setSample (0, i, x); in.setSample (1, i, x * 0.7f);
+                }
+                const auto t0 = Time::getHighResolutionTicks();
+                engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+                const double s = Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                secs[mc] += s;
+                if (bl > 50) worst[mc] = jmax (worst[mc], s);
+                if (engine.parallelBlocks.load() > 0) ++parallel[mc];
+                for (int i = 0; i < 256; ++i) outs[mc].push_back (out.getSample (0, i));
+            }
+            if (mc == 1) log << "Thread di supporto: " << engine.numWorkerThreads() << "\n";
+        }
+        float maxDiff = 0;
+        for (size_t i = 0; i < outs[0].size(); ++i) maxDiff = jmax (maxDiff, std::abs (outs[0][i] - outs[1][i]));
+        const double blockMs = 256.0 / 48.0;
+        for (int mc = 0; mc < 2; ++mc)
+            log << (mc == 0 ? "Un core:   " : "Piu' core: ") << "CPU media " << String (secs[mc] / 5.0 * 100.0, 1) << "% del tempo reale"
+                << ", blocco peggiore " << String (worst[mc] * 1000.0, 2) << " ms su " << String (blockMs, 2) << " ms"
+                << ", blocchi in parallelo " << parallel[mc] << "\n";
+        log << "Differenza tra le due uscite: " << String (maxDiff, 8) << " (ideale 0)\n";
         return log;
     }
 
@@ -487,6 +555,8 @@ namespace DspSelfTest
         log << "\n== Cambio preset ==\n" << crossfadeTest();
         log << "\n== Protezione crash plugin ==\n" << crashGuardTest();
         log << "\n== Effetti integrati ==\n" << builtinTests();
+        log << "\n== Piu' core (6 tracce con DeepFilterNet + EQ) ==\n" << multiCoreTest();
+        log << "\n== Piu' core (6 tracce con 40 compressori multibanda) ==\n" << multiCoreTest (false);
         log << "\n== CPU (percentuale di un core) ==\n" << cpuTests();
         return log;
     }

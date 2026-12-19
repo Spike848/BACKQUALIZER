@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include "AuditionEffects.h"
+#include "ParallelTracks.h"
 
 //==============================================================================
 /** Un plugin (VST/VST3) inserito in una catena effetti. */
@@ -347,6 +348,11 @@ struct Track
     std::atomic<int> fadeLeft { 0 };
     int fadeLength = 1;
 
+    // elaborazione su piu' core (solo thread audio)
+    juce::MidiBuffer midi;          // ogni traccia ha il suo: le tracce possono girare in parallelo
+    bool routeThisBlock = false;    // la traccia va sommata alle uscite in questo blocco
+    juce::int64 costTicks = 0;      // tempo dell'ultimo blocco (per decidere se dividere il lavoro)
+
     // preset della libreria comune caricato ora su questa traccia (nome del file .bmfx, vuoto = nessuno)
     juce::String activePreset;
     bool presetIncomplete = false;   // qualche plugin del preset non si e' caricato: non sovrascriverlo
@@ -374,13 +380,13 @@ public:
         master->outRoute = { "", 0, true };
         master->outKind = Track::OutMain;
         prepareTrack (*master);
-        midi.ensureSize (2048);
         inMap.fill (-1);
         outMap.fill (-1);
     }
 
     ~AudioEngine() override
     {
+        workers.stop();
         std::vector<std::unique_ptr<Track>> dead;
         {
             const juce::ScopedLock sl (lock);
@@ -757,6 +763,9 @@ public:
 
         for (auto& t : tracks) prepareAll (*t);
         prepareAll (*master);
+        jobOrder.reserve (512);
+        parallelActive = false;
+        startWorkers();
     }
 
     void audioDeviceStopped() override {}
@@ -774,6 +783,9 @@ public:
         }
         for (auto& t : tracks) prepareTrack (*t);
         prepareTrack (*master);
+        jobOrder.reserve (512);
+        parallelActive = false;
+        startWorkers();
     }
 
     void audioDeviceIOCallbackWithContext (const float* const* in, int numIn,
@@ -848,32 +860,20 @@ public:
 
 private:
     //==============================================================================
-    void processChunk (const float* const* in, int numIn, float* const* out, int numOut, int n)
+    /** Una traccia: ingresso, effetti, mono, fader. Puo' girare su un thread di supporto: tocca solo la traccia. */
+    void processTrack (Track& t)
     {
-        auto& mb = master->buffer;
-        if (n > mb.getNumSamples() || n > 8192)
-            return;
+        const auto t0 = juce::Time::getHighResolutionTicks();
+        t.routeThisBlock = false;
+        processTrackBody (t, blockIn, blockNumIn, blockN, blockAnySolo);
+        t.costTicks = juce::Time::getHighResolutionTicks() - t0;
+    }
 
-        // solo L/R: i canali in piu' li azzera processPlugins quando un plugin li usa
-        mb.clear (0, 0, n);
-        mb.clear (1, 0, n);
-
-        for (auto* a : auxDevices)
-        {
-            if (a->isInput) a->pullToMain (n);
-            else            a->scratch.clear (0, n);
-        }
-
-        bool anySolo = false;
-        for (auto& t : tracks)
-            anySolo = anySolo || t->solo.load();
-
-        for (auto& tp : tracks)
-        {
-            auto& t = *tp;
+    void processTrackBody (Track& t, const float* const* in, int numIn, int n, bool anySolo)
+    {
             auto& b = t.buffer;
             if (n > b.getNumSamples())
-                continue;
+                return;
 
             b.clear (0, 0, n);
             b.clear (1, 0, n);
@@ -893,7 +893,7 @@ private:
                     t.quietSamples = m < 1.0e-5f ? t.quietSamples + n : 0;
                     t.flushSamplesLeft = t.quietSamples >= (int) (0.25 * sampleRate) ? 0 : t.flushSamplesLeft - n;
                 }
-                continue;
+                return;
             }
             t.flushSamplesLeft = (int) (10.0 * sampleRate);
             t.quietSamples = 0;
@@ -937,9 +937,95 @@ private:
             }
 
             applyFader (t, n, audible);
+            t.routeThisBlock = true;
+    }
 
-            routeOutput (t, b, out, numOut, n);
+    /** Tutte le tracce: su un core, oppure su piu' core quando il carico lo giustifica. */
+    void processAllTracks (int n)
+    {
+        const int count = (int) tracks.size();
+        const double blockTicks = (double) n / juce::jmax (1.0, sampleRate) * (double) juce::Time::getHighResolutionTicksPerSecond();
+        juce::int64 total = 0;
+        int heavy = 0;
+        for (auto& t : tracks)
+        {
+            total += t->costTicks;
+            if ((double) t->costTicks > blockTicks * 0.03) ++heavy;
         }
+        // si divide il lavoro solo se conviene: almeno 2 tracce pesanti e un carico totale alto
+        // (isteresi: si entra sopra il 25% del tempo del blocco, si esce sotto il 12%)
+        const double load = (double) total / blockTicks;
+        if (! parallelActive && heavy >= 2 && load > 0.25) parallelActive = true;
+        else if (parallelActive && (heavy < 2 || load < 0.12)) parallelActive = false;
+
+        if (! parallelActive || workers.numWorkers() == 0 || ! multiCoreEnabled.load() || count < 2)
+        {
+            for (auto& t : tracks) processTrack (*t);
+            parallelBlocks = 0;
+            return;
+        }
+
+        // le tracce piu' pesanti per prime: il lavoro si distribuisce meglio
+        jobOrder.clear();
+        for (auto& t : tracks) jobOrder.push_back (t.get());
+        std::sort (jobOrder.begin(), jobOrder.end(), [] (const Track* a, const Track* b) { return a->costTicks > b->costTicks; });
+        workers.run (count, [] (void* ctx, int i)
+        {
+            auto& e = *static_cast<AudioEngine*> (ctx);
+            e.processTrack (*e.jobOrder[(size_t) i]);
+        }, this);
+        ++parallelBlocks;
+    }
+
+    // elaborazione su piu' core
+    ParallelTracks workers;
+    std::vector<Track*> jobOrder;
+    bool parallelActive = false;
+    const float* const* blockIn = nullptr;
+    int blockNumIn = 0, blockN = 0;
+    bool blockAnySolo = false;
+
+    void startWorkers()
+    {
+        // core fisici meno quello del thread audio, al massimo 4 thread di supporto
+        const int n = juce::jlimit (0, 4, juce::SystemStats::getNumPhysicalCpus() - 1);
+        workers.start (n, sampleRate, blockSize);
+    }
+
+public:
+    /** Se false tutte le tracce girano sul thread audio (impostazione "usa piu' core"). */
+    std::atomic<bool> multiCoreEnabled { true };
+    /** Blocchi consecutivi elaborati su piu' core (0 = un core): per la barra di stato. */
+    std::atomic<int> parallelBlocks { 0 };
+    int numWorkerThreads() const { return workers.numWorkers(); }
+
+private:
+    void processChunk (const float* const* in, int numIn, float* const* out, int numOut, int n)
+    {
+        auto& mb = master->buffer;
+        if (n > mb.getNumSamples() || n > 8192)
+            return;
+
+        // solo L/R: i canali in piu' li azzera processPlugins quando un plugin li usa
+        mb.clear (0, 0, n);
+        mb.clear (1, 0, n);
+
+        for (auto* a : auxDevices)
+        {
+            if (a->isInput) a->pullToMain (n);
+            else            a->scratch.clear (0, n);
+        }
+
+        bool anySolo = false;
+        for (auto& t : tracks)
+            anySolo = anySolo || t->solo.load();
+
+        blockIn = in; blockNumIn = numIn; blockN = n; blockAnySolo = anySolo;
+        processAllTracks (n);
+
+        for (auto& tp : tracks)
+            if (tp->routeThisBlock)
+                routeOutput (*tp, tp->buffer, out, numOut, n);
 
         processWithFade (*master, n);
         applyFader (*master, n, ! master->mute.load());
@@ -1032,7 +1118,7 @@ private:
         return (idx >= 0 && idx < numOut) ? out[idx] : nullptr;
     }
 
-    void processPlugins (Track& t, int n) { processChain (t.plugins, t.buffer, n); }
+    void processPlugins (Track& t, int n) { processChain (t.plugins, t.buffer, t.midi, n); }
 
     /** Catena nuova + catena vecchia in dissolvenza incrociata (dopo un cambio di preset). */
     void processWithFade (Track& t, int n)
@@ -1040,15 +1126,15 @@ private:
         const int left = t.fadeLeft.load();
         if (left <= 0 || n > t.fadeBuffer.getNumSamples())
         {
-            processChain (t.plugins, t.buffer, n);
+            processChain (t.plugins, t.buffer, t.midi, n);
             return;
         }
         auto& b = t.buffer;
         auto& f = t.fadeBuffer;
         f.copyFrom (0, 0, b, 0, 0, n);
         f.copyFrom (1, 0, b, 1, 0, n);
-        processChain (t.fadingPlugins, f, n);
-        processChain (t.plugins, b, n);
+        processChain (t.fadingPlugins, f, t.midi, n);
+        processChain (t.plugins, b, t.midi, n);
         // curve lineari: le due catene ricevono lo stesso ingresso (segnali simili), cosi' il volume resta costante
         const float len = (float) t.fadeLength;
         for (int c = 0; c < 2; ++c)
@@ -1064,7 +1150,7 @@ private:
         t.fadeLeft = juce::jmax (0, left - n);
     }
 
-    void processChain (std::vector<std::unique_ptr<PluginSlot>>& chain, juce::AudioBuffer<float>& b, int n)
+    void processChain (std::vector<std::unique_ptr<PluginSlot>>& chain, juce::AudioBuffer<float>& b, juce::MidiBuffer& midi, int n)
     {
         const double blockSeconds = n / juce::jmax (1.0, sampleRate);
         for (auto& s : chain)
@@ -1138,6 +1224,7 @@ private:
 
     void prepareTrack (Track& t) const
     {
+        t.midi.ensureSize (2048);
         t.buffer.setSize (maxChannels, juce::jmax (4096, blockSize * 2), false, true, false);
         t.buffer.clear();
         t.fadeBuffer.setSize (maxChannels, juce::jmax (4096, blockSize * 2), false, true, false);
@@ -1264,7 +1351,6 @@ private:
     juce::CriticalSection lock;
     std::vector<std::unique_ptr<Track>> tracks;
     std::unique_ptr<Track> master;
-    juce::MidiBuffer midi;
     std::vector<AuxDevice*> auxDevices;
     int testPosition = 0;
 

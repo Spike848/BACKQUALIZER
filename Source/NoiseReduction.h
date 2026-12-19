@@ -89,7 +89,10 @@ namespace AuditionFx
         std::vector<float> hostIn, in48, out48, hostOut, tmp;
         LagrangeInterpolator toModel, fromModel;
 
-        void prepare (double sr, int primeSamples, int commonDelay)
+        /** offset48: campioni (a 48 kHz) di sfasamento del blocco da 480. Canali e tracce diversi completano il
+            loro blocco in momenti diversi, cosi' il calcolo pesante non cade tutto nello stesso blocco audio.
+            Il ritardo totale non cambia: il margine iniziale si accorcia della stessa quantita'. */
+        void prepare (double sr, int primeSamples, int commonDelay, int offset48 = 0)
         {
             for (int e = 0; e < 2; ++e)
             {
@@ -98,7 +101,9 @@ namespace AuditionFx
                 pad[e].assign (padSize, 0.0f);
             }
             for (auto* v : { &hostIn, &in48, &out48, &hostOut, &tmp }) { v->clear(); v->reserve (32768); }
-            hostOut.assign ((size_t) primeSamples, 0.0f);
+            const int offsetHost = (int) std::lround (offset48 * sr / 48000.0);
+            hostOut.assign ((size_t) juce::jmax (0, primeSamples - offsetHost), 0.0f);
+            in48.assign ((size_t) offset48, 0.0f);
             toModel.reset();
             fromModel.reset();
             rate = sr;
@@ -223,7 +228,13 @@ namespace AuditionFx
             // con conversione: anche i campioni trattenuti dagli interpolatori (4 in ingresso, 4 a 48 kHz in uscita)
             const int prime = (int) std::ceil (480.0 * sr / 48000.0)
                             + (std::abs (sr - 48000.0) < 0.5 ? 0 : 4 + (int) std::ceil (4.0 * sr / 48000.0) + 2);
-            for (auto& c : ch) c.prepare (sr, prime, engineDelay);
+            // sfasamenti 0 / 160 / 320 campioni a 48 kHz (interi anche a 44,1, 88,2 e 96 kHz: L e R restano allineati
+            // al campione); a frequenze dove non sono interi non si sfasa
+            const bool exact = std::abs (160.0 * sr / 48000.0 - std::round (160.0 * sr / 48000.0)) < 1.0e-9;
+            static std::atomic<int> instanceCounter { 0 };
+            const int base = instanceCounter++;
+            for (int c = 0; c < 2; ++c)
+                ch[c].prepare (sr, prime, engineDelay, exact ? ((base * 2 + c) % 3) * 160 : 0);
             // + 4: le due conversioni di frequenza (interpolazione di Lagrange) ritardano di 2 campioni ciascuna
             setLatencySamples (prime + (int) std::round (engineDelay * sr / 48000.0) + (std::abs (sr - 48000.0) < 0.5 ? 0 : 4));
             lastLimit = -1.0f;

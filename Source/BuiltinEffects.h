@@ -231,7 +231,7 @@ namespace AuditionFx
             listen    = addBool ("listen", "Ascolta le sibilanti", false);
         }
 
-        void prepareToPlay (double sr, int) override { sampleRate = sr; side.reset(); lp[0] = lp[1] = 0.0f; env = 0.0; gr = 0.0; lastFreq = -1.0f; }
+        void prepareToPlay (double sr, int) override { sampleRate = sr; side.reset(); shelf.reset(); shelf.c = {}; shelfDb = 0.0; env = 0.0; gr = 0.0; lastFreq = -1.0f; }
 
         void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
         {
@@ -240,8 +240,8 @@ namespace AuditionFx
             {
                 lastFreq = freq->get();
                 side.c = Biquad::pass2 (sampleRate, jmin (lastFreq * 0.8, sampleRate * 0.45), 0.7071, true);   // rilevatore: sopra la frequenza delle "s"
-                // divisione complementare a un polo: basse = passa-basso, alte = segnale - basse (somma esatta)
-                lpCoef = (float) std::exp (-MathConstants<double>::twoPi * jmin ((double) lastFreq * 0.45, sampleRate * 0.45) / sampleRate);
+                shelfFreq = jmin ((double) lastFreq * 0.6, sampleRate * 0.4);
+                shelfDb = 1.0e9;   // ricalcola
             }
             const double thr = threshold->get(), maxRed = range->get();
             const double ca = coef (0.5, sampleRate), cr = coef (60.0, sampleRate);
@@ -254,22 +254,27 @@ namespace AuditionFx
                 float hi[2] {};
                 for (int c = 0; c < nc; ++c)
                 {
-                    const float x = b.getSample (c, i);
-                    det = jmax (det, std::abs (side.process (x, c)));
-                    lp[c] = x + lpCoef * (lp[c] - x);
-                    hi[c] = x - lp[c];
+                    hi[c] = side.process (b.getSample (c, i), c);   // banda delle "s" (rilevatore e ascolto)
+                    det = jmax (det, std::abs (hi[c]));
                 }
                 env = det + (det > env ? envA : envR) * (env - det);
                 const double over = dB (env) - thr;
                 const double target = over > 0.0 ? -jmin (maxRed, over * 0.75) : 0.0;   // circa 4:1, limitata
                 gr = target + (target < gr ? ca : cr) * (gr - target);
                 const float g = (float) fromDb (gr);
+                // modo banda: scaffale sulle alte la cui attenuazione segue la riduzione (aggiornato ogni 8 campioni):
+                // alla frequenza scelta e sopra si toglie davvero la "riduzione" indicata, sotto non cambia nulla
+                if (band && ! solo && (i & 7) == 0 && std::abs (gr - shelfDb) > 0.05)
+                {
+                    shelfDb = gr;
+                    shelf.c = Biquad::highShelf2 (sampleRate, shelfFreq, gr);
+                }
                 for (int c = 0; c < nc; ++c)
                 {
                     const float x = b.getSample (c, i);
                     float y;
                     if (solo)      y = band ? hi[c] * g : hi[c];
-                    else if (band) y = x + hi[c] * (g - 1.0f);   // (x - alte) + alte * g: si abbassa solo la parte acuta
+                    else if (band) y = shelf.process (x, c);
                     else           y = x * g;
                     b.setSample (c, i, y);
                 }
@@ -288,7 +293,8 @@ namespace AuditionFx
 
     private:
         double sampleRate = 48000.0, env = 0.0, gr = 0.0;
-        StereoBiquad side;
-        float lastFreq = -1.0f, lpCoef = 0.0f, lp[2] {};
+        StereoBiquad side, shelf;
+        double shelfFreq = 4000.0, shelfDb = 0.0;
+        float lastFreq = -1.0f;
     };
 }

@@ -729,6 +729,7 @@ MainComponent::MainComponent()
     // la sessione ripristinata puo' avere modifiche non ancora salvate nel progetto
     dirty = ! previewMode && settings->getBoolValue ("sessionDirty", false);
     setLocked (! previewMode && settings->getBoolValue ("locked", false));
+    engine.multiCoreEnabled = settings->getBoolValue ("multiCore", true);
     pluginWatcher.changed = false;
     updateTitle();
     changeListenerCallback (&deviceManager);
@@ -1875,25 +1876,37 @@ void MainComponent::showAudioSettings()
 
     struct AudioPanel : public Component
     {
-        explicit AudioPanel (AudioDeviceManager& dm) : sel (dm, 0, 16, 0, 16, false, false, true, false)
+        AudioPanel (AudioDeviceManager& dm, AudioEngine& eng, PropertiesFile* props) : sel (dm, 0, 16, 0, 16, false, false, true, false)
         {
             addAndMakeVisible (sel);
+            multiCore.setToggleState (eng.multiCoreEnabled.load(), dontSendNotification);
+            multiCore.setTooltip ("Con tracce pesanti (es. riduzione rumore, molti plugin) le tracce vengono elaborate\n"
+                                  "contemporaneamente su piu' core del processore (" + String (eng.numWorkerThreads()) + " core in aiuto).\n"
+                                  "Si attiva da solo solo quando serve; il risultato e' identico. Spegnilo se un plugin da' problemi.");
+            multiCore.onClick = [this, &eng, props]
+            {
+                eng.multiCoreEnabled = multiCore.getToggleState();
+                if (props != nullptr) props->setValue ("multiCore", multiCore.getToggleState());
+            };
+            addAndMakeVisible (multiCore);
             autostart.setToggleState (Autostart::isEnabled(), dontSendNotification);
             autostart.setTooltip ("All'accensione del PC BACKQUALIZER parte da solo, nascosto nella tray, con l'ultima sessione");
             autostart.onClick = [this] { Autostart::setEnabled (autostart.getToggleState()); };
             addAndMakeVisible (autostart);
-            setSize (580, 520);
+            setSize (580, 556);
         }
         void resized() override
         {
             auto r = getLocalBounds();
-            autostart.setBounds (r.removeFromBottom (40).reduced (16, 6));
+            autostart.setBounds (r.removeFromBottom (36).reduced (16, 4));
+            multiCore.setBounds (r.removeFromBottom (36).reduced (16, 4));
             sel.setBounds (r);
         }
         AudioDeviceSelectorComponent sel;
         ToggleButton autostart { "Avvia BACKQUALIZER con Windows (nella tray)" };
+        ToggleButton multiCore { "Usa piu' core per le tracce pesanti" };
     };
-    auto* sel = new AudioPanel (deviceManager);
+    auto* sel = new AudioPanel (deviceManager, engine, appProperties.getUserSettings());
     audioSettingsWindow = std::make_unique<SimpleWindow> ("Impostazioni audio", sel,
         [this] { MessageManager::callAsync ([this] { audioSettingsWindow.reset(); }); });
 }
@@ -2051,7 +2064,9 @@ void MainComponent::timerCallback()
         }
         const double cpu = deviceManager.getCpuUsage() * 100.0;
         const Colour cpuColour = cpu < 50.0 ? Colour (0xff5ad15a) : (cpu < 80.0 ? Palette::fireYellow : Palette::danger);
-        cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%", cpuColour }, { latText, latColour }, { lr, c } });
+        // "xN": in questo momento le tracce girano su piu' core (N = core usati)
+        const String cores = engine.parallelBlocks.load() > 0 ? "  x" + String (engine.numWorkerThreads() + 1) : String();
+        cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%" + cores, cpuColour }, { latText, latColour }, { lr, c } });
     }
 }
 

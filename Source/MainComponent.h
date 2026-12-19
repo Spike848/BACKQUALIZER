@@ -128,6 +128,7 @@ public:
             labels.push_back ({ label, juce::Rectangle<float> (x, r.getY() + 1.0f, w, 11.0f), db == 0 ? Palette::fireOrange : Palette::textDim });
         }
         lastKey = -1;
+        scaleCache = {};
     }
 
     void paint (juce::Graphics& g) override
@@ -151,6 +152,7 @@ public:
         g.setColour (juce::Colour (0xff050304));
         g.fillRect (bars);
         auto barL = bars.removeFromTop (bars.getHeight() * 0.5f).reduced (0.0f, 0.5f), barR = bars.reduced (0.0f, 0.5f);
+        const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
         drawBar (g, barL, levelL);
         drawBar (g, barR, levelR);
         // linea bianca sottile: livello medio (RMS), cioe' il volume percepito
@@ -158,18 +160,29 @@ public:
         for (auto [bar, e] : { std::pair { barL, energyL }, std::pair { barR, energyR } })
             if (e > 1.0e-7f) g.fillRect (juce::Rectangle<float> ((float) rmsX (std::sqrt (e), bar) - 1.0f, bar.getY(), 2.0f, bar.getHeight()));
 
-        // scala dB (precalcolata in resized): tacche per tutti i valori, numeri solo dove c'è spazio
-        for (auto& t : ticks)
+        // scala dB (precalcolata in resized): tacche per tutti i valori, numeri solo dove c'è spazio.
+        // Il testo costa: si disegna una volta in un'immagine e poi si copia.
+        if (! scaleCache.isValid() || scaleCacheScale != scale)
         {
-            g.setColour (t.colour);
-            g.drawVerticalLine (t.x, r.getY(), r.getY() + 3.0f);
+            scaleCacheScale = scale;
+            scaleCache = juce::Image (juce::Image::ARGB, juce::jmax (1, juce::roundToInt ((float) getWidth() * scale)),
+                                      juce::jmax (1, juce::roundToInt ((float) getHeight() * scale)), true);
+            juce::Graphics sg (scaleCache);
+            sg.addTransform (juce::AffineTransform::scale (scale));
+            for (auto& t : ticks)
+            {
+                sg.setColour (t.colour);
+                sg.drawVerticalLine (t.x, r.getY(), r.getY() + 3.0f);
+            }
+            sg.setFont (juce::FontOptions (11.0f));
+            for (auto& l : labels)
+            {
+                sg.setColour (l.colour);
+                sg.drawText (l.text, l.area, juce::Justification::centred, false);
+            }
         }
-        g.setFont (juce::FontOptions (11.0f));
-        for (auto& l : labels)
-        {
-            g.setColour (l.colour);
-            g.drawText (l.text, l.area, juce::Justification::centred, false);
-        }
+        if (scale == 1.0f) g.drawImageAt (scaleCache, 0, 0);
+        else g.drawImageTransformed (scaleCache, juce::AffineTransform::scale (1.0f / scale));
     }
 
 private:
@@ -198,20 +211,41 @@ private:
     std::vector<Tick> ticks;
     std::vector<Label> labels;
 
-    static void drawBar (juce::Graphics& g, juce::Rectangle<float> r, float level)
+    juce::Image scaleCache;
+    float scaleCacheScale = 0.0f;
+    // segmenti (posizioni relative alla barra), ricalcolati solo quando cambia la larghezza
+    juce::RectangleList<float> segUnlitTemplate;
+    float segWidth = -1.0f, segHeight = -1.0f;
+
+    /** Segmenti da 3 px (passo 4) con il colore della loro posizione (giallo, arancio, rosso).
+        Coordinate intere e colori precalcolati: riempimenti pieni, senza bordi sfumati da calcolare. */
+    void drawBar (juce::Graphics& g, juce::Rectangle<float> rf, float level)
     {
-        const float db = juce::Decibels::gainToDecibels (level, -60.0f);
-        const float litX = xFor (db, r);
-        const float segW = 3.0f, gap = 1.0f;
-        for (float x = r.getX(); x < r.getRight(); x += segW + gap)
+        const auto r = rf.toNearestInt();
+        if (segColours.size() != (size_t) (r.getWidth() / 4 + 1))
         {
-            const float t = (x - r.getX()) / juce::jmax (1.0f, r.getWidth());
-            auto c = t < 0.75f ? Palette::fireYellow.interpolatedWith (Palette::fireOrange, t / 0.75f)
-                               : Palette::fireOrange.interpolatedWith (Palette::fireRed, (t - 0.75f) / 0.25f);
-            g.setColour (x < litX ? c : c.withAlpha (0.08f));
-            g.fillRect (juce::Rectangle<float> (x, r.getY(), segW, r.getHeight()));
+            segColours.clear();
+            for (int x = 0; x < r.getWidth(); x += 4)
+            {
+                const float t = (float) x / juce::jmax (1.0f, (float) r.getWidth());
+                auto c = t < 0.75f ? Palette::fireYellow.interpolatedWith (Palette::fireOrange, t / 0.75f)
+                                   : Palette::fireOrange.interpolatedWith (Palette::fireRed, (t - 0.75f) / 0.25f);
+                segColours.push_back ({ c, c.withAlpha (0.08f).overlaidWith (juce::Colours::transparentBlack) });
+            }
+            while (segColours.size() < (size_t) (r.getWidth() / 4 + 1)) segColours.push_back (segColours.empty() ? SegColour {} : segColours.back());
+        }
+        const float litX = xFor (juce::Decibels::gainToDecibels (level, -60.0f), rf);
+        const juce::Colour bg (0xff050304);
+        int k = 0;
+        for (int x = r.getX(); x < r.getRight(); x += 4, ++k)
+        {
+            const auto& c = segColours[(size_t) k];
+            g.setColour ((float) x < litX ? c.lit : bg.overlaidWith (c.unlit));
+            g.fillRect (x, r.getY(), juce::jmin (3, r.getRight() - x), r.getHeight());
         }
     }
+    struct SegColour { juce::Colour lit, unlit; };
+    std::vector<SegColour> segColours;
 
     float levelL = 0.0f, levelR = 0.0f, hold = 0.0f, energyL = 0.0f, energyR = 0.0f;
     int holdFrames = 0;
@@ -621,6 +655,7 @@ public:
         progetto dimostrativo. Va impostata prima di creare il componente. */
     static inline bool previewMode = false;
     void refreshMetersNow() { timerCallback(); }
+    juce::Component* rowForIndex (int i) { return juce::isPositiveAndBelow (i, rows.size()) ? rows[i] : nullptr; }
 
     void paint (juce::Graphics&) override;
     void resized() override;

@@ -101,6 +101,56 @@ namespace UiSelfTest
             dir.getChildFile ("annulla.txt").replaceWithText (log);
         }
 
+        // costo dell'interfaccia: un giro del timer (60 al secondo) e un ridisegno completo a 1500x860
+        {
+            sc.setSize (1500, 860);
+            Image img (Image::ARGB, 1500, 860, true);
+            const int frames = 120;
+            double timerSecs = 0, paintSecs = 0, meterSecs = 0;
+            Random rnd (2);
+            for (int f = 0; f < frames; ++f)
+            {
+                for (auto& t : mc->getEngine().getTracks()) { t->peakL = rnd.nextFloat() * 0.8f; t->peakR = rnd.nextFloat() * 0.8f; }
+                auto t0 = Time::getHighResolutionTicks();
+                mc->refreshMetersNow();
+                timerSecs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                t0 = Time::getHighResolutionTicks();
+                { Graphics g (img); sc.paintEntireComponent (g, true); }
+                paintSecs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                if (auto* row = dynamic_cast<Component*> (mc->rowForIndex (0)))
+                {
+                    t0 = Time::getHighResolutionTicks();
+                    Image part (Image::ARGB, jmax (1, row->getWidth()), jmax (1, row->getHeight()), true);
+                    { Graphics g (part); row->paintEntireComponent (g, true); }
+                    meterSecs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                }
+            }
+            // un meter da solo (quello che si ridisegna 60 volte al secondo)
+            // minimo su 10 serie: toglie il rumore degli altri programmi
+            double dbBest = 1.0e9;
+            {
+                DbMeter d; d.setSize (260, 26);
+                Image part (Image::RGB, 260, 26, true);
+                Graphics g (part);
+                for (int series = 0; series < 10; ++series)
+                {
+                    const auto t0 = Time::getHighResolutionTicks();
+                    for (int f = 0; f < 300; ++f)
+                    {
+                        d.setLevels (rnd.nextFloat(), rnd.nextFloat(), 0.05f, 0.04f);
+                        d.paintEntireComponent (g, true);
+                    }
+                    dbBest = jmin (dbBest, Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0) / 300.0);
+                }
+            }
+            String log;
+            log << "ridisegno di un meter (260x26): " << String (dbBest * 1000.0, 4) << " ms\n";
+            log << "giro del timer: " << String (timerSecs / frames * 1000.0, 3) << " ms\n"
+                << "ridisegno completo 1500x860: " << String (paintSecs / frames * 1000.0, 2) << " ms\n"
+                << "ridisegno di una riga traccia: " << String (meterSecs / frames * 1000.0, 3) << " ms\n";
+            dir.getChildFile ("prestazioni.txt").replaceWithText (log);
+        }
+
         // modalita' "Blocca"
         mc->setLocked (true);
         pump();
