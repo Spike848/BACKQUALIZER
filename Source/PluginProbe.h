@@ -1189,6 +1189,63 @@ namespace PluginProbe
         return s;
     }
 
+
+    /** Intonazione fuori linea (YIN a 12 kHz con rifinitura a piena frequenza): un valore in Hz ogni "hop" campioni, 0 = nessuna. */
+    inline std::vector<float> lastAperiodicity;   // per ogni valore di f0Track: minimo della differenza normalizzata (0 = periodico)
+    inline std::vector<float> f0Track (const Vec& x, double sr, int hop)
+    {
+        lastAperiodicity.clear();
+        const int dec = 4;
+        Vec d (x.size() / dec + 1, 0.0f);
+        double a = 0, b = 0;
+        for (size_t i = 0; i < x.size(); ++i)
+        {
+            a += (x[i] - a) * 0.35; b += (a - b) * 0.35;   // passa-basso semplice prima della decimazione
+            if (i % dec == 0) d[i / dec] = (float) b;
+        }
+        const double fs = sr / dec;
+        const int tMax = (int) (fs / 50.0), tMin = (int) (fs / 1200.0), W = (int) (fs * 0.001 * SystemStats::getEnvironmentVariable ("BQ_F0W", "25").getDoubleValue());
+        std::vector<float> out;
+        std::vector<double> df ((size_t) tMax + 2);
+        for (size_t pos = 0; pos + (size_t) hop <= x.size(); pos += (size_t) hop)
+        {
+            const int64 c = (int64) pos / dec - (W + tMax) / 2;
+            if (c < 0 || c + W + tMax >= (int64) d.size()) { out.push_back (0.0f); continue; }
+            double e = 0; for (int j = 0; j < W; ++j) e += (double) d[(size_t) (c + j)] * d[(size_t) (c + j)];
+            if (e / W < 1.0e-7) { out.push_back (0.0f); continue; }
+            double run = 0; df[0] = 1;
+            for (int t = 1; t <= tMax; ++t)
+            {
+                double s = 0;
+                for (int j = 0; j < W; ++j) { const double q = (double) d[(size_t) (c + j)] - d[(size_t) (c + j + t)]; s += q * q; }
+                run += s; df[(size_t) t] = run > 0 ? s * t / run : 1;
+            }
+            { double mn = 1; for (int t = tMin; t <= tMax; ++t) mn = jmin (mn, df[(size_t) t]); lastAperiodicity.resize (out.size(), 1.0f); lastAperiodicity.push_back ((float) mn); }
+            int f = -1;
+            for (int t = tMin; t <= tMax; ++t)
+                if (df[(size_t) t] < 0.15) { while (t + 1 <= tMax && df[(size_t) t + 1] < df[(size_t) t]) ++t; f = t; break; }
+            if (f < 0) { out.push_back (0.0f); continue; }
+            double tf = f;
+            if (f > 1 && f < tMax) { const double p = df[(size_t) f - 1], q = df[(size_t) f], r = df[(size_t) f + 1], den = p - 2 * q + r; if (den > 1e-12) tf += jlimit (-0.5, 0.5, 0.5 * (p - r) / den); }
+            // rifinitura a piena frequenza
+            const int L0 = (int) std::round (tf * dec), Wf = W * dec;
+            const int64 cf = (int64) pos - (Wf + L0) / 2;
+            if (cf < 0 || cf + Wf + L0 + 4 >= (int64) x.size()) { out.push_back ((float) (fs / tf)); continue; }
+            double v[7];
+            for (int k = -3; k <= 3; ++k)
+            {
+                double s = 0; const int L = L0 + k;
+                for (int j = 0; j < Wf; ++j) { const double q = (double) x[(size_t) (cf + j)] - x[(size_t) (cf + j + L)]; s += q * q; }
+                v[k + 3] = s;
+            }
+            int m = 0; for (int k = 1; k < 7; ++k) if (v[k] < v[m]) m = k;
+            double T = L0 + m - 3;
+            if (m > 0 && m < 6) { const double den = v[m - 1] - 2 * v[m] + v[m + 1]; if (den > 0) T += jlimit (-0.5, 0.5, 0.5 * (v[m - 1] - v[m + 1]) / den); }
+            out.push_back ((float) (sr / T));
+        }
+        return out;
+    }
+
     inline String run (const File& project, const String& nameSub, bool detailed = false, bool cmp = false, const File& wav = {}, int bands = 0)
     {
         String out;
@@ -1251,6 +1308,92 @@ namespace PluginProbe
             if (bands == 6) return out + curveGrid (p, params);
             if (bands == 7) return out + compareDynFile (p, wav);
             if (bands == 10) return out + stereoGrTrace (p, wav, File (SystemStats::getEnvironmentVariable ("BQ_OUTDIR", "")));
+            if (bands == 11)
+            {
+                // BQ_MAP=i,j,...: testo dei parametri per valori normalizzati da 0 a 1 (per capire le scale dei plugin)
+                for (auto& s : StringArray::fromTokens (SystemStats::getEnvironmentVariable ("BQ_MAP", ""), ",", ""))
+                    if (const int i = s.getIntValue(); isPositiveAndBelow (i, params.size()))
+                    {
+                        out << "[" << i << "] " << params[i]->getName (64) << ":";
+                        for (int k = 0; k <= 40; ++k) out << " " << String (k / 40.0, 3) << "=" << params[i]->getText ((float) (k / 40.0), 64);
+                        out << "\n";
+                    }
+                // intonazione: parametri da BQ_SET ("indice=valore normalizzato" o "indice=@valore reale", separati da ";"),
+                // ingresso = file audio (mono, livello BQ_LEVEL) o sintetico; scrive x.f32 e y.f32 (allineata) in BQ_OUTDIR
+                for (auto& kv : StringArray::fromTokens (SystemStats::getEnvironmentVariable ("BQ_SET", ""), ";", ""))
+                {
+                    const int i = kv.upToFirstOccurrenceOf ("=", false, false).trim().getIntValue();
+                    const auto val = kv.fromFirstOccurrenceOf ("=", false, false).trim();
+                    if (! isPositiveAndBelow (i, params.size()) || val.isEmpty()) continue;
+                    if (val.startsWithChar ('@'))
+                    {
+                        if (auto* rp = dynamic_cast<RangedAudioParameter*> (params[i])) rp->setValueNotifyingHost (rp->convertTo0to1 (val.substring (1).getFloatValue()));
+                    }
+                    else params[i]->setValueNotifyingHost (val.getFloatValue());
+                    out << "SET [" << i << "] " << params[i]->getName (64) << " = " << params[i]->getCurrentValueAsText() << "\n";
+                }
+                p.prepareToPlay (sr, 256);
+                Vec base;
+                if (wav.existsAsFile())
+                {
+                    AudioFormatManager afm; afm.registerBasicFormats();
+                    std::unique_ptr<AudioFormatReader> rd (afm.createReaderFor (wav));
+                    if (rd == nullptr) return out + "File audio non leggibile\n";
+                    const int total = (int) jmin<int64> (rd->lengthInSamples, (int64) (rd->sampleRate * 60));
+                    AudioBuffer<float> fb ((int) rd->numChannels, total);
+                    rd->read (&fb, 0, total, 0, true, true);
+                    base.assign ((size_t) total, 0.0f);
+                    for (int i = 0; i < total; ++i) { float v = 0; for (int c = 0; c < fb.getNumChannels(); ++c) v += fb.getSample (c, i); base[(size_t) i] = v / (float) fb.getNumChannels(); }
+                    double act = 0; int na = 0;
+                    for (size_t i = 0; i + 480 < base.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += base[i + k] * base[i + k]; e /= 480; if (e > 1e-6) { act += e; ++na; } }
+                    const double gl = std::pow (10.0, SystemStats::getEnvironmentVariable ("BQ_LEVEL", "-18").getDoubleValue() / 20.0) / std::sqrt (act / jmax (1, na) + 1e-20);
+                    for (auto& x : base) x = (float) (x * gl);
+                }
+                else
+                {
+                    // sintetico: dente di sega filtrato (voce semplice) con glissando lento, vibrato e note stonate
+                    const File syn (SystemStats::getEnvironmentVariable ("BQ_PITCHFILE", ""));
+                    if (! syn.existsAsFile()) return out + "Manca il file audio o BQ_PITCHFILE\n";
+                    // BQ_PITCHFILE: una frequenza (Hz) per ogni blocco di 48 campioni, testo separato da spazi; 0 = silenzio
+                    auto f = StringArray::fromTokens (syn.loadFileAsString(), " \n\r\t", "");
+                    f.removeEmptyStrings();
+                    base.assign ((size_t) f.size() * 48, 0.0f);
+                    double ph = 0.0, lp1 = 0.0, lp2 = 0.0, amp = 0.0;
+                    for (int k = 0; k < f.size(); ++k)
+                    {
+                        const double hz = f[k].getDoubleValue();
+                        for (int j = 0; j < 48; ++j)
+                        {
+                            amp += ((hz > 0 ? 0.25 : 0.0) - amp) * 0.002;
+                            if (hz > 0) { ph += hz / sr; ph -= std::floor (ph); }
+                            const double saw = 2.0 * ph - 1.0;
+                            lp1 += (saw - lp1) * 0.25; lp2 += (lp1 - lp2) * 0.25;
+                            base[(size_t) (k * 48 + j)] = (float) (lp2 * amp);
+                        }
+                    }
+                }
+                Probe pr { p };
+                Vec nz (48000); { Random r (7); for (auto& x : nz) x = (r.nextFloat() * 2.0f - 1.0f) * 0.01f; }
+                const int dd = jmax (0, p.getLatencySamples());
+                auto o = pr.run (base);
+                const File dir (SystemStats::getEnvironmentVariable ("BQ_OUTDIR", ""));
+                dir.getChildFile ("x.f32").replaceWithData (base.data(), base.size() * sizeof (float));
+                Vec al (base.size(), 0.0f);
+                for (size_t i = 0; i + (size_t) dd < o.size(); ++i) al[i] = o[i + (size_t) dd];
+                dir.getChildFile ("y.f32").replaceWithData (al.data(), al.size() * sizeof (float));
+                if (SystemStats::getEnvironmentVariable ("BQ_F0", "1") == "1")
+                {
+                    const auto fx = f0Track (base, sr, 120);
+                    auto ax = lastAperiodicity; ax.resize (fx.size(), 1.0f);
+                    const auto fy = f0Track (al, sr, 120);
+                    auto ay = lastAperiodicity; ay.resize (fy.size(), 1.0f);
+                    dir.getChildFile ("ax.f32").replaceWithData (ax.data(), ax.size() * sizeof (float));
+                    dir.getChildFile ("ay.f32").replaceWithData (ay.data(), ay.size() * sizeof (float));
+                    dir.getChildFile ("fx.f32").replaceWithData (fx.data(), fx.size() * sizeof (float));
+                    dir.getChildFile ("fy.f32").replaceWithData (fy.data(), fy.size() * sizeof (float));
+                }
+                return out + "latenza " + String (dd) + ", campioni " + String ((int) base.size()) + "\n";
+            }
             if (bands == 9)
             {
                 // voce normalizzata e uscita del plugin (allineata) in float32 binario, per l'analisi esterna

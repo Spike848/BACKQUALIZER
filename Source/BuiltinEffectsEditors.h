@@ -379,6 +379,101 @@ namespace AuditionFx
         int lastLat = -1;
     };
 
+//==============================================================================
+    class PitchCorrectorEditor : public EditorBase
+    {
+    public:
+        explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 640, 500), p (a)
+        {
+            keyBox = &combo (*a.key);
+            scaleBox = &combo (*a.scale);
+            rangeBox = &combo (*a.range);
+            keyBox->setTooltip ("Tonalita': C# e Db sono la stessa nota (es. Bb minor = A# / Bb + Minore).");
+            rangeBox->setTooltip ("Nota piu' grave della voce. Piu' e' alta, piu' bassa e' la latenza (Grave ~11 ms, Media ~9 ms, Acuta ~6 ms a 48 kHz).");
+            stabBox = &combo (*a.stabilizer);
+            stabBox->setTooltip ("Una nota nuova viene presa solo se la voce ci resta per un po': niente salti quando la voce oscilla tra due note.");
+            rows = { &knob (*a.speed, "Retune speed:", false), &knob (*a.sustain, "Sustain:", false), &knob (*a.amount, "Amount:", false),
+                     &knob (*a.tolerance, "Tolleranza (flex):", false), &knob (*a.refA, "Riferimento La:", false),
+                     &knob (*a.outGain, "Guadagno di output:", false) };
+            rows[0]->setTooltip ("Quanto in fretta la voce va sulla nota (costante di tempo). 0 = istantaneo (effetto robotico), 10-50 ms = naturale ma intonato, oltre = leggero.\n"
+                                 "Valori negativi (fino a -3 ms): istantaneo con un piccolo scatto oltre la nota a ogni cambio.");
+            rows[1]->setTooltip ("Sulle note tenute: negativo = correzione piu' lenta, passa il vibrato naturale (-100 = quasi tutto); positivo = ancora piu' rapida e piatta.");
+            rows[2]->setTooltip ("Quanta correzione: 100% = fino alla nota, 50% = a meta' strada.");
+            rows[3]->setTooltip ("Entro questi cent dalla nota la voce non viene toccata (come Flex-Tune).");
+            resized();
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (14);
+            r.removeFromBottom (18);
+            auto comboRow = [&] (ComboBox* c, Rectangle<int>& lab)
+            {
+                auto x = r.removeFromTop (34); lab = x.removeFromLeft (150); c->setBounds (x.reduced (6, 4).withWidth (300));
+            };
+            comboRow (keyBox, keyLab); comboRow (scaleBox, scaleLab); comboRow (stabBox, stabLab); comboRow (rangeBox, rangeLab);
+            for (auto* s : rows) placeRow (*s, r.removeFromTop (36));
+            r.removeFromTop (6);
+            noteArea = r.removeFromTop (30).withTrimmedLeft (156);
+            meter = r.removeFromTop (16).withTrimmedLeft (156).withWidth (370).reduced (6, 2).toFloat();
+            info = r.removeFromTop (18).withTrimmedLeft (156);
+        }
+        void paintExtra (Graphics& g) override
+        {
+            g.setColour (Palette::text);
+            g.setFont (FontOptions (13.0f));
+            g.drawText ("Tonalita':", keyLab, Justification::centredRight);
+            g.drawText ("Scala:", scaleLab, Justification::centredRight);
+            g.drawText ("Note stabilizer:", stabLab, Justification::centredRight);
+            g.drawText ("Voce:", rangeLab, Justification::centredRight);
+
+            g.setColour (Palette::text);
+            g.setFont (FontOptions (13.0f));
+            g.drawText ("Nota:", noteArea.withX (14).withWidth (136), Justification::centredRight);
+            g.drawText ("Correzione:", meter.toNearestInt().withX (14).withWidth (136).withSizeKeepingCentre (136, 18), Justification::centredRight);
+            const float note = p.meterA.load(), target = p.meterC.load(), cents = p.meterB.load();
+            g.setFont (FontOptions (20.0f, Font::bold));
+            String s = "--";
+            if (note >= 0.0f)
+            {
+                const float dev = (note - std::round (note)) * 100.0f;
+                s = PitchCorrector::noteName (note) + (dev >= 0 ? " +" : " ") + String (roundToInt (dev)) + " cent  ->  " + PitchCorrector::noteName (target);
+            }
+            g.drawText (s, noteArea, Justification::centredLeft);
+            // correzione applicata: -100 ... +100 cent
+            g.setColour (Colour (0xff050304)); g.fillRect (meter);
+            g.setColour (Palette::outline); g.drawRect (meter, 1.0f);
+            g.setColour (Palette::outline.brighter (0.5f)); g.drawVerticalLine ((int) meter.getCentreX(), meter.getY(), meter.getBottom());
+            const float c = jlimit (-100.0f, 100.0f, cents);
+            const float x0 = meter.getCentreX(), x1 = meter.getCentreX() + c / 100.0f * meter.getWidth() * 0.5f;
+            g.setColour (Palette::text);
+            g.fillRect (Rectangle<float> (jmin (x0, x1), meter.getY() + 2.0f, jmax (2.0f, std::abs (x1 - x0)), meter.getHeight() - 4.0f));
+            g.setColour (Palette::textDim);
+            g.setFont (FontOptions (12.0f));
+            g.drawText ("Correzione " + String (roundToInt (cents)) + " cent. Latenza " + String (p.getLatencySamples() * 1000.0 / jmax (1.0, p.getSampleRate()), 1) + " ms.",
+                        info, Justification::centredLeft);
+        }
+        void repaintChanged() override
+        {
+            const float a = std::round (p.meterA.load() * 100.0f), c = std::round (p.meterB.load()), t = p.meterC.load();
+            const int l = p.getLatencySamples();
+            if (a != lastA || c != lastC || t != lastT || l != lastLat)
+            {
+                lastA = a; lastC = c; lastT = t; lastLat = l;
+                repaint (noteArea.getUnion (info).getUnion (meter.toNearestInt().expanded (2)));
+            }
+        }
+    private:
+        PitchCorrector& p;
+        ComboBox *keyBox = nullptr, *scaleBox = nullptr, *rangeBox = nullptr, *stabBox = nullptr;
+        std::vector<Slider*> rows;
+        Rectangle<int> keyLab, scaleLab, rangeLab, stabLab, noteArea, info;
+        Rectangle<float> meter;
+        float lastA = std::numeric_limits<float>::quiet_NaN(), lastC = lastA, lastT = lastA;
+        int lastLat = -1;
+    };
+
+    inline AudioProcessorEditor* PitchCorrector::createEditor()      { return new PitchCorrectorEditor (*this); }
+
     inline AudioProcessorEditor* DynamicBand::createEditor()         { return new DynamicBandEditor (*this); }
     inline AudioProcessorEditor* VoiceDeepener::createEditor()       { return new VoiceDeepenerEditor (*this); }
     inline AudioProcessorEditor* StereoWider::createEditor()         { return new WiderEditor (*this); }

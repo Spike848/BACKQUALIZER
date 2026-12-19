@@ -1,0 +1,493 @@
+#pragma once
+// Correzione intonazione (autotune): rileva l'intonazione della voce (YIN su un segnale filtrato e decimato, con
+// rifinitura a piena frequenza), sceglie la nota piu' vicina della scala e sposta l'intonazione nel tempo con due
+// testine su una linea di ritardo: le giunte sono lunghe un periodo della voce e cadono dove il segnale combacia,
+// cosi' non si sentono e la latenza resta di pochi millisecondi (niente FFT). Incluso da AuditionEffects.h.
+
+namespace AuditionFx
+{
+    class PitchCorrector : public EffectBase
+    {
+    public:
+        explicit PitchCorrector (const Info& i) : EffectBase (i)
+        {
+            key       = addChoice ("key", "Tonalita'", keyNames(), 0);
+            scale     = addChoice ("scale", "Scala", scaleNames(), 0);
+            speed     = addFloat ("speed", "Retune speed", -3.0f, 400.0f, 20.0f, "ms", 1, 30.0f);
+            sustain   = addFloat ("sustain", "Sustain", -100.0f, 100.0f, 0.0f, "", 0);
+            amount    = addFloat ("amount", "Amount", 0.0f, 100.0f, 100.0f, "%", 0);
+            stabilizer = addChoice ("stabilizer", "Note stabilizer", { "Nessuno", "Breve", "Medio", "Lungo" }, 0);
+            tolerance = addFloat ("tolerance", "Tolleranza (flex)", 0.0f, 50.0f, 0.0f, "cent", 0);
+            refA      = addFloat ("ref", "Riferimento La", 415.0f, 466.0f, 440.0f, "Hz", 1);
+            range     = addChoice ("range", "Voce", { "Grave (da 55 Hz)", "Media (da 75 Hz)", "Acuta (da 120 Hz)" }, 1);
+            outGain   = addFloat ("gain", "Guadagno di output", -24.0f, 24.0f, 0.0f, "dB", 1);
+            latency.watch (range);
+        }
+
+        static StringArray keyNames() { return { "C", "C# / Db", "D", "D# / Eb", "E", "F", "F# / Gb", "G", "G# / Ab", "A", "A# / Bb", "B" }; }
+        static StringArray scaleNames()
+        {
+            return { "Cromatica", "Maggiore (major)", "Minore naturale (minor)", "Minore armonica", "Maggiore armonica", "Minore melodica",
+                     "Pentatonica maggiore", "Pentatonica minore", "Blues", "Dorica", "Frigia", "Lidia", "Misolidia", "Locria" };
+        }
+        /** Note della scala (bit 0 = tonica). */
+        static int scaleMask (int s)
+        {
+            static const std::array<std::initializer_list<int>, 14> steps { {
+                { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, { 0, 2, 4, 5, 7, 9, 11 }, { 0, 2, 3, 5, 7, 8, 10 }, { 0, 2, 3, 5, 7, 8, 11 },
+                { 0, 2, 4, 5, 7, 8, 11 }, { 0, 2, 3, 5, 7, 9, 11 }, { 0, 2, 4, 7, 9 }, { 0, 3, 5, 7, 10 }, { 0, 3, 5, 6, 7, 10 }, { 0, 2, 3, 5, 7, 9, 10 },
+                { 0, 1, 3, 5, 7, 8, 10 }, { 0, 2, 4, 6, 7, 9, 11 }, { 0, 2, 4, 5, 7, 9, 10 }, { 0, 1, 3, 5, 6, 8, 10 } } };
+            int m = 0;
+            for (int k : steps[(size_t) jlimit (0, 13, s)]) m |= 1 << k;
+            return m;
+        }
+        static String noteName (double midi)
+        {
+            static const char* n[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+            const int k = (int) std::round (midi);
+            return String (n[((k % 12) + 12) % 12]) + String (k / 12 - 1);
+        }
+
+        /** Frequenza piu' bassa rilevata per la gamma scelta. */
+        static double minFreq (int rg) { return rg == 0 ? 55.0 : rg == 2 ? 120.0 : 75.0; }
+        /** Ritardo centrale delle testine (= latenza): oscillano di +-mezzo periodo, piu' quanto si muovono in una giunta. */
+        int centreFor (int rg) const
+        {
+            const double tMax = sampleRate / minFreq (rg);
+            return (int) std::ceil (0.6 * tMax + 0.12 * fadeMaxFor (sampleRate) + 6.0);
+        }
+        static double fadeMaxFor (double sr) { return 0.006 * sr; }
+
+        void prepareToPlay (double sr, int) override
+        {
+            sampleRate = sr;
+            const double tMaxAll = sr / 50.0;
+            const int need = (int) (4.0 * tMaxAll) + 2048;
+            int size = 1; while (size < need) size <<= 1;
+            mask = size - 1;
+            for (auto& b : buf) b.assign ((size_t) size, 0.0f);
+            mono.assign ((size_t) size, 0.0f);
+            lpRing.assign ((size_t) size, 0.0f);
+            w = 0;
+
+            dec = jmax (1, (int) std::floor (sr / 8000.0));
+            fsD = sr / dec;
+            const int tauMaxAll = (int) std::ceil (fsD / 50.0) + 2;
+            int dsz = 1; while (dsz < 3 * tauMaxAll + 8) dsz <<= 1;
+            dRing.assign ((size_t) dsz, 0.0f); dMask = dsz - 1; dW = 0; decCount = 0;
+            yinBuf.assign ((size_t) (3 * tauMaxAll + 8), 0.0f);
+            diff.assign ((size_t) (tauMaxAll + 2), 0.0);
+            // passa-basso del rilevatore: Butterworth 4 poli a 1,5 kHz (toglie le formanti alte e protegge la decimazione)
+            lpA.setLowPass (sr, 1500.0, 0.5412); lpB.setLowPass (sr, 1500.0, 1.3066);
+            lpA.reset(); lpB.reset();
+            hop = jmax (16, (int) std::round (0.00133 * sr)); hopCount = 0;
+
+            latency.update();
+            centre = latency.get();
+            dA = dB = (double) centre; fadePos = -1;
+            r = rTarget = 1.0; rStep = 0.0;
+            period = 0.0; voiced = false; unvoicedTime = 1.0;
+            corr = over = 0.0; curTarget = -1; heldTime = 0.0;
+            for (auto& h : hist) h = 0.0; histN = 0;
+            meterA = -1.0f; meterB = 0.0f; meterC = -1.0f;
+        }
+
+        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        {
+            const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
+            if (n == 0 || nc == 0 || mask == 0) return;
+            const int np = nc == 1 ? 1 : 2;
+            // la latenza dichiarata la aggiorna il thread dei messaggi: qui si segue solo quella gia' pubblicata
+            if (latency.get() != centreFor (range->getIndex())) latency.requestUpdate();
+            const int c0 = latency.get();
+            if (c0 != centre) { centre = c0; if (fadePos < 0) startFade (dA, (double) centre, 0.005 * sampleRate); }
+            const float out = (float) fromDb (outGain->get());
+
+            for (int i = 0; i < n; ++i)
+            {
+                float x[2];
+                for (int c = 0; c < 2; ++c) x[c] = b.getSample (jmin (c, nc - 1), i);
+                const int wi = (int) (w & mask);
+                buf[0][(size_t) wi] = x[0]; buf[1][(size_t) wi] = x[1];
+                const float m = np == 1 ? x[0] : 0.5f * (x[0] + x[1]);
+                mono[(size_t) wi] = m;
+                const float lp = (float) lpB.process (lpA.process (m));
+                lpRing[(size_t) wi] = lp;
+                if (++decCount >= dec) { decCount = 0; dRing[(size_t) (dW & dMask)] = lp; ++dW; }
+                ++w;
+                if (++hopCount >= hop) { hopCount = 0; analyse(); }
+
+                // rapporto d'intonazione: rampa lineare tra due analisi (niente gradini)
+                if (rStep != 0.0)
+                {
+                    r += rStep;
+                    if ((rStep > 0.0 && r >= rTarget) || (rStep < 0.0 && r <= rTarget)) { r = rTarget; rStep = 0.0; }
+                }
+
+                if (fadePos < 0) maybeSplice();
+
+                float y[2];
+                for (int c = 0; c < np; ++c)
+                {
+                    float v = read (c, dA);
+                    if (fadePos >= 0)
+                    {
+                        const float t = (float) fadePos / (float) fadeLen;
+                        const float g = 0.5f - 0.5f * std::cos (MathConstants<float>::pi * t);
+                        v = v * (1.0f - g) + read (c, dB) * g;
+                    }
+                    y[c] = v * out;
+                }
+                if (np == 1) y[1] = y[0];
+                dA += 1.0 - r;
+                if (fadePos >= 0)
+                {
+                    dB += 1.0 - r;
+                    if (++fadePos >= fadeLen) { dA = dB; fadePos = -1; }
+                }
+                for (int c = 0; c < nc; ++c) b.setSample (c, i, y[c]);
+            }
+            for (int c = 2; c < b.getNumChannels(); ++c) b.clear (c, 0, n);
+        }
+
+        bool readAudition (const XmlElement&) override { return false; }
+        void writeAudition (XmlElement&) override {}
+        AudioProcessorEditor* createEditor() override;
+
+        AudioParameterChoice *key = nullptr, *scale = nullptr, *range = nullptr, *stabilizer = nullptr;
+        AudioParameterFloat *speed = nullptr, *sustain = nullptr, *tolerance = nullptr,
+                            *amount = nullptr, *refA = nullptr, *outGain = nullptr;
+
+        // per i test: intonazione rilevata (Hz, 0 = nessuna) e correzione attuale (semitoni)
+        double detectedHz() const { return voiced && period > 0.0 ? sampleRate / period : 0.0; }
+        double currentCorrection() const { return corr + over; }
+
+    private:
+        struct Biquad
+        {
+            double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+            void setLowPass (double sr, double f, double q)
+            {
+                const double w0 = MathConstants<double>::twoPi * f / sr, al = std::sin (w0) / (2.0 * q), cw = std::cos (w0), a0 = 1.0 + al;
+                b0 = (1.0 - cw) * 0.5 / a0; b1 = (1.0 - cw) / a0; b2 = b0; a1 = -2.0 * cw / a0; a2 = (1.0 - al) / a0;
+            }
+            void reset() { z1 = z2 = 0.0; }
+            double process (double x)
+            {
+                const double y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                return y;
+            }
+        };
+
+        LatencyFollower latency { *this, [this] { return centreFor (range->getIndex()); }, 0 };
+
+        double sampleRate = 48000.0, fsD = 8000.0;
+        std::array<std::vector<float>, 2> buf;
+        std::vector<float> mono, lpRing, dRing, yinBuf;
+        std::vector<double> diff;
+        int64 w = 0, dW = 0;
+        int mask = 0, dMask = 0, dec = 6, decCount = 0, hop = 120, hopCount = 0;
+        Biquad lpA, lpB;
+
+        int centre = 0;
+        double dA = 0.0, dB = 0.0;
+        int fadePos = -1, fadeLen = 1;
+        double r = 1.0, rTarget = 1.0, rStep = 0.0;
+
+        double period = 0.0;        // periodo della voce (campioni a piena frequenza), 0 = sconosciuto
+        bool voiced = false;
+        double unvoicedTime = 1.0;
+        double corr = 0.0, over = 0.0, heldTime = 0.0, pendingTime = 0.0, noteLP = 0.0, lastNote = 0.0;
+        bool wasVoiced = false;
+    public:
+        static inline bool resetOnChange = true;   // solo per i test di confronto
+    private:
+        int curTarget = -1, pendingTarget = -1;
+        double hist[2] {}; int histN = 0; bool skipped = false;
+
+        /** Campione di "d" campioni fa (d = 0: quello appena scritto; w e' gia' avanzato). */
+        inline float read (int c, double d) const
+        {
+            const double pos = (double) (w - 1) - d;
+            const int64 i = (int64) std::floor (pos);
+            const float f = (float) (pos - (double) i);
+            const float* s = buf[(size_t) c].data();
+            const float xm1 = s[(i - 1) & mask], x0 = s[i & mask], x1 = s[(i + 1) & mask], x2 = s[(i + 2) & mask];
+            const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+            return ((c3 * f + c2) * f + c1) * f + x0;
+        }
+
+        void startFade (double from, double to, double len)
+        {
+            dA = from; dB = to;
+            fadeLen = jmax (16, (int) std::round (len));
+            fadePos = 0;
+        }
+
+        /** Quando la testina si allontana dal centro di mezzo periodo, salta di un periodo dove il segnale combacia. */
+        void maybeSplice()
+        {
+            const double c = (double) centre;
+            const double tMax = sampleRate / minFreq (range->getIndex());
+            if (period > 0.0 && unvoicedTime < 0.03)
+            {
+                const double T = period;
+                if (dA < c - 0.5 * T) { splice (+1, T); return; }
+                if (dA > c + 0.5 * T) { splice (-1, T); return; }
+            }
+            else if (std::abs (dA - c) > 2.0 && unvoicedTime >= 0.03)
+            {
+                // senza voce (consonanti, silenzio): si torna al centro con una sfumatura, nessun periodo da rispettare
+                startFade (dA, c, 0.005 * sampleRate);
+                return;
+            }
+            // sicurezza: mai troppo vicino alla scrittura ne' oltre il tratto previsto
+            if (dA < 4.0 || dA > c + 1.2 * tMax) startFade (dA, c, 0.003 * sampleRate);
+        }
+
+        void splice (int dir, double T)
+        {
+            const double c = (double) centre;
+            int lMin = (int) std::floor (0.9 * T), lMax = (int) std::ceil (1.1 * T);
+            // limiti: la nuova testina resta tra 4 campioni e il tratto previsto
+            if (dir < 0) lMax = jmin (lMax, (int) std::floor (dA - 4.0));
+            else         lMax = jmin (lMax, (int) std::floor (c + 1.2 * sampleRate / minFreq (range->getIndex()) - dA));
+            lMin = jmax (2, jmin (lMin, lMax));
+            if (lMax < 2) { startFade (dA, c, 0.003 * sampleRate); return; }
+
+            // confronto sul periodo appena letto (all'indietro: nessun campione futuro, nessuna latenza in piu')
+            const int win = jlimit (32, (int) fadeMaxFor (sampleRate), (int) std::round (T));
+            const int stride = jmax (1, (int) std::round (sampleRate / 24000.0));
+            const int64 pA = (int64) std::floor ((double) (w - 1) - dA);
+            auto score = [&] (int L)
+            {
+                const int64 pB = pA - (int64) dir * L;
+                double xy = 0.0, ea = 1.0e-12, eb = 1.0e-12;
+                for (int k = 0; k < win; k += stride)
+                {
+                    const float a = mono[(size_t) ((pA - k) & mask)], bb = mono[(size_t) ((pB - k) & mask)];
+                    xy += (double) a * bb; ea += (double) a * a; eb += (double) bb * bb;
+                }
+                return xy / std::sqrt (ea * eb);
+            };
+            int best = jlimit (lMin, lMax, (int) std::round (T));
+            double bestS = -2.0;
+            for (int L = lMin; L <= lMax; L += stride)
+            {
+                // a parita' di somiglianza si preferisce il periodo rilevato
+                const double s = score (L) - 0.05 * std::abs (L - T) / T;
+                if (s > bestS) { bestS = s; best = L; }
+            }
+            if (stride > 1)
+                for (int L = jmax (lMin, best - stride + 1); L <= jmin (lMax, best + stride - 1); ++L)
+                {
+                    const double s = score (L) - 0.05 * std::abs (L - T) / T;
+                    if (s > bestS) { bestS = s; best = L; }
+                }
+            double frac = 0.0;
+            if (best - 1 >= lMin && best + 1 <= lMax)
+            {
+                const double sm = score (best - 1), s0 = score (best), sp = score (best + 1), den = sm - 2.0 * s0 + sp;
+                if (den < -1.0e-9) frac = jlimit (-0.5, 0.5, 0.5 * (sm - sp) / den);
+            }
+            const double L = (double) best + frac;
+            startFade (dA, dA + dir * L, jlimit (0.0015 * sampleRate, fadeMaxFor (sampleRate), T));
+        }
+
+        /** Ogni 1,33 ms: intonazione (YIN) e correzione. */
+        void analyse()
+        {
+            const double fMin = minFreq (range->getIndex());
+            const int tauMax = jmin ((int) diff.size() - 2, (int) std::ceil (fsD / fMin));
+            const int tauMin = jmax (2, (int) std::floor (fsD / 1100.0));
+            // finestra di confronto: 2 periodi della voce gia' trovata (piu' corta = piu' pronta), un periodo massimo se no
+            const int W = voiced && period > 0.0 ? jlimit (2 * tauMin, tauMax, (int) std::ceil (2.0 * period / dec)) : tauMax;
+            const int N = W + tauMax;
+            const double dt = (double) hop / sampleRate;
+            if (dW < N) { noVoice (dt); return; }
+            double energy = 0.0;
+            for (int k = 0; k < N; ++k)
+            {
+                const float v = dRing[(size_t) ((dW - N + k) & dMask)];
+                yinBuf[(size_t) k] = v;
+                energy += (double) v * v;
+            }
+            // sotto -55 dBFS (dopo il filtro) non si cerca la voce
+            if (energy / N < 3.2e-6) { noVoice (dt); return; }
+
+            const float* x = yinBuf.data();
+            double run = 0.0;
+            int found = -1;
+            double bestV = 1.0e30; int bestT = -1;
+            diff[0] = 1.0;
+            for (int tau = 1; tau <= tauMax; ++tau)
+            {
+                double d = 0.0;
+                // si confrontano gli ultimi W campioni con quelli tau prima: l'analisi riguarda la voce piu' recente
+                for (int j = N - W; j < N; ++j) { const double e = (double) x[j] - (double) x[j - tau]; d += e * e; }
+                run += d;
+                diff[(size_t) tau] = run > 0.0 ? d * tau / run : 1.0;
+            }
+            for (int tau = tauMin; tau <= tauMax; ++tau)
+            {
+                const double v = diff[(size_t) tau];
+                if (v < bestV) { bestV = v; bestT = tau; }
+                if (found < 0 && v < 0.12)
+                {
+                    while (tau + 1 <= tauMax && diff[(size_t) tau + 1] < diff[(size_t) tau]) ++tau;
+                    found = tau;
+                    break;
+                }
+            }
+            if (found < 0)
+            {
+                if (bestT < 0 || bestV > 0.22) { noVoice (dt); return; }
+                found = bestT;
+            }
+            double tauF = (double) found;
+            if (found > tauMin && found < tauMax)
+            {
+                const double a = diff[(size_t) found - 1], c = diff[(size_t) found], e = diff[(size_t) found + 1], den = a - 2.0 * c + e;
+                if (den > 1.0e-12) tauF += jlimit (-0.5, 0.5, 0.5 * (a - e) / den);
+            }
+            const double T = refine (tauF * dec, W * dec);
+            if (T <= 0.0) { noVoice (dt); return; }
+
+            // un salto isolato (oltre 0,7 semitoni, dopo due valori stabili) si scarta una volta: errori d'ottava
+            // o di periodo non passano, senza il ritardo di una mediana sulle salite veloci
+            const double lg = std::log2 (T);
+            double use = lg;
+            if (histN >= 2 && std::abs (lg - hist[1]) > 0.7 / 12.0 && std::abs (hist[1] - hist[0]) < 0.3 / 12.0 && ! skipped)
+            {
+                use = hist[1];
+                skipped = true;
+            }
+            else skipped = false;
+            hist[0] = hist[1]; hist[1] = skipped ? hist[1] : lg; histN = jmin (2, histN + 1);
+            period = std::exp2 (use);
+            voiced = true;
+            unvoicedTime = 0.0;
+            control (sampleRate / period, dt);
+        }
+
+        /** Rifinitura del periodo a piena frequenza (differenza quadratica attorno alla stima, poi parabola). */
+        double refine (double t0, int Wf)
+        {
+            const int c = (int) std::round (t0);
+            const int st = jmax (1, dec / 4);
+            double v[5];
+            for (int k = -2; k <= 2; ++k)
+            {
+                const int L = c + k;
+                if (L < 2) return t0;
+                double d = 0.0;
+                const int64 base = w - 1 - L - Wf;
+                for (int j = 0; j < Wf; j += st)
+                {
+                    const double e = (double) lpRing[(size_t) ((base + j) & mask)] - (double) lpRing[(size_t) ((base + j + L) & mask)];
+                    d += e * e;
+                }
+                v[k + 2] = d;
+            }
+            int m = 0;
+            for (int k = 1; k < 5; ++k) if (v[k] < v[m]) m = k;
+            double t = (double) (c + m - 2);
+            if (m > 0 && m < 4)
+            {
+                const double den = v[m - 1] - 2.0 * v[m] + v[m + 1];
+                if (den > 1.0e-18) t += jlimit (-0.5, 0.5, 0.5 * (v[m - 1] - v[m + 1]) / den);
+            }
+            return t;
+        }
+
+        void noVoice (double dt)
+        {
+            voiced = false;
+            wasVoiced = false;
+            unvoicedTime += dt;
+            histN = 0;
+            // senza voce la correzione si spegne dolcemente (nessun salto sulle consonanti)
+            const double k = std::exp (-dt / 0.03);
+            corr *= k; over *= k;
+            if (unvoicedTime > 0.08) { curTarget = -1; heldTime = 0.0; }
+            setRatio (corr + over);
+            meterA = -1.0f; meterB = (float) ((corr + over) * 100.0); meterC = -1.0f;
+        }
+
+        void control (double f, double dt)
+        {
+            const double note = 69.0 + 12.0 * std::log2 (f / (double) refA->get());
+            const int maskS = scaleMask (scale->getIndex()), root = key->getIndex();
+            auto allowed = [&] (int nt) { return ((maskS >> (((nt - root) % 12 + 12) % 12)) & 1) != 0; };
+            // nota della scala piu' vicina (il cambio cade a meta' strada tra due note, come nei tuner commerciali)
+            int cand = (int) std::round (note);
+            for (int d = 0; d <= 6; ++d)
+            {
+                const int lo = (int) std::floor (note) - d, hi = (int) std::ceil (note) + d;
+                const bool al = allowed (lo), ah = allowed (hi);
+                if (al || ah) { cand = al && ah ? (note - lo <= hi - note ? lo : hi) : al ? lo : hi; break; }
+            }
+            // note stabilizer: una nota nuova deve restare per un po' (e un po' oltre la meta') prima di essere presa:
+            // niente sfarfallio quando la voce oscilla sul confine tra due note
+            static const double holdS[] = { 0.0, 0.03, 0.06, 0.10 }, marginS[] = { 0.0, 0.10, 0.20, 0.30 };
+            const int stab = stabilizer->getIndex();
+            int target = cand;
+            if (curTarget >= 0 && cand != curTarget && allowed (curTarget) && stab > 0)
+            {
+                // la nuova nota vale solo se la voce va oltre la meta' di "margine" e ci resta per "hold"
+                const bool clear = std::abs (note - curTarget) - std::abs (note - cand) >= 2.0 * marginS[stab];
+                if (clear && cand == pendingTarget) pendingTime += dt;
+                else if (clear) { pendingTarget = cand; pendingTime = 0.0; }
+                else { pendingTarget = -1; pendingTime = 0.0; }
+                if (! clear || pendingTime < holdS[stab]) target = curTarget;
+            }
+            const double s = speed->get();
+            if (target != curTarget)
+            {
+                // retune speed negativa: cambio istantaneo con un piccolo scatto oltre la nota (-3 ms = 12% del salto)
+                if (s < 0.0 && curTarget >= 0) over += (-s / 3.0) * 0.12 * (double) (target - curTarget);
+                // la media segue il salto di nota: l'uscita resta continua anche quando il vibrato tocca il confine
+                if (curTarget >= 0) noteLP += (double) (target - curTarget);
+                // cambio di nota: la correzione riparte da zero (come MetaTune e Auto-Tune), la voce parte da dove e'
+                // e raggiunge la nota nuova con la retune speed
+                // (solo sui salti veri; in un glissando continuo la correzione resta continua)
+                if (curTarget >= 0 && resetOnChange && wasVoiced && std::abs (note - lastNote) > 0.35) corr = 0.0;
+                curTarget = target;
+                heldTime = 0.0; pendingTarget = -1; pendingTime = 0.0;
+            }
+            else heldTime += dt;
+            if (! wasVoiced) noteLP = note;
+            wasVoiced = true;
+            lastNote = note;
+
+            // sustain negativo: si corregge l'intonazione media della nota (passa-basso), le oscillazioni piu' rapide
+            // (vibrato naturale) restano. -50 = circa 19 ms, -100 = circa 68 ms
+            const double susV = sustain->get();
+            const double tauS = susV < 0.0 ? 0.068 * std::pow (-susV / 100.0, 1.85) : 0.0;
+            noteLP = tauS > 0.0 ? note + std::exp (-dt / tauS) * (noteLP - note) : note;
+
+            double want = (double) target - noteLP;
+            const double tol = tolerance->get() * 0.01;
+            if (std::abs (want) <= tol) want = 0.0;
+            want *= amount->get() * 0.01;
+
+            // retune speed = costante di tempo della correzione (0 o negativa = istantanea);
+            // sustain positivo = correzione piu' rapida e piatta (+100: circa un sesto del tempo)
+            double tau = s > 0.0 ? s * 0.001 : 0.0;
+            if (susV > 0.0) tau *= 1.0 - 0.83 * (susV / 100.0) * (susV / 100.0);
+            corr = tau > 0.0 ? want + std::exp (-dt / tau) * (corr - want) : want;
+            over *= std::exp (-dt / 0.008);
+            setRatio (corr + over);
+            meterA = (float) note; meterB = (float) ((corr + over) * 100.0); meterC = (float) target;
+        }
+
+        void setRatio (double semis)
+        {
+            rTarget = std::exp2 (jlimit (-12.0, 12.0, semis) / 12.0);
+            rStep = (rTarget - r) / (double) hop;
+            if (std::abs (rStep) < 1.0e-15) { r = rTarget; rStep = 0.0; }
+        }
+    };
+}

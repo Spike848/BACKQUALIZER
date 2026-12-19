@@ -59,23 +59,24 @@ public:
         setSize (980, 640);
     }
 
-    /** Ricostruisce l'elenco delle tracce; la selezione resta sulla stessa traccia (per puntatore) se esiste ancora. */
+    /** Ricostruisce l'elenco delle tracce; la selezione resta sulla stessa traccia (per uid stabile) se esiste ancora.
+        Si ricordano gli uid e non i puntatori: una traccia nuova allocata all'indirizzo di una eliminata non va confusa. */
     void refreshTracks()
     {
         const int old = trackBox.getSelectedId() - 1;
-        const Track* keep = juce::isPositiveAndBelow (old, (int) tracks.size()) ? tracks[(size_t) old] : nullptr;   // solo confronto, mai dereferenziato
+        const int keep = juce::isPositiveAndBelow (old, (int) trackUids.size()) ? trackUids[(size_t) old] : -1;
         trackBox.clear (juce::dontSendNotification);
-        tracks.clear();
+        trackUids.clear();
         int sel = 1;
         for (auto& t : owner.getEngine().getTracks())
         {
-            tracks.push_back (t.get());
-            trackBox.addItem (t->name, (int) tracks.size());
-            if (t.get() == keep) sel = (int) tracks.size();
+            trackUids.push_back (t->uid);
+            trackBox.addItem (t->name, (int) trackUids.size());
+            if (t->uid == keep) sel = (int) trackUids.size();
         }
-        tracks.push_back (&owner.getEngine().getMaster());
-        trackBox.addItem ("Master", (int) tracks.size());
-        if (tracks.back() == keep) sel = (int) tracks.size();
+        trackUids.push_back (owner.getEngine().getMaster().uid);
+        trackBox.addItem ("Master", (int) trackUids.size());
+        if (trackUids.back() == keep) sel = (int) trackUids.size();
         trackBox.setSelectedId (sel, juce::dontSendNotification);
     }
 
@@ -277,17 +278,27 @@ private:
     void doImport()
     {
         const int ti = trackBox.getSelectedId() - 1;
-        if (! current.existsAsFile() || ! juce::isPositiveAndBelow (ti, (int) tracks.size())) return;
+        if (! current.existsAsFile() || ! juce::isPositiveAndBelow (ti, (int) trackUids.size())) return;
         if (current.getSize() > maxPreviewBytes)   // non e' un set di Equalizer APO (pochi KB): non si importa
         {
             info.setText ("File troppo grande (" + juce::File::descriptionOfSizeInBytes (current.getSize()) + "): non e' un set di Equalizer APO, non importato", juce::dontSendNotification);
             return;
         }
-        auto* t = tracks[(size_t) ti];
-        // la traccia puo' essere stata eliminata: si controlla il puntatore prima di usarlo
-        if (t != &owner.getEngine().getMaster() && ! owner.trackExists (t)) { refreshTracks(); info.setText ("La traccia scelta non esiste piu': scegline un'altra", juce::dontSendNotification); return; }
+        // la traccia puo' essere stata eliminata: si ritrova per uid tra quelle che esistono adesso
+        auto* t = findTrackByUid (trackUids[(size_t) ti]);
+        if (t == nullptr) { refreshTracks(); info.setText ("La traccia scelta non esiste piu': scegline un'altra", juce::dontSendNotification); return; }
         owner.importApoFile (*t, current, replaceToggle.getToggleState());
         info.setText ("Importato \"" + current.getFileName() + "\" in " + (t->isMaster ? juce::String ("Master") : t->name), juce::dontSendNotification);
+    }
+
+    /** Traccia (o master) con questo uid, nullptr se non esiste piu'. */
+    Track* findTrackByUid (int uid) const
+    {
+        auto& engine = owner.getEngine();
+        if (engine.getMaster().uid == uid) return &engine.getMaster();
+        for (auto& t : engine.getTracks())
+            if (t->uid == uid) return t.get();
+        return nullptr;
     }
 
     /** ComboBox che avvisa prima di aprire il menu (per aggiornare l'elenco delle tracce). */
@@ -314,7 +325,7 @@ private:
     juce::ToggleButton replaceToggle { "Sostituisci l'Equalizer APO gia' presente" };
     juce::File folder, current;
     juce::Array<juce::File> files, extraFiles;
-    std::vector<Track*> tracks;
+    std::vector<int> trackUids;   // uid delle voci di trackBox (id voce = indice + 1)
     std::shared_ptr<AuditionFx::ApoProgram> program;
     AuditionFx::ApoCurveCache curves;
     juce::Rectangle<int> graph;

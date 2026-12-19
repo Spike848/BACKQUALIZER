@@ -852,6 +852,8 @@ File MainComponent::getAppDataFolder() const
 bool MainComponent::saveSessionOnExit()
 {
     if (previewMode) return true;
+    // modifiche dentro le finestre dei plugin non ancora raccolte dal timer (es. finestra nascosta nella tray)
+    if (pluginWatcher.changed.exchange (false)) markDirty();
     bool ok = true;
     // plugin ancora in caricamento progressivo e nessuna modifica dalla sessione appena letta: il file su disco
     // e' gia' quello giusto, non si forza il caricamento (lento) solo per riscriverlo uguale
@@ -1211,13 +1213,18 @@ void MainComponent::resolveRouting (bool forceReopen)
     auto getAux = [&] (const String& name, bool input) -> AuxDevice*
     {
         for (auto& a : auxDevices) if (a->name == name && a->isInput == input) return a.get();
-        if (! forceReopen)
-            for (auto& a : old)
-                if (a != nullptr && a->name == name && a->isInput == input && a->isOpen())
+        for (auto& a : old)
+            if (a != nullptr && a->name == name && a->isInput == input)
+            {
+                if (! forceReopen && a->isOpen())
                 {
                     auxDevices.push_back (std::move (a));
                     return auxDevices.back().get();
                 }
+                // fermo (scollegato o driver azzerato): si chiude prima di riaprirlo, mai due istanze aperte insieme.
+                // L'oggetto resta vivo finche' il motore lo referenzia (usa solo il FIFO, non il dispositivo)
+                a->close();
+            }
         if (type == nullptr || dev == nullptr) return nullptr;
         auto a = std::make_unique<AuxDevice> (name, input);
         String err = "dispositivo non trovato";
@@ -2038,8 +2045,14 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
             launchChooser ("Esporta preset plugin", "*" + ext + ";*.bmpreset", true, slotPtr->description.name + ext, [this, trackPtr, slotPtr] (const File& f)
             {
                 if (! trackExists (trackPtr) || slotPtr->instance == nullptr) return;
-                if (! PresetIO::savePluginPreset (*slotPtr->instance, f))
-                    showWarnings ("Preset", { "Impossibile salvare il preset di " + slotPtr->description.name });
+                bool crashed = false;
+                if (! PresetIO::savePluginPreset (*slotPtr->instance, f, &crashed))
+                {
+                    if (crashed) slotPtr->crashed = true;   // come negli altri casi: il plugin bloccato non viene piu' chiamato
+                    showWarnings ("Preset", { "Impossibile salvare il preset di " + slotPtr->description.name
+                                              + (crashed ? String (" (il plugin si e' bloccato)") : String()) });
+                    if (crashed) rebuildRows();
+                }
             });
             return;
         }

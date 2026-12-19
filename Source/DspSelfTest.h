@@ -604,6 +604,105 @@ namespace DspSelfTest
         return log;
     }
 
+
+    /** Autotune: intonazione corretta sulla nota della scala, ritardo reale = dichiarato, stereo = mono, valori validi. */
+    inline String pitchCorrectorTest()
+    {
+        String log;
+        MidiBuffer midi;
+        const AuditionFx::Info* inf = nullptr;
+        for (auto& i : AuditionFx::infos()) if (i.kind == AuditionFx::Kind::pitchCorrector) inf = &i;
+        if (inf == nullptr) return "Autotune non trovato\n";
+        // frequenza in uscita dai passaggi per lo zero (fondamentale dominante: armoniche 1/k^2)
+        auto run = [&] (double sr, double inHz, int keyIdx, int scaleIdx, double speedMs, bool stereoDiff, double& outHz, bool& finite, double& cpuPct)
+        {
+            auto fx = AuditionFx::create (AuditionFx::describe (*inf));
+            setParam (*fx, "key", (float) keyIdx); setParam (*fx, "scale", (float) scaleIdx); setParam (*fx, "speed", (float) speedMs);
+            fx->setRateAndBufferSizeDetails (sr, 256);
+            fx->prepareToPlay (sr, 256);
+            AudioBuffer<float> b (2, 256);
+            std::vector<float> o;
+            double ph = 0, secs = 0; finite = true;
+            const int n = (int) (sr * 2.0);
+            for (int pos = 0; pos + 256 <= n; pos += 256)
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    ph += inHz / sr;
+                    double s = 0; for (int k = 1; k <= 6; ++k) s += std::sin (MathConstants<double>::twoPi * ph * k) / (k * k);
+                    b.setSample (0, i, (float) (0.1 * s)); b.setSample (1, i, (float) (0.1 * s * (stereoDiff ? 0.5 : 1.0)));
+                }
+                const auto t0 = Time::getHighResolutionTicks();
+                fx->processBlock (b, midi);
+                secs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                for (int i = 0; i < 256; ++i) { o.push_back (b.getSample (0, i)); finite = finite && std::isfinite (b.getSample (0, i)) && std::isfinite (b.getSample (1, i)); }
+            }
+            int zc = 0; double first = -1, last = -1;
+            for (size_t i = (size_t) (0.5 * sr); i < (size_t) (1.9 * sr) && i < o.size(); ++i)
+                if (o[i - 1] < 0 && o[i] >= 0)
+                {
+                    const double t = (double) (i - 1) + o[i - 1] / (o[i - 1] - o[i]);
+                    if (first < 0) first = t;
+                    last = t; ++zc;
+                }
+            outHz = zc > 1 ? (zc - 1) * sr / (last - first) : 0.0;
+            cpuPct = secs / (n / sr) * 100.0;
+        };
+        auto centsOff = [] (double hz, double midi) { return hz > 0 ? 1200.0 * std::log2 (hz / (440.0 * std::pow (2.0, (midi - 69.0) / 12.0))) : 999.0; };
+        struct Case { double inMidi; int key, scale; double speed; double expectMidi; const char* what; };
+        const Case cases[] = { { 60.35, 0, 0, 0.0, 60, "C4 +35 cent, cromatica, istantaneo" },
+                               { 63.6, 0, 1, 20.0, 64, "Eb4 +60 cent in C maggiore, 20 ms" },
+                               { 61.1, 0, 1, 0.0, 62, "C#4 +10 cent in C maggiore" },
+                               { 58.2, 10, 2, -3.0, 58, "A#3 +20 cent in Bb minore, -3 ms" },
+                               { 45.4, 3, 1, 0.0, 46, "A2 +40 cent (voce grave) in D# maggiore" } };
+        for (double sr : { 48000.0, 44100.0 })
+            for (auto& c : cases)
+            {
+                double hz = 0, cpu = 0; bool fin = true;
+                const double inHz = 440.0 * std::pow (2.0, (c.inMidi - 69.0) / 12.0);
+                run (sr, inHz, c.key, c.scale, c.speed, false, hz, fin, cpu);
+                const double off = centsOff (hz, c.expectMidi);
+                log << "Autotune a " << String (sr, 0) << " Hz, " << c.what << ": uscita " << String (off, 1) << " cent dalla nota attesa"
+                    << (std::abs (off) <= 3.0 ? "" : "  <-- FUORI") << (fin ? "" : "  VALORI NON VALIDI") << ", CPU " << String (cpu, 2) << " %\n";
+            }
+        // ritardo reale = dichiarato (rumore: niente voce, passa invariato) e stereo
+        {
+            auto fx = AuditionFx::create (AuditionFx::describe (*inf));
+            fx->setRateAndBufferSizeDetails (48000.0, 256);
+            fx->prepareToPlay (48000.0, 256);
+            AudioBuffer<float> b (2, 256);
+            Random rnd (3);
+            std::vector<float> in, out;
+            for (int pos = 0; pos < 48000; pos += 256)
+            {
+                for (int i = 0; i < 256; ++i) { const float v = 0.05f * (rnd.nextFloat() * 2.0f - 1.0f); in.push_back (v); b.setSample (0, i, v); b.setSample (1, i, -v); }
+                fx->processBlock (b, midi);
+                for (int i = 0; i < 256; ++i) out.push_back (b.getSample (0, i) + b.getSample (1, i));
+            }
+            const int L = fx->getLatencySamples();
+            double e = 0, ee = 0, side = 0;
+            for (size_t i = 24000; i + (size_t) L < out.size(); ++i) { const double d = (double) out[i] ; side += d * d; }
+            auto fx2 = AuditionFx::create (AuditionFx::describe (*inf));
+            fx2->setRateAndBufferSizeDetails (48000.0, 256);
+            fx2->prepareToPlay (48000.0, 256);
+            std::vector<float> o2;
+            int voicedBlocks = 0, blocks = 0;
+            for (int pos = 0; pos < 48000; pos += 256)
+            {
+                for (int i = 0; i < 256; ++i) { const float v = in[(size_t) (pos + i)]; b.setSample (0, i, v); b.setSample (1, i, v); }
+                fx2->processBlock (b, midi);
+                for (int i = 0; i < 256; ++i) o2.push_back (b.getSample (0, i));
+                ++blocks; if (static_cast<AuditionFx::EffectBase*> (fx2.get())->meterA.load() >= 0.0f) ++voicedBlocks;
+            }
+            log << "Autotune, rumore: voce (falsa) rilevata nel " << String (100.0 * voicedBlocks / jmax (1, blocks), 1) << "% dei blocchi\n";
+            for (size_t i = 24000; i + (size_t) L < o2.size(); ++i) { const double d = (double) o2[i + (size_t) L] - in[i]; e += d * d; ee += (double) in[i] * in[i]; }
+            log << "Autotune, rumore (nessuna voce): latenza dichiarata " << L << " campioni (" << String (L / 48.0, 2) << " ms), differenza dall'ingresso ritardato "
+                << String (10.0 * std::log10 ((e + 1e-20) / (ee + 1e-20)), 1) << " dB" << (e < ee * 1e-4 ? "" : "  <-- RITARDO DIVERSO")
+                << "; L+R con canali opposti " << String (10.0 * std::log10 (side / (ee + 1e-20) + 1e-20), 1) << " dB (canali indipendenti: atteso molto basso)\n";
+        }
+        return log;
+    }
+
     /** Voce profonda: intonazione, ritardo reale = dichiarato, nessun valore non valido, CPU. */
     inline String voiceDeepenerTest()
     {
@@ -965,6 +1064,8 @@ namespace DspSelfTest
         log << switchTest();
         mark ("Voce profonda");
         log << "\n== Voce profonda ==\n" << voiceDeepenerTest();
+        mark ("Autotune");
+        log << "\n== Autotune ==\n" << pitchCorrectorTest();
         mark ("Creazione");
         log << "\n== Creazione ==\n" << nrCreationTest();
         mark ("CPU (percentuale di un core)");

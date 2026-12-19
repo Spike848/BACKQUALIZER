@@ -24,13 +24,17 @@ namespace PresetIO
     inline bool isVST3 (const AudioPluginInstance& p) { return p.getPluginDescription().pluginFormatName == "VST3"; }
     inline bool isVST2 (const AudioPluginInstance& p) { return p.getPluginDescription().pluginFormatName == "VST"; }
 
-    inline MemoryBlock toAuditionChunk (AudioPluginInstance& p)
+    /** Stato del plugin in formato Audition. Le chiamate al plugin sono protette: se va in crash,
+        *crashed = true e ritorna un blocco vuoto. */
+    inline MemoryBlock toAuditionChunk (AudioPluginInstance& p, bool* crashed = nullptr)
     {
         MemoryBlock out;
         if (isVST3 (p))
         {
             MemoryBlock juceState;
-            p.getStateInformation (juceState);
+            bool failed = false;
+            PluginGuard::callGetState (&p, &juceState, &failed);
+            if (failed) { if (crashed != nullptr) *crashed = true; return {}; }
             auto xml = AudioProcessor::getXmlFromBinary (juceState.getData(), (int) juceState.getSize());
             if (xml == nullptr) return out;
 
@@ -46,7 +50,15 @@ namespace PresetIO
         }
         else if (auto* vst = p.getVSTClient())
         {
-            vst->getChunkData (out, false);
+            struct GetChunkCall { AudioPluginExtensions::VSTClient* vst; MemoryBlock* out; };
+            GetChunkCall call { vst, &out };
+            bool failed = false;
+            PluginGuard::callGuarded ([] (void* ctx)
+            {
+                auto& c = *static_cast<GetChunkCall*> (ctx);
+                c.vst->getChunkData (*c.out, false);
+            }, &call, &failed);
+            if (failed) { if (crashed != nullptr) *crashed = true; return {}; }
         }
         return out;
     }
@@ -115,7 +127,17 @@ namespace PresetIO
 
         if (auto* v3 = p.getVST3Client())
         {
-            auto preset = v3->getPreset();   // header .vstpreset: 'VST3' + versione + class ID (32 caratteri hex)
+            struct GetPresetCall { AudioPluginExtensions::VST3Client* v3; MemoryBlock* out; };
+            MemoryBlock preset;
+            GetPresetCall call { v3, &preset };
+            bool failed = false;
+            PluginGuard::callGuarded ([] (void* ctx)
+            {
+                auto& c = *static_cast<GetPresetCall*> (ctx);
+                *c.out = c.v3->getPreset();
+            }, &call, &failed);
+            if (failed) return {};   // plugin in crash: niente componentID
+            // header .vstpreset: 'VST3' + versione + class ID (32 caratteri hex)
             if (preset.getSize() >= 40)
             {
                 String cid (static_cast<const char*> (preset.getData()) + 8, 32);
@@ -367,7 +389,10 @@ namespace PresetIO
                 fx->writeAudition (*c);
                 continue;
             }
-            auto chunk = toAuditionChunk (*s->instance);
+            bool chunkCrashed = false;
+            auto chunk = toAuditionChunk (*s->instance, &chunkCrashed);
+            if (chunkCrashed)
+                warnings.add (s->description.name + ": il plugin si e' bloccato leggendo lo stato (preset non salvato)");
             if (chunk.getSize() > 0)
                 c->createNewChildElement ("presetChunkData")->addTextElement (Base64::toBase64 (chunk.getData(), chunk.getSize()));
         }
@@ -494,25 +519,43 @@ namespace PresetIO
         return false;
     }
 
-    inline bool savePluginPreset (AudioPluginInstance& p, const File& f)
+    /** Salva un preset. Le chiamate al plugin sono protette: se va in crash ritorna false (e *crashed = true)
+        senza scrivere il file. */
+    inline bool savePluginPreset (AudioPluginInstance& p, const File& f, bool* crashed = nullptr)
     {
         MemoryBlock data;
+        bool failed = false;
         const auto ext = f.getFileExtension().toLowerCase();
         if (ext == ".vstpreset")
         {
             auto* v3 = p.getVST3Client();
             if (v3 == nullptr) return false;
-            data = v3->getPreset();
+            struct GetPresetCall { AudioPluginExtensions::VST3Client* v3; MemoryBlock* out; };
+            GetPresetCall call { v3, &data };
+            PluginGuard::callGuarded ([] (void* ctx)
+            {
+                auto& c = *static_cast<GetPresetCall*> (ctx);
+                *c.out = c.v3->getPreset();
+            }, &call, &failed);
         }
         else if (ext == ".fxp" || ext == ".fxb")
         {
             auto* v2 = p.getVSTClient();
-            if (v2 == nullptr || ! v2->saveToFXBFile (data, ext == ".fxb")) return false;
+            if (v2 == nullptr) return false;
+            struct FxbSaveCall { AudioPluginExtensions::VSTClient* v2; MemoryBlock* out; bool bank; bool ok; };
+            FxbSaveCall call { v2, &data, ext == ".fxb", false };
+            PluginGuard::callGuarded ([] (void* ctx)
+            {
+                auto& c = *static_cast<FxbSaveCall*> (ctx);
+                c.ok = c.v2->saveToFXBFile (*c.out, c.bank);
+            }, &call, &failed);
+            if (! failed && ! call.ok) return false;
         }
         else if (ext == ".bmpreset" || ext.isEmpty())
         {
             MemoryBlock state;
-            p.getStateInformation (state);
+            PluginGuard::callGetState (&p, &state, &failed);
+            if (failed) { if (crashed != nullptr) *crashed = true; return false; }
             if (state.getSize() == 0) return false;
             MemoryOutputStream os (data, false);
             os.write (bmpresetMagic, 8);
@@ -526,6 +569,7 @@ namespace PresetIO
         {
             return false;   // estensione non da preset
         }
+        if (failed) { if (crashed != nullptr) *crashed = true; return false; }   // plugin in crash: file non toccato
         const auto target = ext.isEmpty() ? f.withFileExtension ("bmpreset") : f;
         return data.getSize() > 0 && target.replaceWithData (data.getData(), data.getSize());
     }
