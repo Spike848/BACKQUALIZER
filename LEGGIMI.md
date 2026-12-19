@@ -168,4 +168,12 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
   - Limitatore d'uscita con look-ahead 1 ms.
   - Scarto da ERA 5 misurato: 0,3 dB medi su toni, rumore e livelli; su voce vera ogni banda entro +-0,5 dB e scarto nel tempo pari a quello di ERA 5 con se stesso.
 - `--test-plugin "sessione" "nome" "risultato.txt" [dettagli | confronta | bande | mappa | impulso | voce "file audio" [tempi]]`: analisi a scatola chiusa di un plugin della sessione e confronto con "Voce profonda".
+- **Robustezza** (code review completa):
+  - campioni NaN/Inf emessi da un plugin azzerati subito (contatore per plugin), meter sempre validi;
+  - multi-core: se un thread di supporto si ferma, il thread audio finisce lui il lavoro e per un po' resta su un solo core;
+  - protezione crash anche su preparazione e caricamento dello stato dei plugin; un plugin bloccato resta escluso (non salvato come spento) e la sua latenza non conta;
+  - aprire un file corrotto non interrompe il caricamento della sessione in corso; le modifiche alle catene aspettano la fine del caricamento progressivo;
+  - preset `.bmpreset` con intestazione (formato + plugin), verificata in lettura; i vecchi senza intestazione si caricano solo sul plugin giusto;
+  - Equalizer APO: i file `Include:` vengono salvati nel progetto, cambio configurazione senza click;
+  - annullabili anche instradamenti, import di catene e di file APO.
 - Riferimenti del test grafico nella cartella `Test/riferimenti-ui`: `"BACKQUALIZER.exe" --test-ui "cartella" "Test/riferimenti-ui"` confronta pixel per pixel. `--test-screens` salva anche `main_azioni.png` e `main_annullato.png` (selezione, clip, Annulla).
