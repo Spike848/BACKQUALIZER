@@ -125,6 +125,13 @@ namespace AuditionFx
         void timerCallback() override
         {
             if (! isShowing()) return;   // finestra chiusa/ridotta: nessun lavoro (al ritorno visibile JUCE ridisegna tutto)
+            if (! labelTipsDone)
+            {
+                // la nuvoletta di uno slider compare anche passando sulla sua etichetta
+                for (auto& [s, l] : labelFor)
+                    if (l != nullptr && l->getTooltip().isEmpty()) l->setTooltip (s->getTooltip());
+                labelTipsDone = true;
+            }
             refresh();
             repaintChanged();
         }
@@ -136,6 +143,10 @@ namespace AuditionFx
         OwnedArray<SliderParameterAttachment> attachments;
         OwnedArray<ButtonParameterAttachment> buttonAttachments;
         OwnedArray<ComboBoxParameterAttachment> comboAttachments;
+        bool labelTipsDone = false;
+        // le finestre degli effetti sono separate dalla finestra principale: serve una finestra delle nuvolette propria
+        // (compare dopo mezzo secondo fermi sopra un comando)
+        TooltipWindow tips { this, 500 };
     protected:
         std::map<Slider*, Label*> labelFor;
     };

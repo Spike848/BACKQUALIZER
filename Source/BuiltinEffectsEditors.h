@@ -380,7 +380,7 @@ namespace AuditionFx
     };
 
 //==============================================================================
-    class PitchCorrectorEditor : public EditorBase
+    class PitchCorrectorEditor : public EditorBase, public TooltipClient
     {
     public:
         explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 640, 610), p (a)
@@ -402,7 +402,10 @@ namespace AuditionFx
                                  "Valori negativi (fino a -3 ms): istantaneo con un piccolo scatto oltre la nota a ogni cambio.");
             rows[1]->setTooltip ("Sulle note tenute: negativo = correzione piu' lenta, passa il vibrato naturale (-100 = quasi tutto); positivo = ancora piu' rapida e piatta.");
             rows[2]->setTooltip ("Quanta correzione: 100% = fino alla nota, 50% = a meta' strada.");
-            rows[3]->setTooltip ("Entro questi cent dalla nota la voce non viene toccata (come Flex-Tune).");
+            rows[3]->setTooltip ("Entro questi cent dalla nota la voce non viene toccata (come Flex-Tune): 0 = corregge sempre, 20-50 = lascia le piccole sfumature naturali.");
+            rows[4]->setTooltip ("Frequenza del La di riferimento (440 Hz standard). Cambiala solo se la base e' accordata diversamente (es. 432 o 442 Hz).");
+            rows[7]->setTooltip ("Volume in uscita dall'autotune (0 dB = invariato).");
+            scaleBox->setTooltip (tipScale);
             resized();
         }
         void resized() override
@@ -516,6 +519,26 @@ namespace AuditionFx
             repaint (notesArea.expanded (2));
         }
         Rectangle<int> noteCell (int k) const { return notesArea.withWidth (32).translated (k * 34, 0); }
+
+        /** Nuvolette delle parti disegnate (etichette dei menu, tasti delle note, indicatori). */
+        String getTooltip() override
+        {
+            const auto m = getMouseXYRelative();
+            if (keyLab.contains (m))   return keyBox->getTooltip();
+            if (scaleLab.contains (m)) return tipScale;
+            if (stabLab.contains (m))  return stabBox->getTooltip();
+            if (rangeLab.contains (m)) return rangeBox->getTooltip();
+            if (notesLab.contains (m) || notesArea.expanded (2).contains (m))
+                return "Note su cui la voce puo' andare (piene = attive). Clic su un tasto per accenderlo o spegnerlo: si passa alla scala "
+                       "Personalizzata partendo dalle note attuali. Il trattino indica la nota che stai cantando.";
+            if (noteArea.withX (14).withRight (noteArea.getRight()).contains (m))
+                return "Nota che stai cantando, quanti cent e' lontana dal centro e la nota su cui viene portata.";
+            if (meter.toNearestInt().withX (14).withRight (meter.toNearestInt().getRight()).expanded (0, 4).contains (m) || info.contains (m))
+                return "Correzione applicata in questo momento, in cent (barra a destra = verso l'alto). Sotto: latenza dell'effetto.";
+            return {};
+        }
+        static constexpr const char* tipScale = "Note permesse: la voce va sempre su quella piu' vicina. Cromatica = tutte e 12. "
+                                                "Maggiore/minore e le altre usano la tonalita' scelta sopra. Personalizzata = solo le note accese nei tasti.";
     private:
         PitchCorrector& p;
         ComboBox *keyBox = nullptr, *scaleBox = nullptr, *rangeBox = nullptr, *stabBox = nullptr;
