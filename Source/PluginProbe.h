@@ -1355,6 +1355,8 @@ namespace PluginProbe
             if (d == "telefono") { steep (x, 300.0, 1); steep (x, 3400.0, 0); }
             else if (d == "zoom") { steep (x, 7000.0, 0); biq (x, 90.0, 0.707, 1); }
             else if (d == "lp4k") steep (x, 4000.0, 0);
+            else if (d == "fondo")   // fondo di rumore bianco 60 dB sotto la voce (come un file vero: niente residui a -90 dB)
+                for (auto& s : x) s += (float) (rmsAct * 0.001 * (rnd.nextFloat() * 2.0 - 1.0) * 1.732);
             else if (d == "mic") { steep (x, 250.0, 1); biq (x, 3500.0, 6.0, 2); steep (x, 9000.0, 0); biq (x, 1200.0, -5.0, 2); }
             else if (d == "rumore")
             {
@@ -1570,6 +1572,24 @@ namespace PluginProbe
                 if (String (inf.guid) == nameSub.substring (8)) own = AuditionFx::create (AuditionFx::describe (inf));
             if (own == nullptr) return "Effetto integrato non trovato\n";
             out << "Effetto integrato: " << own->getName() << "\n";
+        }
+        else if (nameSub.startsWith ("file:"))
+        {
+            // plugin caricato direttamente dal file (anche se non e' in nessuna sessione)
+            OwnedArray<PluginDescription> found;
+            for (auto* f : fm.getFormats())
+                if (f->fileMightContainThisPluginType (nameSub.substring (5)))
+                    f->findAllTypesForFile (found, nameSub.substring (5));
+            if (found.isEmpty()) return "Nessun plugin nel file\n";
+            String err;
+            own = fm.createPluginInstance (*found[0], 48000.0, 256, err);
+            if (own == nullptr) return "Plugin non caricato: " + err + "\n";
+            out << "Plugin: " << found[0]->descriptiveName << " (" << found[0]->manufacturerName << ", " << found[0]->pluginFormatName << " " << found[0]->version << ")\n";
+            if (const File st (SystemStats::getEnvironmentVariable ("BQ_STATE", "")); st.existsAsFile())
+            {
+                MemoryBlock mb; st.loadFileAsData (mb);
+                own->setStateInformation (mb.getData(), (int) mb.getSize());
+            }
         }
         else
         for (auto* tr : xml->getChildIterator())

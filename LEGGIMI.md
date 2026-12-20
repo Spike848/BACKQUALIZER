@@ -83,10 +83,11 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 ## Novita' (prossima versione)
 
 - Nuovo effetto integrato **Restauro voce**, per le voci registrate male (telefono, Zoom/Discord, audio a 8 kHz, microfono economico, eco, picchi distorti):
-  - capisce da solo quali frequenze mancano e le ricrea dalla voce stessa: bassi rigenerati dalle armoniche (solo sopra la nota fondamentale), bande dei medi sparite riempite, alti ricostruiti fino a 20 kHz;
+  - capisce da solo quali frequenze mancano e le ricrea dalla voce stessa: bassi attenuati riportati su (se la voce vera c'e' ancora sopra il rumore) e quelli spariti rigenerati dalle armoniche (solo sopra la nota fondamentale), bande dei medi sparite riempite, alti ricostruiti fino a 20 kHz;
+  - confrontato con dxRevive Pro sulle stesse voci: piu' vicino alla voce di studio originale in 11 casi su 13 (tabella nel README);
   - toglie il rumore (DeepFilterNet 3) e ricostruisce i picchi tagliati; una voce gia' pulita esce invariata;
   - algoritmi Studio, Naturale, Delicata e Solo ricostruzione; Mix generale e per bassi, medi e alti; spettro prima/dopo nella finestra.
-- Prova a scatola chiusa del restauro: `--test-plugin "sessione" "interno:bq-voice-restore" "log.txt" restauro "voce.wav"` con `BQ_DEGRADE` (telefono, zoom, lp4k, mic, codec, buco, rumore, eco, clip).
+- Prova a scatola chiusa del restauro: `--test-plugin "sessione" "interno:bq-voice-restore" "log.txt" restauro "voce.wav"` con `BQ_DEGRADE` (telefono, zoom, lp4k, mic, codec, buco, rumore, eco, clip, fondo). Al posto di `interno:...` si puo' dare `file:percorso\del\plugin.vst3` per provare nello stesso modo un plugin esterno.
 
 Novita' 1.1.0
 

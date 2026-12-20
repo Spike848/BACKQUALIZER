@@ -1,4 +1,5 @@
 #pragma once
+#include <complex>
 // Restauro voce: rende "da studio" una voce registrata male (telefono, Zoom/Discord, microfono scadente, stanza con eco,
 // audio distorto). Catena, tutta automatica:
 //   1) riparazione del clipping (picchi tagliati ricostruiti con una curva che prosegue l'onda)
@@ -91,7 +92,7 @@ namespace AuditionFx
                 if (t.size() >= 3) rvForce = t[2].getFloatValue();
                 holeTh = (float) SystemStats::getEnvironmentVariable ("BQ_HOLE_TH", "0.01").getDoubleValue();
                 holeFill = (float) SystemStats::getEnvironmentVariable ("BQ_HOLE_FILL", "0.1").getDoubleValue();
-                dbgOff = SystemStats::getEnvironmentVariable ("BQ_VRDBG", "0").getIntValue();   // 1 buchi stretti, 2 buchi, 4 bassi, 8 EQ
+                dbgOff = SystemStats::getEnvironmentVariable ("BQ_VRDBG", "0").getIntValue();   // 1 buchi stretti, 2 buchi, 4 bassi, 8 EQ, 16 recupero bassi, 32 stato in piu'
             }
             peakDecay = (float) std::exp (std::log (0.5) / (5.0 * sr));        // il livello del taglio si dimezza in 5 s
             ltAlpha = (float) (hopSec / 4.0);                                   // medie a lungo termine: circa 4 s di parlato
@@ -149,6 +150,18 @@ namespace AuditionFx
             }
             if (clipsFixed.load() > 0) s << "Picchi tagliati riparati: " << clipsFixed.load() << ". ";
             s << "Latenza " << String (getLatencySamples() * 1000.0 / jmax (1.0, uiSampleRate.load()), 1) << " ms.";
+            if (dbgOff & 32)
+            {
+                const auto& c = ch[0];
+                s << " [LR miss " << (int) c.lowsMissing << " T";
+                for (int b = 0; b < lrN; ++b) s << " " << String (c.lrT[(size_t) b], 1);
+                s << " | lv";
+                for (int a = 0; a < lrA; ++a) s << " " << String (10.0f * std::log10 (c.anLt[(size_t) a] + 1.0e-20f), 1);
+                s << " | snr";
+                for (int a = 0; a < lrN; ++a) s << " " << String (10.0f * std::log10 ((c.anLt[(size_t) a] + 1.0e-20f) / (jmin (c.anNfC[(size_t) a], c.anNfP[(size_t) a]) + 1.0e-20f)), 1);
+                s << " | lowBin " << c.lowBin << " f0 " << String (c.f0Lt, 0);
+                s << "]";
+            }
             return s;
         }
 
@@ -183,7 +196,24 @@ namespace AuditionFx
                 else      { b0 = (1.0 - cw) * 0.5 / a0; b1 = (1.0 - cw) / a0; }
                 b2 = b0; a1 = -2.0 * cw / a0; a2 = (1.0 - al) / a0;
             }
+            void setBand (double sr, double f, double q)   // passa-banda, 0 dB al centro
+            {
+                const double w = MathConstants<double>::twoPi * f / sr, al = std::sin (w) / (2.0 * q), cw = std::cos (w), a0 = 1.0 + al;
+                b0 = al / a0; b1 = 0.0; b2 = -al / a0; a1 = -2.0 * cw / a0; a2 = (1.0 - al) / a0;
+            }
+            void setPeak (double sr, double f, double q, double db)
+            {
+                const double A = std::pow (10.0, db / 40.0), w = MathConstants<double>::twoPi * f / sr, al = std::sin (w) / (2.0 * q), cw = std::cos (w);
+                const double a0 = 1.0 + al / A;
+                b0 = (1.0 + al * A) / a0; b1 = -2.0 * cw / a0; b2 = (1.0 - al * A) / a0; a1 = b1; a2 = (1.0 - al / A) / a0;
+            }
+            double magDb (double sr, double f) const
+            {
+                const std::complex<double> z = std::polar (1.0, -MathConstants<double>::twoPi * f / sr), zz = z * z;
+                return 20.0 * std::log10 (std::abs ((b0 + b1 * z + b2 * zz) / (1.0 + a1 * z + a2 * zz)) + 1.0e-30);
+            }
         };
+        static constexpr int lrA = 14, lrN = 8, lrOrd = 4;   // analisi 50 Hz..1 kHz a terzi d'ottava; recupero 50..250 Hz
 
         struct Gap { int a = 0, b = 0; bool top = false; };
 
@@ -198,7 +228,8 @@ namespace AuditionFx
             int dryW = 0;
             // STFT
             std::vector<float> psLong, inW, inD, inG, fifoW, fifoD, fifoG, fifoOut, ola, fw, fd, fg, ac, P, ps, hist, gPrev, lt, env, pref, scratch;
-            int fill = 0, histPos = 0;
+            std::vector<float> psD, ltD, nfDC, nfDP;   // lo stesso sull'originale (prima del denoiser, che "muta" le pause)
+            int fill = 0, histPos = 0, nfCnt = 0;
             int64 frames = 0, nAct = 0;
             double emax = 0.0, eAvg = 0.0;
             // rigenerazione dei bassi
@@ -220,6 +251,14 @@ namespace AuditionFx
             int numGaps = 0;
             std::array<float, numBands> lto {}, eqT {}, eqC {};
             uint32 rng = 12345u;
+            // recupero dei bassi attenuati (nel tempo, a terzi d'ottava: la STFT e' troppo larga per i bassi)
+            std::array<Biquad, lrA * lrOrd> an {};
+            std::array<double, lrA> anAcc {};
+            std::array<float, lrA> anSm {}, anLt {}, anNfC {}, anNfP {};
+            std::array<Biquad, lrN> lrEq {};
+            std::array<float, lrN> lrT {}, lrC {};
+            bool lowsMissing = false;
+            float f0Lt = 0.0f;   // fondamentale tipica della voce (media lenta in ottave delle stime sicure)
         };
 
         void prepareChan (Chan& c)
@@ -231,6 +270,9 @@ namespace AuditionFx
             for (auto* v : { &c.fw, &c.fd, &c.fg }) v->assign ((size_t) N * 2, 0.0f);
             for (auto* v : { &c.psLong, &c.P, &c.ps, &c.gPrev, &c.lt, &c.env, &c.pref, &c.scratch }) v->assign ((size_t) bins + 2, 0.0f);
             std::fill (c.gPrev.begin(), c.gPrev.end(), 1.0f);
+            for (auto* v : { &c.psD, &c.ltD }) v->assign ((size_t) bins + 2, 0.0f);
+            for (auto* v : { &c.nfDC, &c.nfDP }) v->assign ((size_t) bins + 2, 1.0e30f);
+            c.nfCnt = 0;
             c.hist.assign ((size_t) (tdFrames + 1) * (size_t) bins, 0.0f);
             c.fill = 0; c.histPos = 0; c.frames = c.nAct = 0; c.emax = 0.0; c.eAvg = 0.0;
             for (auto* q : { &c.sH1, &c.sH2, &c.sL1, &c.gH1 }) { q->z1 = q->z2 = 0.0; }
@@ -243,6 +285,10 @@ namespace AuditionFx
             c.ac.assign ((size_t) pitchLen * 2 + 8, 0.0f);
             c.pb.assign ((size_t) pitchLen, 0.0f); c.pbPos = 0; c.decN = 0; c.decAcc = 0.0f; c.f0p = c.f0n = 0; c.lowBin = 0; c.numGaps = 0;
             c.lto.fill (0.0f); c.eqT.fill (0.0f); c.eqC.fill (0.0f);
+            for (int a = 0; a < lrA * lrOrd; ++a) { c.an[(size_t) a] = {}; c.an[(size_t) a].setBand (sampleRate, bandHz[a / lrOrd], 4.32); }
+            c.anAcc.fill (0.0); c.anSm.fill (0.0f); c.anLt.fill (0.0f); c.anNfC.fill (1.0e30f); c.anNfP.fill (1.0e30f);
+            for (auto& q : c.lrEq) q = {};
+            c.lrT.fill (0.0f); c.lrC.fill (0.0f); c.lowsMissing = false; c.f0Lt = 0.0f;
         }
 
         /** Densita' spettrale (per Hz) del profilo voce, in dB relativi. */
@@ -378,7 +424,14 @@ namespace AuditionFx
                     const float dry = C.dry[(size_t) ((C.dryW - nrLat) & dryMask)];
                     ++C.dryW;
                     sw += jlimit (-selStep, selStep, (double) as.nrMix - sw);
-                    const float wet = (float) (sw * w[i] + (1.0 - sw) * dry);
+                    float wet = (float) (sw * w[i] + (1.0 - sw) * dry);
+                    for (int a = 0; a < lrA; ++a)
+                    {
+                        float v = wet;
+                        for (int o = 0; o < lrOrd; ++o) v = C.an[(size_t) (a * lrOrd + o)].process (v);
+                        C.anAcc[(size_t) a] += (double) v * v;
+                    }
+                    for (int bb = 0; bb < lrN; ++bb) wet = C.lrEq[(size_t) bb].process (wet);
                     C.fifoG[(size_t) C.fill] = lowGen (C, wet);
                     C.decAcc += wet;
                     if (++C.decN == pitchDec) { C.pb[(size_t) C.pbPos] = C.decAcc; C.pbPos = (C.pbPos + 1) % pitchLen; C.decN = 0; C.decAcc = 0.0f; }
@@ -438,6 +491,47 @@ namespace AuditionFx
             trackT60 (c, P);
             for (int k = 0; k < bins; ++k) c.psLong[(size_t) k] += 0.15f * (P[k] - c.psLong[(size_t) k]);   // circa 35 ms
             c.eAvg += 0.15 * (E - c.eAvg);
+            // fondo di rumore per bin dell'originale (minimi dello spettro smussato su ~1,5 s): serve a non scambiare il rumore per voce
+            {
+                const int kN = jmin (bins, binOf (1100.0));
+                const float a = jmax (ltAlpha, 1.0f / (float) (c.nAct + 1));
+                for (int k = 0; k < kN; ++k)
+                {
+                    const float pd = D[2 * k] * D[2 * k] + D[2 * k + 1] * D[2 * k + 1];
+                    c.psD[(size_t) k] += 0.15f * (pd - c.psD[(size_t) k]);
+                    c.nfDC[(size_t) k] = jmin (c.nfDC[(size_t) k], c.psD[(size_t) k]);
+                    if (active) c.ltD[(size_t) k] += a * (pd - c.ltD[(size_t) k]);
+                }
+            }
+            // bande basse misurate nel tempo: livello a lungo termine (parlato) e fondo di rumore (minimi su ~1,5 s)
+            for (int a = 0; a < lrA; ++a)
+            {
+                const float e = (float) (c.anAcc[(size_t) a] / H);
+                c.anAcc[(size_t) a] = 0.0;
+                c.anSm[(size_t) a] += 0.15f * (e - c.anSm[(size_t) a]);
+                c.anNfC[(size_t) a] = jmin (c.anNfC[(size_t) a], c.anSm[(size_t) a]);
+                if (active) c.anLt[(size_t) a] += jmax (ltAlpha, 1.0f / (float) (c.nAct + 1)) * (e - c.anLt[(size_t) a]);
+            }
+            if (++c.nfCnt >= (int) std::round (1.5 / hopSec))
+            {
+                c.anNfP = c.anNfC; c.anNfC = c.anSm;
+                std::copy (c.nfDC.begin(), c.nfDC.end(), c.nfDP.begin());
+                std::copy (c.psD.begin(), c.psD.end(), c.nfDC.begin());
+                c.nfCnt = 0;
+            }
+            {
+                const float amt = c.fillFade * as.fill * ((dbgOff & 16) ? 0.0f : 1.0f);
+                for (int b = 0; b < lrN; ++b)
+                {
+                    const float t = c.lrT[(size_t) b] * amt, old = c.lrC[(size_t) b];
+                    c.lrC[(size_t) b] += 0.1f * (t - old);
+                    if (std::abs (c.lrC[(size_t) b] - old) > 0.005f || (t == 0.0f && old != 0.0f && std::abs (old) < 0.01f))
+                    {
+                        if (std::abs (c.lrC[(size_t) b]) < 0.01f) c.lrC[(size_t) b] = 0.0f;
+                        c.lrEq[(size_t) b].setPeak (sampleRate, bandHz[b], lrQ, c.lrC[(size_t) b]);
+                    }
+                }
+            }
 
             // statistiche a lungo termine (solo parlato)
             if (active)
@@ -481,6 +575,9 @@ namespace AuditionFx
 
             // 2) frequenze mancanti
             const float fillAmt = c.fillFade * as.fill;
+            // 2a) dove la voce vera c'e' ancora, solo attenuata (filtri morbidi di microfoni e linee), si riporta su
+            //     lei stessa: e' l'originale, non una ricostruzione. Solo se resta ben sopra il fondo di rumore
+            //     (fatto nel tempo, prima della STFT: vedi lowRestoreUpdate)
             if (fillAmt > 0.0f && active)
             {
                 // inviluppo smussato (larghezza proporzionale alla frequenza) per "sbiancare" la sorgente copiata
@@ -553,11 +650,6 @@ namespace AuditionFx
                     double ref = 0.0; for (int k = e; k < jmin (bins, e + m); ++k) ref += P[k];
                     ref /= m;
                     const int kRef = e + m / 2;
-                    // solo sulle vocali: la banda bassa deve dominare sugli alti (le "s" non hanno fondamentale)
-                    double eLow = 0.0, eHigh = 0.0;
-                    for (int k = e; k < binOf (1000.0); ++k) eLow += P[k];
-                    for (int k = binOf (3000.0); k < binOf (8000.0); ++k) eHigh += P[k];
-                    const float voiced = (float) jlimit (0.0, 1.0, (eLow / (eHigh + 1.0e-20) - 1.0) / 4.0);
                     // fondamentale: YIN sulla voce sottocampionata a ~12 kHz (ultimi ~43 ms): la periodicita' c'e' anche
                     // quando la fondamentale e' stata tagliata (telefono)
                     float tauF = 0.0f, dmin = 1.0f;
@@ -591,6 +683,7 @@ namespace AuditionFx
                     const double best = 1.0 - dmin;
                     // mediana delle ultime stime sicure: niente salti d'ottava isolati
                     if (best > 0.5 && f0 > 0.0) { c.f0r[(size_t) c.f0p] = (float) f0; c.f0p = (c.f0p + 1) % 7; c.f0n = jmin (7, c.f0n + 1); }
+                    if (best > 0.7 && f0 > 0.0) c.f0Lt = c.f0Lt <= 0.0f ? (float) f0 : c.f0Lt * std::pow ((float) f0 / c.f0Lt, 0.01f);
                     if (c.f0n >= 3)
                     {
                         float tmp[7]; std::copy (c.f0r.begin(), c.f0r.begin() + c.f0n, tmp);
@@ -598,9 +691,8 @@ namespace AuditionFx
                         f0 = tmp[c.f0n / 2];
                     }
                     const int kf = jmax (1, (int) std::round (f0 * N / sampleRate));
-                    const float voicedH = (float) jlimit (0.0, 1.0, (best - 0.35) / 0.2);
                     if (meters) { const int hb = best > 0.6 ? jlimit (0, 15, (int) (f0 / 25.0)) : 0; f0Hist[(size_t) hb].fetch_add (1, std::memory_order_relaxed); }
-                    const int kMinGen = jmax (binOf (40.0), (int) std::floor (kf * 0.8));   // sotto la fondamentale non c'e' voce
+                    const int kMinGen = jmax (binOf (40.0), (int) std::floor (kf * kMinF));   // sotto la fondamentale non c'e' voce
                     double prevScale = -1.0;
                     for (int hiK = e; hiK > kMinGen; hiK /= 2)
                     {
@@ -617,7 +709,7 @@ namespace AuditionFx
                         double scl = std::sqrt (need / (have + 1.0e-30));
                         if (prevScale >= 0.0) scl = jmin (scl, prevScale * 4.0);   // salti di livello limitati tra ottave vicine
                         prevScale = scl;
-                        const float sf = (float) scl * jmin (voiced, voicedH) * fillAmt;
+                        const float sf = (float) scl * fillAmt;   // il livello previsto basta: niente porta sulle vocali (toglieva i bassi a meta' sillabe)
                         for (int j = loK; j < hiK; ++j) { W[2 * j] += G[2 * j] * sf; W[2 * j + 1] += G[2 * j + 1] * sf; }
                     }
                 }
@@ -730,21 +822,96 @@ namespace AuditionFx
             if (&c == &ch[0]) t60 = c.t60;
         }
 
+        // ---------------------------------------------------------------- bassi attenuati riportati su
+        // Se sotto il taglio la voce vera c'e' ancora (filtri morbidi di microfoni e linee), si alza lei stessa fino al
+        // profilo: e' l'originale, non una ricostruzione. Mai oltre il fondo di rumore, mai sotto la fondamentale.
+        void lowRestoreUpdate (Chan& c)
+        {
+            float lv[lrA], tg[lrA];
+            for (int a = 0; a < lrA; ++a)
+            {
+                lv[a] = 10.0f * std::log10 (c.anLt[(size_t) a] + 1.0e-20f);
+                tg[a] = templateDensityDb (bandHz[a]) + 10.0f * std::log10 (bandHz[a]);   // passa-banda a Q costante: potenza ~ densita' x f
+            }
+            float rs[5]; int nrs = 0;
+            for (int a = 9; a < lrA; ++a) rs[nrs++] = lv[a] - tg[a];
+            std::sort (rs, rs + nrs);
+            const float ref = rs[nrs / 2];
+            if (c.f0Lt <= 0.0f) { c.lrT.fill (0.0f); return; }   // voce non ancora capita
+            const float fMin = lrMinF * c.f0Lt;
+            float want[lrN]; float maxDef = 0.0f;
+            for (int b = 0; b < lrN; ++b)
+            {
+                want[b] = 0.0f;
+                if (bandHz[b] < fMin) continue;
+                const float deficit = ref + tg[b] - lv[b];
+                if (bandHz[b] >= lrTrig * c.f0Lt) maxDef = jmax (maxDef, deficit);   // scatta solo se manca voce sopra la fondamentale
+                const float nfl = jmin (c.anNfC[(size_t) b], c.anNfP[(size_t) b]);
+                const float snr = 10.0f * std::log10 ((c.anLt[(size_t) b] + 1.0e-20f) / (nfl + 1.0e-20f));
+                // il rapporto segnale/rumore resta quello che e' (si alza tutto insieme): basta che la voce sia ben sopra il fondo
+                want[b] = jlimit (0.0f, rgMax, deficit - 2.0f) * jlimit (0.0f, 1.0f, (snr - rgMargin) / 6.0f);
+            }
+            if (maxDef > lrOn) c.lowsMissing = true;
+            else if (maxDef < lrOn * 0.5f) c.lowsMissing = false;
+            if (! c.lowsMissing) std::fill (want, want + lrN, 0.0f);
+            // guadagni dei filtri a campana: si correggono le sovrapposizioni tra bande vicine
+            float g[lrN]; std::copy (want, want + lrN, g);
+            Biquad t;
+            for (int it = 0; it < 6; ++it)
+            {
+                float resp[lrN] {};
+                for (int j = 0; j < lrN; ++j)
+                {
+                    if (g[j] == 0.0f) continue;
+                    t.setPeak (sampleRate, bandHz[j], lrQ, g[j]);
+                    for (int b = 0; b < lrN; ++b) resp[b] += (float) t.magDb (sampleRate, bandHz[b]);
+                }
+                for (int b = 0; b < lrN; ++b) g[b] = jlimit (0.0f, rgMax + 6.0f, g[b] + 0.7f * (want[b] - resp[b]));
+            }
+            for (int b = 0; b < lrN; ++b) c.lrT[(size_t) b] = g[b];
+        }
+
         // ---------------------------------------------------------------- quali frequenze mancano
         void detectGaps (Chan& c)
         {
             auto* dev = c.pref.data();
             for (int k = 0; k < bins; ++k) dev[k] = 10.0f * std::log10 (c.lt[(size_t) k] + 1.0e-20f) - tk[(size_t) k];
+            // i bassi recuperati nel tempo non contano: il taglio si misura com'era (la ricostruzione aggiunge solo quel che manca)
+            for (int k = 1; k < 32 && k < bins; ++k)
+            {
+                float g = 0.0f;
+                if (binHz[(size_t) k] < 600.0f)
+                    for (int b = 0; b < lrN; ++b)
+                        if (c.lrC[(size_t) b] != 0.0f) g += (float) c.lrEq[(size_t) b].magDb (sampleRate, binHz[(size_t) k]);
+                dev[k] -= g;
+            }
             const int r0 = binOf (500.0), r1 = binOf (3000.0);
             auto* sc = c.scratch.data();
             int cnt = 0; for (int k = r0; k <= r1; ++k) sc[cnt++] = dev[k];
             std::nth_element (sc, sc + cnt / 2, sc + cnt);
             const float ref = sc[cnt / 2];
             const int kMin = binOf (60.0), kTop = jmin (bins - 2, binOf (jmin (20000.0, 0.47 * sampleRate)));
+            // sotto 1 kHz conta solo la voce: se il livello del parlato e' a ridosso del fondo (ronzii, ventole) e' rumore
+            // (solo se il fondo e' forte: entro 40 dB dal parlato dei medi, nell'originale prima del denoiser)
+            const int kNoise = binOf (1000.0);
+            float refD = 0.0f;
+            {
+                const int q0 = binOf (300.0), q1 = jmin (kNoise, (int) c.ltD.size() - 1);
+                int n = 0; for (int j = q0; j <= q1; ++j) sc[n++] = c.ltD[(size_t) j];
+                std::nth_element (sc, sc + n / 2, sc + n);
+                refD = sc[n / 2];
+            }
+            auto voiceBin = [&] (int j)
+            {
+                if (dev[j] - ref <= -22.0f) return false;
+                if (j >= kNoise) return true;
+                const float nfl = jmin (c.nfDC[(size_t) j], c.nfDP[(size_t) j]);
+                return nfl < refD * 1.0e-4f || c.ltD[(size_t) j] > 6.3f * nfl;   // almeno 8 dB sopra il fondo
+            };
             auto present = [&] (int k)
             {
                 int p = 0, t = 0;
-                for (int j = jmax (1, k - 2); j <= jmin (bins - 1, k + 2); ++j, ++t) p += dev[j] - ref > -22.0f ? 1 : 0;
+                for (int j = jmax (1, k - 2); j <= jmin (bins - 1, k + 2); ++j, ++t) p += voiceBin (j) ? 1 : 0;
                 return p * 2 > t;
             };
             // bassi: primo bin presente dal basso
@@ -774,6 +941,7 @@ namespace AuditionFx
                 }
                 k = e + 1;
             }
+            lowRestoreUpdate (c);
             // il buco in cima per primo (lo usa il riempimento dei buchi stretti)
             std::stable_sort (found, found + ng, [] (const Gap& x, const Gap& y) { return x.top && ! y.top; });
             c.numGaps = ng;
@@ -824,6 +992,14 @@ namespace AuditionFx
         float peakDecay = 0.99999f, ltAlpha = 0.0015f, rvTh = 0.6f, rvW = 0.3f, rvForce = 0.0f;
         int dbgOff = 0;
         float holeTh = 0.01f, holeFill = 0.1f;
+        static constexpr double lrQ = 3.0;
+        static constexpr double kMinF = 0.8;   // sotto 0,8 x la fondamentale la voce non ha armoniche: niente da generare
+        static constexpr float lrMinF = 0.4f;
+        static constexpr float lrOn = 6.0f;    // dB mancanti sopra la fondamentale perche' il recupero si attivi
+        static constexpr float lrTrig = 0.9f;  // il recupero dei residui scende di piu' (li' la voce vera c'e', anche se debole)
+        static constexpr float rgMax = 40.0f;     // dB massimi di recupero dei bassi attenuati
+        static constexpr float rgMargin = 12.0f;  // dB minimi della voce sopra il fondo di rumore per recuperarla
+
         double emaxDecay = 0.999;
     };
 }

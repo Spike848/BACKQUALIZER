@@ -103,7 +103,7 @@ Fermando il mouse su un comando compare una nuvoletta che spiega cosa fa.
 Per le voci registrate male: telefono, Zoom/Discord, audio a 8 kHz, microfono economico, stanza con eco, picchi distorti.
 Ascolta la voce per circa un secondo, capisce da sola quali frequenze mancano e le ricrea dalla voce stessa:
 
-- **bassi**: rigenerati dalle armoniche, a tempo con la voce e solo sopra la sua nota fondamentale (niente rimbombo finto sulle voci acute);
+- **bassi**: se sotto il taglio la voce vera c'è ancora (attenuata da microfono o linea) viene riportata su lei stessa, finché resta sopra il rumore; quello che manca davvero viene rigenerato dalle armoniche, a tempo con la voce e solo sopra la sua nota fondamentale (niente rimbombo finto sulle voci acute);
 - **medi**: le bande sparite (codec, microfoni con buchi) riempite con la struttura armonica delle bande vicine;
 - **alti**: ricostruiti fino a 20 kHz al livello giusto per quella voce in quel momento (anche le "s" tornano brillanti).
 
@@ -119,17 +119,30 @@ Il rumore lo toglie DeepFilterNet 3, i picchi tagliati vengono ricostruiti. Una 
 
 Sotto c'è lo spettro: area piena = voce originale, linea = voce restaurata.
 
-Misurato su 6 voci registrate in studio (dataset EARS, 48 kHz), rovinate apposta e poi restaurate.
-Il numero è la differenza media dalla voce di studio originale, in dB per banda (più basso è meglio):
+Misurato su 6 voci registrate in studio (dataset EARS, 48 kHz), rovinate apposta e poi restaurate, contro **dxRevive Pro 1.2.8**
+(Accentize, algoritmo Studio 3, Mix 100%) sulle stesse identiche voci. Il numero è la differenza media dalla voce di studio originale,
+in dB per banda e per finestra (più basso è meglio). In modalità Studio entrambi cambiano anche il timbro verso quello "da studio",
+per questo una voce già pulita non esce a 0.
 
-| Voce rovinata da | Prima | Dopo |
-|---|---|---|
-| Telefono (300-3400 Hz) | 11,1 | **7,6-8,2** |
-| Zoom (fino a 7 kHz) | timbro alti 14,7 | **3,3** |
-| Audio a 8 kHz | timbro alti 44,2 | **4,2** |
-| Banda dei medi persa (1,4-2,4 kHz) | 6,7 | **2,8** |
-| Rumore di fondo | 8,0 | **3,3** |
-| Microfono economico | 8,9 | **7,1** |
+| Voce rovinata da | Prima | dxRevive Pro | **Restauro voce** |
+|---|---|---|---|
+| Niente (voce già pulita) | 0 | 4,4 | **2,1** |
+| Telefono (300-3400 Hz), fondo di rumore realistico | 11,1 | 6,6 | **6,1** |
+| Telefono con rumore di fondo | 10,9 | 7,4 | **6,6** |
+| Zoom (fino a 7 kHz) | 2,3 | 4,6 | **3,9** |
+| Audio a 8 kHz | 2,0 | 4,9 | **2,8** |
+| Microfono economico | 8,9 | **5,0** | 5,5 |
+| Microfono economico con rumore | 10,8 | 6,1 | **5,4** |
+| Codec con buchi nello spettro | 3,8 | 6,7 | **5,4** |
+| Banda dei medi persa (1,4-2,4 kHz) | 6,7 | 6,1 | **2,8** |
+| Rumore di fondo | 8,0 | 5,4 | **3,3** |
+| Stanza con eco | 6,4 | 6,3 | **5,7** |
+| Picchi tagliati | 1,2 | 4,7 | **2,3** |
+| Rumore + eco + Zoom | 10,8 | **7,0** | 7,1 |
+
+Sul timbro degli alti la differenza è più netta: per la voce al telefono con un fondo di rumore realistico l'errore sopra 4 kHz è
+13,3 dB con dxRevive e 4,7 con Restauro voce. Senza nessun fondo di rumore (un filtro "perfetto" che lascia la voce a -90 dB)
+dxRevive riesce a riamplificare quei residui e sul telefono vince (5,5 contro 6,5): in un file vero quei residui non ci sono.
 
 </details>
 
