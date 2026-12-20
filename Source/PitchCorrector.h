@@ -21,6 +21,10 @@ namespace AuditionFx
             refA      = addFloat ("ref", "Riferimento La", 415.0f, 466.0f, 440.0f, "Hz", 1);
             range     = addChoice ("range", "Voce", { "Grave (da 55 Hz)", "Media (da 75 Hz)", "Acuta (da 120 Hz)" }, 1);
             outGain   = addFloat ("gain", "Guadagno di output", -24.0f, 24.0f, 0.0f, "dB", 1);
+            // note attive della scala "Personalizzata" (come i tasti di MetaTune): nomi assoluti, C = bit 0
+            for (int k = 0; k < 12; ++k) notes[(size_t) k] = addBool ("note" + String (k), "Nota " + noteClass (k), true);
+            dblMix    = addFloat ("dblMix", "Doubler - Mix", 0.0f, 100.0f, 0.0f, "%", 0);
+            dblWidth  = addFloat ("dblWidth", "Doubler - Ampiezza", 0.0f, 100.0f, 70.0f, "%", 0);
             latency.watch (range);
         }
 
@@ -28,7 +32,8 @@ namespace AuditionFx
         static StringArray scaleNames()
         {
             return { "Cromatica", "Maggiore (major)", "Minore naturale (minor)", "Minore armonica", "Maggiore armonica", "Minore melodica",
-                     "Pentatonica maggiore", "Pentatonica minore", "Blues", "Dorica", "Frigia", "Lidia", "Misolidia", "Locria" };
+                     "Pentatonica maggiore", "Pentatonica minore", "Blues", "Dorica", "Frigia", "Lidia", "Misolidia", "Locria",
+                     "Personalizzata (note attive)" };
         }
         /** Note della scala (bit 0 = tonica). */
         static int scaleMask (int s)
@@ -39,6 +44,23 @@ namespace AuditionFx
                 { 0, 1, 3, 5, 7, 8, 10 }, { 0, 2, 4, 6, 7, 9, 11 }, { 0, 2, 4, 5, 7, 9, 10 }, { 0, 1, 3, 5, 6, 8, 10 } } };
             int m = 0;
             for (int k : steps[(size_t) jlimit (0, 13, s)]) m |= 1 << k;
+            return m;
+        }
+        static constexpr int customScale = 14;
+        static String noteClass (int k) { static const char* n[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }; return n[((k % 12) + 12) % 12]; }
+        /** Note permesse come classi assolute (bit 0 = C), dalla scala o dai tasti della scala personalizzata. */
+        int activeNotes() const
+        {
+            const int s = scale->getIndex();
+            if (s == customScale)
+            {
+                int m = 0;
+                for (int k = 0; k < 12; ++k) if (notes[(size_t) k]->get()) m |= 1 << k;
+                return m;
+            }
+            const int rel = scaleMask (s), root = key->getIndex();
+            int m = 0;
+            for (int k = 0; k < 12; ++k) if ((rel >> k) & 1) m |= 1 << ((k + root) % 12);
             return m;
         }
         static String noteName (double midi)
@@ -57,9 +79,10 @@ namespace AuditionFx
             return (int) std::ceil (0.6 * tMax + maxDrift * fadeMaxFor (sampleRate) + 6.0);
         }
         static double fadeMaxFor (double sr) { return 0.006 * sr; }
-        /** Correzione massima (semitoni): basta per ogni scala (salto massimo 3 semitoni = 1,5 per parte) piu' lo scatto. */
-        static constexpr double maxSemis = 2.5;
-        /** Quanto si muove la testina in una giunta, per campione, alla correzione massima (2^(2,5/12) - 1). */
+        /** Correzione massima (semitoni): un'ottava, piu' di quanto possa servire con qualsiasi scala o nota attiva. */
+        static constexpr double maxSemis = 12.0;
+        /** Margine del centro per le correzioni comuni (fino a 2,5 semitoni, 2^(2,5/12) - 1); quelle piu' ampie
+            anticipano le giunte (vedi maybeSplice), cosi' la latenza resta bassa per tutti. */
         static constexpr double maxDrift = 0.156;
         /** Periodo massimo (campioni) che il centro attuale permette: deriva dal centro in uso, non dal parametro. */
         double tMaxForCentre() const { return jmax (32.0, ((double) centre - maxDrift * fadeMaxFor (sampleRate) - 6.0) / 0.6); }
@@ -74,6 +97,9 @@ namespace AuditionFx
             for (auto& b : buf) b.assign ((size_t) size, 0.0f);
             mono.assign ((size_t) size, 0.0f);
             lpRing.assign ((size_t) size, 0.0f);
+            dbl.assign ((size_t) size, 0.0f); dw = 0; dTone[0] = dTone[1] = 0.0f;
+            lfo[0] = 0.0; lfo[1] = 2.1;
+            lfoInc[0] = MathConstants<double>::twoPi * 0.61 / sr; lfoInc[1] = MathConstants<double>::twoPi * 0.47 / sr;
             w = 0;
 
             dec = jmax (1, (int) std::floor (sr / 8000.0));
@@ -111,6 +137,7 @@ namespace AuditionFx
             if (c0 != centre) { centre = c0; if (fadePos < 0) startFade (dA, (double) centre, 0.005 * sampleRate); }
             ScopedNoDenormals noDenormals;
             const float outTarget = (float) fromDb (outGain->get());
+            const float dMix = dblMix->get() * 0.01f, dWid = dblWidth->get() * 0.01f;
 
             for (int i = 0; i < n; ++i)
             {
@@ -150,6 +177,7 @@ namespace AuditionFx
                     y[c] = v * gainNow;
                 }
                 if (np == 1) y[1] = y[0];
+                if (dMix > 0.0f) doubler (y, np, dMix, dWid);
                 // mai piu' vicino di 3 campioni alla scrittura (la lettura cubica guarda 2 campioni avanti)
                 dA = jmax (3.0, dA + 1.0 - r);
                 if (fadePos >= 0)
@@ -162,13 +190,43 @@ namespace AuditionFx
             for (int c = 2; c < b.getNumChannels(); ++c) b.clear (c, 0, n);
         }
 
+        /** Doubler: due copie della voce corretta, ritardate di 15 e 23 ms con un ritardo che oscilla piano (circa
+            +-10 cent, come due riprese cantate), aperte a sinistra e destra secondo l'ampiezza. Nessuna latenza in piu'. */
+        void doubler (float* y, int np, float mix, float width)
+        {
+            const float m = np == 1 ? y[0] : 0.5f * (y[0] + y[1]);
+            const int wi = (int) (dw & mask);
+            dbl[(size_t) wi] = m; ++dw;
+            float v[2];
+            for (int k = 0; k < 2; ++k)
+            {
+                lfo[k] += lfoInc[k]; if (lfo[k] > MathConstants<double>::twoPi) lfo[k] -= MathConstants<double>::twoPi;
+                const double d = (k == 0 ? 0.015 : 0.023) * sampleRate + 0.0016 * sampleRate * std::sin (lfo[k]);
+                const double pos = (double) (dw - 1) - d;
+                const int64 i0 = (int64) std::floor (pos);
+                const float f = (float) (pos - (double) i0);
+                const float a = dbl[(size_t) (i0 & mask)], b = dbl[(size_t) ((i0 + 1) & mask)];
+                float s = a + (b - a) * f;
+                // timbro leggermente diverso per ogni copia
+                dTone[k] += (k == 0 ? 0.55f : 0.35f) * (s - dTone[k]);
+                v[k] = dTone[k];
+            }
+            const float dry = 1.0f - 0.35f * mix, wet = 0.7f * mix;
+            if (np == 1) { y[0] = y[0] * dry + wet * 0.5f * (v[0] + v[1]); return; }
+            const float pl = 0.5f + 0.5f * width, pr = 0.5f - 0.5f * width;   // copia 0 a sinistra, copia 1 a destra
+            const float l = v[0] * pl + v[1] * pr, rr = v[0] * pr + v[1] * pl;
+            y[0] = y[0] * dry + wet * l;
+            y[1] = y[1] * dry + wet * rr;
+        }
+
         bool readAudition (const XmlElement&) override { return false; }
         void writeAudition (XmlElement&) override {}
         AudioProcessorEditor* createEditor() override;
 
         AudioParameterChoice *key = nullptr, *scale = nullptr, *range = nullptr, *stabilizer = nullptr;
         AudioParameterFloat *speed = nullptr, *sustain = nullptr, *tolerance = nullptr,
-                            *amount = nullptr, *refA = nullptr, *outGain = nullptr;
+                            *amount = nullptr, *refA = nullptr, *outGain = nullptr, *dblMix = nullptr, *dblWidth = nullptr;
+        std::array<AudioParameterBool*, 12> notes {};
 
         // per i test: intonazione rilevata (Hz, 0 = nessuna) e correzione attuale (semitoni)
         double detectedHz() const { return voiced && period > 0.0 ? sampleRate / period : 0.0; }
@@ -219,6 +277,7 @@ namespace AuditionFx
         int curTarget = -1, pendingTarget = -1;
         double hist[2] {}; int histN = 0; int jumpCount = 0; double rawPrev = 0.0;
         float gainNow = 1.0f;
+        std::vector<float> dbl; int64 dw = 0; double lfo[2] {}, lfoInc[2] {}; float dTone[2] {};
 
         /** Campione di "d" campioni fa (d = 0: quello appena scritto; w e' gia' avanzato). */
         inline float read (int c, double d) const
@@ -248,8 +307,10 @@ namespace AuditionFx
             {
                 const double T = period;
                 // centro cambiato (gamma della voce): un solo passaggio sfumato, niente giunte in serie
-                if (std::abs (dA - c) > 1.5 * T) { startFade (dA, c, fadeMaxFor (sampleRate)); return; }
-                if (dA < c - 0.5 * T) { splice (+1, T); return; }
+                if (std::abs (dA - c) > 1.5 * T + upShift (T)) { startFade (dA, c, fadeMaxFor (sampleRate)); return; }
+                // correzioni ampie verso l'alto: la testina scende in fretta, la giunta parte prima cosi' durante la
+                // sfumatura resta sempre lontana dalla scrittura
+                if (dA < jmax (c - 0.5 * T, 4.0 + upShift (T))) { splice (+1, T); return; }
                 if (dA > c + 0.5 * T) { splice (-1, T); return; }
             }
             else if (std::abs (dA - c) > 2.0 && unvoicedTime >= 0.03)
@@ -259,8 +320,18 @@ namespace AuditionFx
                 return;
             }
             // sicurezza: mai troppo vicino alla scrittura ne' oltre il tratto previsto
-            if (dA < 4.0 || dA > c + 1.2 * tMax) startFade (dA, c, 0.003 * sampleRate);
+            if (dA < 4.0 || dA > c + 1.2 * tMax + upShift (tMax)) startFade (dA, c, 0.003 * sampleRate);
         }
+
+        /** Durata desiderata di una giunta: un periodo (1,5-6 ms), piu' corta solo per spostamenti molto ampi verso l'alto. */
+        double fadeFor (double T) const
+        {
+            double len = jlimit (0.0015 * sampleRate, fadeMaxFor (sampleRate), T);
+            if (rTarget > 1.0) len = jmin (len, jmax (0.0015 * sampleRate, 0.9 * T / (rTarget - 1.0)));
+            return len;
+        }
+        /** Di quanto scende la testina durante una giunta (0 per spostamenti verso il basso). */
+        double upShift (double T) const { return jmax (0.0, jmax (r, rTarget) - 1.0) * fadeFor (T); }
 
         void splice (int dir, double T)
         {
@@ -268,7 +339,7 @@ namespace AuditionFx
             int lMin = (int) std::floor (0.9 * T), lMax = (int) std::ceil (1.1 * T);
             // limiti: la nuova testina resta tra 4 campioni e il tratto previsto
             if (dir < 0) lMax = jmin (lMax, (int) std::floor (dA - 4.0));
-            else         lMax = jmin (lMax, (int) std::floor (c + 1.2 * tMaxForCentre() - dA));
+            else         lMax = jmin (lMax, (int) std::floor (c + 1.2 * tMaxForCentre() + upShift (T) - dA));
             lMin = jmax (2, jmin (lMin, lMax));
             if (lMax < 2) { startFade (dA, c, 0.003 * sampleRate); return; }
 
@@ -309,7 +380,7 @@ namespace AuditionFx
             }
             const double L = (double) best + frac;
             // durata della giunta: un periodo (1,5-6 ms), mai tanto da portare una testina a meno di 4 campioni
-            double len = jlimit (0.0015 * sampleRate, fadeMaxFor (sampleRate), T);
+            double len = fadeFor (T);
             if (r > 1.0) len = jmin (len, (jmin (dA, dA + dir * L) - 4.0) / (r - 1.0));
             // nessun punto davvero simile (es. periodo sbagliato): giunta piu' lunga, si sente meno
             if (bestS < 0.4) len = jmax (len, fadeMaxFor (sampleRate));
@@ -443,8 +514,9 @@ namespace AuditionFx
         void control (double f, double dt)
         {
             const double note = 69.0 + 12.0 * std::log2 (f / (double) refA->get());
-            const int maskS = scaleMask (scale->getIndex()), root = key->getIndex();
-            auto allowed = [&] (int nt) { return ((maskS >> (((nt - root) % 12 + 12) % 12)) & 1) != 0; };
+            const int act = activeNotes();
+            if (act == 0) { noVoice (dt); meterA = (float) note; meterC = -1.0f; return; }   // nessuna nota attiva: nessuna correzione
+            auto allowed = [&] (int nt) { return ((act >> ((nt % 12 + 12) % 12)) & 1) != 0; };
             // nota della scala piu' vicina (il cambio cade a meta' strada tra due note, come nei tuner commerciali)
             int cand = (int) std::round (note);
             for (int d = 0; d <= 6; ++d)

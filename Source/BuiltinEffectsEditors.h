@@ -383,7 +383,7 @@ namespace AuditionFx
     class PitchCorrectorEditor : public EditorBase
     {
     public:
-        explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 640, 500), p (a)
+        explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 640, 610), p (a)
         {
             keyBox = &combo (*a.key);
             scaleBox = &combo (*a.scale);
@@ -394,7 +394,10 @@ namespace AuditionFx
             stabBox->setTooltip ("Una nota nuova viene presa solo se la voce ci resta per un po': niente salti quando la voce oscilla tra due note.");
             rows = { &knob (*a.speed, "Retune speed:", false), &knob (*a.sustain, "Sustain:", false), &knob (*a.amount, "Amount:", false),
                      &knob (*a.tolerance, "Tolleranza (flex):", false), &knob (*a.refA, "Riferimento La:", false),
+                     &knob (*a.dblMix, "Doubler - Mix:", false), &knob (*a.dblWidth, "Doubler - Ampiezza:", false),
                      &knob (*a.outGain, "Guadagno di output:", false) };
+            rows[5]->setTooltip ("Aggiunge due copie della voce corretta, leggermente sfasate e stonate come due riprese cantate (0% = spento).");
+            rows[6]->setTooltip ("Quanto le due copie del doubler sono aperte a sinistra e a destra (solo tracce stereo).");
             rows[0]->setTooltip ("Quanto in fretta la voce va sulla nota (costante di tempo). 0 = istantaneo (effetto robotico), 10-50 ms = naturale ma intonato, oltre = leggero.\n"
                                  "Valori negativi (fino a -3 ms): istantaneo con un piccolo scatto oltre la nota a ogni cambio.");
             rows[1]->setTooltip ("Sulle note tenute: negativo = correzione piu' lenta, passa il vibrato naturale (-100 = quasi tutto); positivo = ancora piu' rapida e piatta.");
@@ -410,7 +413,12 @@ namespace AuditionFx
             {
                 auto x = r.removeFromTop (34); lab = x.removeFromLeft (150); c->setBounds (x.reduced (6, 4).withWidth (300));
             };
-            comboRow (keyBox, keyLab); comboRow (scaleBox, scaleLab); comboRow (stabBox, stabLab); comboRow (rangeBox, rangeLab);
+            comboRow (keyBox, keyLab); comboRow (scaleBox, scaleLab);
+            {
+                auto x = r.removeFromTop (34); notesLab = x.removeFromLeft (150);
+                notesArea = x.reduced (6, 4).withWidth (12 * 34);
+            }
+            comboRow (stabBox, stabLab); comboRow (rangeBox, rangeLab);
             for (auto* s : rows) placeRow (*s, r.removeFromTop (36));
             r.removeFromTop (6);
             noteArea = r.removeFromTop (30).withTrimmedLeft (156);
@@ -424,6 +432,23 @@ namespace AuditionFx
             g.drawText ("Tonalita':", keyLab, Justification::centredRight);
             g.drawText ("Scala:", scaleLab, Justification::centredRight);
             g.drawText ("Note stabilizer:", stabLab, Justification::centredRight);
+            g.drawText ("Note attive:", notesLab, Justification::centredRight);
+            // tasti delle note: pieni = attive (dalla scala scelta o personalizzate), nota rilevata sottolineata
+            const int act = p.activeNotes();
+            const int heard = p.meterA.load() >= 0.0f ? ((int) std::round (p.meterA.load()) % 12 + 12) % 12 : -1;
+            for (int k = 0; k < 12; ++k)
+            {
+                const auto cell = noteCell (k).toFloat();
+                const bool on = ((act >> k) & 1) != 0;
+                g.setColour (on ? Palette::text : Colour (0xff050304)); g.fillRect (cell);
+                g.setColour (Palette::outline.brighter (0.4f)); g.drawRect (cell, 1.0f);
+                g.setColour (on ? Palette::panel : Palette::textDim);
+                g.setFont (FontOptions (12.0f, Font::bold));
+                g.drawText (PitchCorrector::noteClass (k), cell.toNearestInt(), Justification::centred);
+                if (k == heard) { g.setColour (on ? Palette::panel : Palette::text); g.fillRect (cell.reduced (5.0f, 0.0f).removeFromBottom (3.0f).translated (0.0f, -2.0f)); }
+            }
+            g.setColour (Palette::text);
+            g.setFont (FontOptions (13.0f));
             g.drawText ("Voce:", rangeLab, Justification::centredRight);
 
             g.setColour (Palette::text);
@@ -436,7 +461,8 @@ namespace AuditionFx
             if (note >= 0.0f)
             {
                 const float dev = (note - std::round (note)) * 100.0f;
-                s = PitchCorrector::noteName (note) + (dev >= 0 ? " +" : " ") + String (roundToInt (dev)) + " cent  ->  " + PitchCorrector::noteName (target);
+                s = PitchCorrector::noteName (note) + (dev >= 0 ? " +" : " ") + String (roundToInt (dev)) + " cent"
+                    + (target >= 0.0f ? "  ->  " + PitchCorrector::noteName (target) : String ("  (nessuna nota attiva)"));
             }
             g.drawText (s, noteArea, Justification::centredLeft);
             // correzione applicata: -100 ... +100 cent
@@ -461,12 +487,41 @@ namespace AuditionFx
                 lastA = a; lastC = c; lastT = t; lastLat = l;
                 repaint (noteArea.getUnion (info).getUnion (meter.toNearestInt().expanded (2)));
             }
+            const int act = p.activeNotes();
+            const int heard = p.meterA.load() >= 0.0f ? ((int) std::round (p.meterA.load()) % 12 + 12) % 12 : -1;
+            if (act != lastAct || heard != lastHeard) { lastAct = act; lastHeard = heard; repaint (notesArea.expanded (2)); }
         }
+        void mouseDown (const MouseEvent& e) override
+        {
+            for (int k = 0; k < 12; ++k)
+                if (noteCell (k).contains (e.getPosition())) { toggleNote (k); return; }
+        }
+        /** Un clic su una nota: si passa alla scala personalizzata (partendo dalle note della scala attuale) e la nota cambia. */
+        void toggleNote (int k)
+        {
+            auto setBool = [] (AudioParameterBool& b, bool v)
+            {
+                if (b.get() == v) return;
+                b.beginChangeGesture(); b.setValueNotifyingHost (v ? 1.0f : 0.0f); b.endChangeGesture();
+            };
+            if (p.scale->getIndex() != PitchCorrector::customScale)
+            {
+                const int act = p.activeNotes();
+                for (int j = 0; j < 12; ++j) setBool (*p.notes[(size_t) j], ((act >> j) & 1) != 0);
+                p.scale->beginChangeGesture();
+                p.scale->setValueNotifyingHost (p.scale->convertTo0to1 ((float) PitchCorrector::customScale));
+                p.scale->endChangeGesture();
+            }
+            setBool (*p.notes[(size_t) k], ! p.notes[(size_t) k]->get());
+            repaint (notesArea.expanded (2));
+        }
+        Rectangle<int> noteCell (int k) const { return notesArea.withWidth (32).translated (k * 34, 0); }
     private:
         PitchCorrector& p;
         ComboBox *keyBox = nullptr, *scaleBox = nullptr, *rangeBox = nullptr, *stabBox = nullptr;
         std::vector<Slider*> rows;
-        Rectangle<int> keyLab, scaleLab, rangeLab, stabLab, noteArea, info;
+        Rectangle<int> keyLab, scaleLab, rangeLab, stabLab, noteArea, info, notesLab, notesArea;
+        int lastAct = -1, lastHeard = -2;
         Rectangle<float> meter;
         float lastA = std::numeric_limits<float>::quiet_NaN(), lastC = lastA, lastT = lastA;
         int lastLat = -1;

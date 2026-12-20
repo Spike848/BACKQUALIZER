@@ -614,10 +614,13 @@ namespace DspSelfTest
         for (auto& i : AuditionFx::infos()) if (i.kind == AuditionFx::Kind::pitchCorrector) inf = &i;
         if (inf == nullptr) return "Autotune non trovato\n";
         // frequenza in uscita dai passaggi per lo zero (fondamentale dominante: armoniche 1/k^2)
-        auto run = [&] (double sr, double inHz, int keyIdx, int scaleIdx, double speedMs, bool stereoDiff, double& outHz, bool& finite, double& cpuPct)
+        auto run = [&] (double sr, double inHz, int keyIdx, int scaleIdx, double speedMs, bool stereoDiff, double& outHz, bool& finite, double& cpuPct,
+                        int noteMask = -1)
         {
             auto fx = AuditionFx::create (AuditionFx::describe (*inf));
             setParam (*fx, "key", (float) keyIdx); setParam (*fx, "scale", (float) scaleIdx); setParam (*fx, "speed", (float) speedMs);
+            if (noteMask >= 0)
+                for (int k = 0; k < 12; ++k) setParam (*fx, "note" + String (k), (float) ((noteMask >> k) & 1));
             fx->setRateAndBufferSizeDetails (sr, 256);
             fx->prepareToPlay (sr, 256);
             AudioBuffer<float> b (2, 256);
@@ -665,6 +668,20 @@ namespace DspSelfTest
                 log << "Autotune a " << String (sr, 0) << " Hz, " << c.what << ": uscita " << String (off, 1) << " cent dalla nota attesa"
                     << (std::abs (off) <= 3.0 ? "" : "  <-- FUORI") << (fin ? "" : "  VALORI NON VALIDI") << ", CPU " << String (cpu, 2) << " %\n";
             }
+        // correzioni ampie (scala personalizzata con la sola nota C): fino a 5 semitoni in su e in giu', anche voce grave
+        {
+            struct Big { double inMidi, expectMidi; const char* what; };
+            const Big big[] = { { 55.0, 60, "G3 -> C4 (+5 semitoni)" }, { 53.0, 48, "F3 -> C3 (-5 semitoni)" },
+                                { 43.0, 48, "G2 -> C3 (+5 semitoni, voce grave)" }, { 64.0, 60, "E4 -> C4 (-4 semitoni)" } };
+            for (auto& c : big)
+            {
+                double hz = 0, cpu = 0; bool fin = true;
+                run (48000.0, 440.0 * std::pow (2.0, (c.inMidi - 69.0) / 12.0), 0, AuditionFx::PitchCorrector::customScale, 0.0, false, hz, fin, cpu, 1);
+                const double off = centsOff (hz, c.expectMidi);
+                log << "Autotune, solo la nota C attiva, " << c.what << ": uscita " << String (off, 1) << " cent dalla nota attesa"
+                    << (std::abs (off) <= 3.0 ? "" : "  <-- FUORI") << (fin ? "" : "  VALORI NON VALIDI") << "\n";
+            }
+        }
         // ritardo reale = dichiarato (rumore: niente voce, passa invariato) e stereo
         {
             auto fx = AuditionFx::create (AuditionFx::describe (*inf));
