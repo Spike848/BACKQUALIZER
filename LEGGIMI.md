@@ -80,7 +80,15 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - Il cavo virtuale VB-Audio compare tra le uscite anche quando la scheda principale usa ASIO: scegli "CABLE Input -> CABLE Output" e l'audio arriva su CABLE Output (da usare come microfono in Discord, OBS...).
 - Tutti i dispositivi di Windows sono disponibili come ingressi/uscite aggiuntivi; se un driver rifiuta il dispositivo viene provato il successivo (prima la modalita' a bassa latenza).
 
-## Novita' 1.1.0
+## Novita' (prossima versione)
+
+- Nuovo effetto integrato **Restauro voce**, per le voci registrate male (telefono, Zoom/Discord, audio a 8 kHz, microfono economico, eco, picchi distorti):
+  - capisce da solo quali frequenze mancano e le ricrea dalla voce stessa: bassi rigenerati dalle armoniche (solo sopra la nota fondamentale), bande dei medi sparite riempite, alti ricostruiti fino a 20 kHz;
+  - toglie il rumore (DeepFilterNet 3) e ricostruisce i picchi tagliati; una voce gia' pulita esce invariata;
+  - algoritmi Studio, Naturale, Delicata e Solo ricostruzione; Mix generale e per bassi, medi e alti; spettro prima/dopo nella finestra.
+- Prova a scatola chiusa del restauro: `--test-plugin "sessione" "interno:bq-voice-restore" "log.txt" restauro "voce.wav"` con `BQ_DEGRADE` (telefono, zoom, lp4k, mic, codec, buco, rumore, eco, clip).
+
+Novita' 1.1.0
 
 - Grafica piu' moderna e leggibile (carattere Segoe UI, contrasti piu' alti, anello giallo sul controllo selezionato da tastiera, nomi leggibili dai lettori di schermo).
 - Equalizer APO si trova ora in Preset... -> Equalizer APO.

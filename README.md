@@ -8,7 +8,7 @@
   <a href="https://github.com/Spike848/BACKQUALIZER/releases/latest"><img src="https://img.shields.io/github/v/release/Spike848/BACKQUALIZER?style=flat-square&color=ff4d1a&label=versione" alt="versione"></a>
   <a href="#inizia"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-e8151b?style=flat-square" alt="Windows 10 / 11"></a>
   <img src="https://img.shields.io/badge/plugin-VST2%20%7C%20VST3-ffc21f?style=flat-square" alt="VST2 e VST3">
-  <img src="https://img.shields.io/badge/effetti%20integrati-12-ffffff?style=flat-square" alt="12 effetti integrati">
+  <img src="https://img.shields.io/badge/effetti%20integrati-13-ffffff?style=flat-square" alt="13 effetti integrati">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licenza-AGPLv3-555555?style=flat-square" alt="licenza AGPLv3"></a>
 </p>
 
@@ -72,6 +72,7 @@ Fermando il mouse su un comando compare una nuvoletta che spiega cosa fa.
 
 | | Effetto | A cosa serve | Latenza |
 |---|---|---|---|
+| ✨ | **Restauro voce** | Voce da telefono, Zoom o microfono scadente → voce da studio: toglie rumore ed eco, ricostruisce bassi, medi e alti mancanti | 63 ms |
 | 🎤 | **Correzione intonazione (autotune)** | Porta la voce sulla nota giusta, dal naturale al robotico | 6-12 ms |
 | 🧹 | **Riduzione rumore** | Via ventole, fruscio e tastiera: DeepFilterNet 3, RNNoise o spettrale | 20-40 ms |
 | 🐍 | **De-esser** | Doma le "s" troppo taglienti, a qualsiasi volume | 2 ms |
@@ -95,6 +96,42 @@ Fermando il mouse su un comando compare una nuvoletta che spiega cosa fa.
 </p>
 
 ### Tutti i comandi, effetto per effetto
+
+<details>
+<summary><b>Restauro voce</b></summary>
+
+Per le voci registrate male: telefono, Zoom/Discord, audio a 8 kHz, microfono economico, stanza con eco, picchi distorti.
+Ascolta la voce per circa un secondo, capisce da sola quali frequenze mancano e le ricrea dalla voce stessa:
+
+- **bassi**: rigenerati dalle armoniche, a tempo con la voce e solo sopra la sua nota fondamentale (niente rimbombo finto sulle voci acute);
+- **medi**: le bande sparite (codec, microfoni con buchi) riempite con la struttura armonica delle bande vicine;
+- **alti**: ricostruiti fino a 20 kHz al livello giusto per quella voce in quel momento (anche le "s" tornano brillanti).
+
+Il rumore lo toglie DeepFilterNet 3, i picchi tagliati vengono ricostruiti. Una voce già pulita esce invariata.
+
+| Comando | Cosa fa |
+|---|---|
+| Algoritmo | **Studio**: pulizia completa e timbro da voce registrata in studio. **Naturale**: pulizia e ricostruzione, timbro originale. **Delicata**: pulizia leggera, resta un po' di ambiente. **Solo ricostruzione**: niente pulizia, solo frequenze mancanti e timbro. |
+| Mix | Quanto restauro: 0% = originale, 100% = tutto restaurato. |
+| Mix bassi / medi / alti | Quanto restauro in ogni fascia, in proporzione al Mix (es. alti ricostruiti ma medi originali). |
+| Incrocio bassi/medi, medi/alti | Dove finiscono le tre fasce dei Mix per banda. |
+| Guadagno di input / output | Volume prima e dopo il restauro. |
+
+Sotto c'è lo spettro: area piena = voce originale, linea = voce restaurata.
+
+Misurato su 6 voci registrate in studio (dataset EARS, 48 kHz), rovinate apposta e poi restaurate.
+Il numero è la differenza media dalla voce di studio originale, in dB per banda (più basso è meglio):
+
+| Voce rovinata da | Prima | Dopo |
+|---|---|---|
+| Telefono (300-3400 Hz) | 11,1 | **7,6-8,2** |
+| Zoom (fino a 7 kHz) | timbro alti 14,7 | **3,3** |
+| Audio a 8 kHz | timbro alti 44,2 | **4,2** |
+| Banda dei medi persa (1,4-2,4 kHz) | 6,7 | **2,8** |
+| Rumore di fondo | 8,0 | **3,3** |
+| Microfono economico | 8,9 | **7,1** |
+
+</details>
 
 <details>
 <summary><b>Correzione intonazione (autotune)</b></summary>
@@ -233,7 +270,7 @@ Ricostruzioni compatibili con gli effetti di Adobe Audition: importando un `.ses
 | Plugin VST3 | no | **sì** |
 | Più tracce, ognuna con i suoi effetti | no | **sì** |
 | Ingresso e uscita scelti per ogni traccia | no | **sì** |
-| Effetti integrati (autotune, de-esser, riduzione rumore...) | no | **sì, 12** |
+| Effetti integrati (autotune, restauro voce, de-esser, riduzione rumore...) | no | **sì, 13** |
 | Preset di Equalizer APO (.txt) | sì | **sì, importabili** |
 | Sessioni di Adobe Audition (.sesx) | no | **sì, con le impostazioni** |
 | Si installa nel driver di Windows | sì | **no**: è una normale app |

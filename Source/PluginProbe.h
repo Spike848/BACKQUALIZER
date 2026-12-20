@@ -1246,6 +1246,311 @@ namespace PluginProbe
         return out;
     }
 
+    /** Restauro voce: voce pulita -> degradata (BQ_DEGRADE) -> plugin; misura quanto l'uscita torna simile alla pulita.
+        BQ_DEGRADE: elenco separato da virgole tra telefono, zoom, lp4k, eco, rumore, clip, codec, mic. Scrive c.f32 (pulita),
+        x.f32 (degradata) e y.f32 (uscita allineata) in BQ_OUTDIR. */
+    struct RestoreMetrics { double lo = 0, mid = 0, hi = 0, all = 0, ltLo = 0, ltMid = 0, ltHi = 0; String bands; };
+
+    inline RestoreMetrics restoreMetrics (const Vec& ref, const Vec& sig, double sr)
+    {
+        const int order = 11, N = 1 << order, hop = N / 4;
+        dsp::FFT fft (order);
+        std::vector<float> a ((size_t) N * 2), b ((size_t) N * 2), w ((size_t) N);
+        for (int i = 0; i < N; ++i) w[(size_t) i] = (float) (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / N));
+        std::vector<double> cen;
+        for (double f = 63.0; f <= 16001.0; f *= std::pow (2.0, 1.0 / 3.0)) cen.push_back (f);
+        const int nb = (int) cen.size();
+        std::vector<std::vector<double>> fr, fs;
+        std::vector<double> en;
+        const size_t len = jmin (ref.size(), sig.size());
+        for (size_t s = 0; s + (size_t) N <= len; s += (size_t) hop)
+        {
+            for (int i = 0; i < N; ++i) { a[(size_t) i] = ref[s + (size_t) i] * w[(size_t) i]; b[(size_t) i] = sig[s + (size_t) i] * w[(size_t) i]; }
+            std::fill (a.begin() + N, a.end(), 0.0f); std::fill (b.begin() + N, b.end(), 0.0f);
+            fft.performRealOnlyForwardTransform (a.data(), true);
+            fft.performRealOnlyForwardTransform (b.data(), true);
+            std::vector<double> ra ((size_t) nb), rb ((size_t) nb);
+            double e = 0;
+            for (int k = 0; k <= N / 2; ++k) e += (double) a[(size_t) (2 * k)] * a[(size_t) (2 * k)] + (double) a[(size_t) (2 * k + 1)] * a[(size_t) (2 * k + 1)];
+            for (int j = 0; j < nb; ++j)
+            {
+                const int k0 = jmax (1, (int) std::floor (cen[(size_t) j] * std::pow (2.0, -1.0 / 6.0) * N / sr));
+                const int k1 = jmax (k0 + 1, (int) std::ceil (cen[(size_t) j] * std::pow (2.0, 1.0 / 6.0) * N / sr));
+                double pa = 0, pb = 0;
+                for (int k = k0; k < k1; ++k)
+                {
+                    pa += (double) a[(size_t) (2 * k)] * a[(size_t) (2 * k)] + (double) a[(size_t) (2 * k + 1)] * a[(size_t) (2 * k + 1)];
+                    pb += (double) b[(size_t) (2 * k)] * b[(size_t) (2 * k)] + (double) b[(size_t) (2 * k + 1)] * b[(size_t) (2 * k + 1)];
+                }
+                ra[(size_t) j] = pa / (k1 - k0); rb[(size_t) j] = pb / (k1 - k0);
+            }
+            fr.push_back (ra); fs.push_back (rb); en.push_back (e);
+        }
+        RestoreMetrics m;
+        if (fr.empty()) return m;
+        const double emax = *std::max_element (en.begin(), en.end());
+        // guadagno globale: allineato sui medi (300-3400 Hz) a lungo termine
+        std::vector<double> lta ((size_t) nb, 0.0), ltb ((size_t) nb, 0.0);
+        int na = 0;
+        for (size_t f = 0; f < fr.size(); ++f)
+            if (en[f] > emax * 1.0e-4) { ++na; for (int j = 0; j < nb; ++j) { lta[(size_t) j] += fr[f][(size_t) j]; ltb[(size_t) j] += fs[f][(size_t) j]; } }
+        double off = 0; int no = 0;
+        for (int j = 0; j < nb; ++j) if (cen[(size_t) j] >= 300 && cen[(size_t) j] <= 3400) { off += 10 * std::log10 ((lta[(size_t) j] + 1e-30) / (ltb[(size_t) j] + 1e-30)); ++no; }
+        off /= jmax (1, no);
+        double s[3] {}; int c[3] {};
+        for (size_t f = 0; f < fr.size(); ++f)
+        {
+            if (en[f] <= emax * 1.0e-4) continue;
+            for (int j = 0; j < nb; ++j)
+            {
+                // errore per banda, con un pavimento a -60 dB dal picco (le pause non pesano)
+                const double fl = emax * 1.0e-5 / N;   // sotto -50 dB dal picco non conta (inudibile dopo il parlato)
+                const double da = 10 * std::log10 (fr[f][(size_t) j] + fl), dbv = 10 * std::log10 (fs[f][(size_t) j] * std::pow (10.0, off / 10.0) + fl);
+                const int r = cen[(size_t) j] < 250 ? 0 : cen[(size_t) j] < 4000 ? 1 : 2;
+                s[r] += std::abs (da - dbv); ++c[r];
+            }
+        }
+        m.lo = s[0] / jmax (1, c[0]); m.mid = s[1] / jmax (1, c[1]); m.hi = s[2] / jmax (1, c[2]);
+        m.all = (s[0] + s[1] + s[2]) / jmax (1, c[0] + c[1] + c[2]);
+        double l[3] {}; int lc[3] {};
+        for (int j = 0; j < nb; ++j)
+        {
+            const double d = 10 * std::log10 ((ltb[(size_t) j] + 1e-30) / (lta[(size_t) j] + 1e-30)) + off;
+            const int r = cen[(size_t) j] < 250 ? 0 : cen[(size_t) j] < 4000 ? 1 : 2;
+            l[r] += std::abs (d); ++lc[r];
+            m.bands << String (cen[(size_t) j] >= 1000 ? String (cen[(size_t) j] / 1000.0, 1) + "k" : String (roundToInt (cen[(size_t) j]))) << ":" << String (d, 1) << " ";
+        }
+        m.ltLo = l[0] / jmax (1, lc[0]); m.ltMid = l[1] / jmax (1, lc[1]); m.ltHi = l[2] / jmax (1, lc[2]);
+        return m;
+    }
+
+    inline Vec degradeVoice (const Vec& clean, double sr, const StringArray& what)
+    {
+        Vec x = clean;
+        auto biq = [&] (Vec& v, double f, double q, int type)   // 0 passa-basso, 1 passa-alto, 2 picco (+q = dB)
+        {
+            const double w0 = MathConstants<double>::twoPi * f / sr, cw = std::cos (w0);
+            double b0, b1, b2, a0, a1, a2;
+            if (type == 2)
+            {
+                const double A = std::pow (10.0, q / 40.0), al = std::sin (w0) / 2.0;
+                b0 = 1 + al * A; b1 = -2 * cw; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * cw; a2 = 1 - al / A;
+            }
+            else
+            {
+                const double al = std::sin (w0) / (2.0 * q);
+                b0 = type == 0 ? (1 - cw) / 2 : (1 + cw) / 2; b1 = type == 0 ? 1 - cw : -(1 + cw); b2 = b0; a0 = 1 + al; a1 = -2 * cw; a2 = 1 - al;
+            }
+            b0 /= a0; b1 /= a0; b2 /= a0; a1 /= a0; a2 /= a0;
+            double z1 = 0, z2 = 0;
+            for (auto& s : v) { const double y = b0 * s + z1; z1 = b1 * s - a1 * y + z2; z2 = b2 * s - a2 * y; s = (float) y; }
+        };
+        auto steep = [&] (Vec& v, double f, int type) { for (double q : { 0.51, 0.6, 0.9, 2.56 }) biq (v, f, q, type); };   // 8 poli
+        Random rnd (11);
+        double act = 0; int na = 0;
+        for (size_t i = 0; i + 480 < clean.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += clean[i + k] * clean[i + k]; e /= 480; if (e > 1e-6) { act += e; ++na; } }
+        const double rmsAct = std::sqrt (act / jmax (1, na));
+        for (auto& d : what)
+        {
+            if (d == "telefono") { steep (x, 300.0, 1); steep (x, 3400.0, 0); }
+            else if (d == "zoom") { steep (x, 7000.0, 0); biq (x, 90.0, 0.707, 1); }
+            else if (d == "lp4k") steep (x, 4000.0, 0);
+            else if (d == "mic") { steep (x, 250.0, 1); biq (x, 3500.0, 6.0, 2); steep (x, 9000.0, 0); biq (x, 1200.0, -5.0, 2); }
+            else if (d == "rumore")
+            {
+                double p1 = 0, p2 = 0;   // rumore rosa-ish a 12 dB sotto la voce, piu' ronzio di ventola
+                for (size_t i = 0; i < x.size(); ++i)
+                {
+                    const double wn = rnd.nextFloat() * 2.0 - 1.0;
+                    p1 = 0.97 * p1 + 0.03 * wn; p2 = 0.6 * p2 + 0.4 * wn;
+                    x[i] += (float) (rmsAct * std::pow (10.0, -12.0 / 20.0) * (2.2 * p1 + 0.5 * p2 + 0.25 * std::sin (MathConstants<double>::twoPi * 120.0 * i / sr)));
+                }
+            }
+            else if (d == "eco")
+            {
+                // stanza: 6 filtri a pettine paralleli (T60 circa 0,7 s) + 2 passa-tutto, mandata a -3 dB
+                const int dl[6] = { 1557, 1617, 1491, 1422, 1277, 1356 };
+                std::vector<Vec> buf; for (int k : dl) buf.emplace_back ((size_t) k, 0.0f);
+                int idx[6] {}; double lp[6] {};
+                const int ad[2] = { 225, 556 }; std::vector<Vec> ab; for (int k : ad) ab.emplace_back ((size_t) k, 0.0f); int ai[2] {};
+                for (auto& s : x)
+                {
+                    double acc = 0;
+                    for (int k = 0; k < 6; ++k)
+                    {
+                        const double g = std::pow (10.0, -3.0 * dl[k] / (0.7 * sr));
+                        const double o = buf[(size_t) k][(size_t) idx[k]];
+                        lp[k] = 0.75 * o + 0.25 * lp[k];
+                        buf[(size_t) k][(size_t) idx[k]] = (float) (s + g * lp[k]);
+                        idx[k] = (idx[k] + 1) % dl[k];
+                        acc += o;
+                    }
+                    double y = acc / 6.0;
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        const double bo = ab[(size_t) k][(size_t) ai[k]];
+                        const double v = y + 0.5 * bo;
+                        ab[(size_t) k][(size_t) ai[k]] = (float) v;
+                        ai[k] = (ai[k] + 1) % ad[k];
+                        y = bo - 0.5 * v;
+                    }
+                    s = (float) (s + 2.0 * y);
+                }
+            }
+            else if (d == "clip")
+            {
+                float pk = 0; for (auto s : x) pk = jmax (pk, std::abs (s));
+                const float lim = pk * 0.3f;
+                for (auto& s : x) s = jlimit (-lim, lim, s);
+            }
+            else if (d == "buco")
+            {
+                // banda dei medi persa (1,4-2,4 kHz), come certi codec che scartano una banda intera
+                const int order = 10, N = 1 << order;
+                dsp::FFT fft (order);
+                Vec out (x.size(), 0.0f), buf ((size_t) N * 2);
+                std::vector<float> w ((size_t) N);
+                for (int i = 0; i < N; ++i) w[(size_t) i] = (float) std::sqrt (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / N));
+                for (size_t s = 0; s + (size_t) N <= x.size(); s += (size_t) N / 2)
+                {
+                    for (int i = 0; i < N; ++i) buf[(size_t) i] = x[s + (size_t) i] * w[(size_t) i];
+                    std::fill (buf.begin() + N, buf.end(), 0.0f);
+                    fft.performRealOnlyForwardTransform (buf.data(), true);
+                    for (int k = 0; k <= N / 2; ++k) { const double f = k * sr / N; if (f >= 1400 && f <= 2400) buf[(size_t) (2 * k)] = buf[(size_t) (2 * k + 1)] = 0.0f; }
+                    fft.performRealOnlyInverseTransform (buf.data());
+                    for (int i = 0; i < N; ++i) out[s + (size_t) i] += buf[(size_t) i] * w[(size_t) i];
+                }
+                x = out;
+            }
+            else if (d == "codec")
+            {
+                // codec povero: passa-basso a 11 kHz e bin deboli azzerati (buchi), finestre da 1024 al 50%
+                steep (x, 11000.0, 0);
+                const int order = 10, N = 1 << order;
+                dsp::FFT fft (order);
+                Vec out (x.size(), 0.0f), buf ((size_t) N * 2);
+                std::vector<float> w ((size_t) N);
+                for (int i = 0; i < N; ++i) w[(size_t) i] = (float) std::sqrt (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / N));
+                for (size_t s = 0; s + (size_t) N <= x.size(); s += (size_t) N / 2)
+                {
+                    for (int i = 0; i < N; ++i) buf[(size_t) i] = x[s + (size_t) i] * w[(size_t) i];
+                    std::fill (buf.begin() + N, buf.end(), 0.0f);
+                    fft.performRealOnlyForwardTransform (buf.data(), true);
+                    float mx = 0; for (int k = 0; k <= N / 2; ++k) mx = jmax (mx, buf[(size_t) (2 * k)] * buf[(size_t) (2 * k)] + buf[(size_t) (2 * k + 1)] * buf[(size_t) (2 * k + 1)]);
+                    for (int k = 0; k <= N / 2; ++k)
+                    {
+                        const float pw = buf[(size_t) (2 * k)] * buf[(size_t) (2 * k)] + buf[(size_t) (2 * k + 1)] * buf[(size_t) (2 * k + 1)];
+                        const double f = k * sr / N;
+                        if (pw < mx * (f > 4000 ? 3.0e-3f : 3.0e-4f)) { buf[(size_t) (2 * k)] = 0; buf[(size_t) (2 * k + 1)] = 0; }
+                    }
+                    fft.performRealOnlyInverseTransform (buf.data());
+                    for (int i = 0; i < N; ++i) out[s + (size_t) i] += buf[(size_t) i] * w[(size_t) i];
+                }
+                x = out;
+            }
+        }
+        return x;
+    }
+
+    inline String restoreEval (AudioPluginInstance& p, const File& wav)
+    {
+        String out;
+        const double sr = 48000.0;
+        auto& params = p.getParameters();
+        for (auto& kv : StringArray::fromTokens (SystemStats::getEnvironmentVariable ("BQ_SET", ""), ";", ""))
+        {
+            const int i = kv.upToFirstOccurrenceOf ("=", false, false).trim().getIntValue();
+            const auto val = kv.fromFirstOccurrenceOf ("=", false, false).trim();
+            if (! isPositiveAndBelow (i, params.size()) || val.isEmpty()) continue;
+            if (val.startsWithChar ('@')) { if (auto* rp = dynamic_cast<RangedAudioParameter*> (params[i])) rp->setValueNotifyingHost (rp->convertTo0to1 (val.substring (1).getFloatValue())); }
+            else params[i]->setValueNotifyingHost (val.getFloatValue());
+            out << "SET [" << i << "] " << params[i]->getName (64) << " = " << params[i]->getCurrentValueAsText() << "\n";
+        }
+        AudioFormatManager afm; afm.registerBasicFormats();
+        std::unique_ptr<AudioFormatReader> rd (afm.createReaderFor (wav));
+        if (rd == nullptr) return out + "File audio non leggibile\n";
+        const double secs = SystemStats::getEnvironmentVariable ("BQ_SECONDS", "40").getDoubleValue();
+        const double skip = SystemStats::getEnvironmentVariable ("BQ_SKIP", "0").getDoubleValue();
+        const int64 start = jmin (rd->lengthInSamples, (int64) (skip * rd->sampleRate));
+        const int total = (int) jmin<int64> (rd->lengthInSamples - start, (int64) (rd->sampleRate * secs));
+        AudioBuffer<float> fb ((int) rd->numChannels, total);
+        rd->read (&fb, 0, total, start, true, true);
+        Vec mono ((size_t) total);
+        for (int i = 0; i < total; ++i) { float v = 0; for (int c = 0; c < fb.getNumChannels(); ++c) v += fb.getSample (c, i); mono[(size_t) i] = v / (float) fb.getNumChannels(); }
+        Vec clean;
+        if (std::abs (rd->sampleRate - sr) > 0.5)
+        {
+            const double ratio = rd->sampleRate / sr;
+            clean.assign ((size_t) (total / ratio), 0.0f);
+            LagrangeInterpolator li; li.process (ratio, mono.data(), clean.data(), (int) clean.size());
+        }
+        else clean = mono;
+        double act = 0; int na = 0;
+        for (size_t i = 0; i + 480 < clean.size(); i += 480) { double e = 0; for (int k = 0; k < 480; ++k) e += clean[i + k] * clean[i + k]; e /= 480; if (e > 1e-7) { act += e; ++na; } }
+        const double gl = std::pow (10.0, -20.0 / 20.0) / std::sqrt (act / jmax (1, na) + 1e-20);
+        for (auto& x : clean) x = (float) (x * gl);
+        const auto what = StringArray::fromTokens (SystemStats::getEnvironmentVariable ("BQ_DEGRADE", ""), ",", "");
+        const Vec x = degradeVoice (clean, sr, what);
+        p.prepareToPlay (sr, 256);
+        Probe pr { p };
+        const int dd = jmax (0, p.getLatencySamples());
+        auto o = pr.run (x);
+        Vec al (x.size(), 0.0f);
+        for (size_t i = 0; i + (size_t) dd < o.size(); ++i) al[i] = o[i + (size_t) dd];
+        // l'uscita del plugin finisce prima: la coda (latenza) manca, si confronta solo la parte comune
+        const size_t L = al.size() > (size_t) dd ? al.size() - (size_t) dd : 0;
+        Vec c2 (clean.begin(), clean.begin() + (ptrdiff_t) L), x2 (x.begin(), x.begin() + (ptrdiff_t) L), y2 (al.begin(), al.begin() + (ptrdiff_t) L);
+        if (const File dir (SystemStats::getEnvironmentVariable ("BQ_OUTDIR", "")); dir.isDirectory())
+        {
+            dir.getChildFile ("c.f32").replaceWithData (c2.data(), c2.size() * sizeof (float));
+            dir.getChildFile ("x.f32").replaceWithData (x2.data(), x2.size() * sizeof (float));
+            dir.getChildFile ("y.f32").replaceWithData (y2.data(), y2.size() * sizeof (float));
+            if (SystemStats::getEnvironmentVariable ("BQ_WAVOUT", "0") == "1")
+                for (auto [nm, v] : { std::pair<const char*, const Vec*> { "pulita.wav", &c2 }, { "rovinata.wav", &x2 }, { "restaurata.wav", &y2 } })
+                {
+                    const File f = dir.getChildFile (nm);
+                    f.deleteFile();
+                    WavAudioFormat wf;
+                    std::unique_ptr<OutputStream> os (f.createOutputStream().release());
+                    const auto opts = AudioFormatWriterOptions{}.withSampleRate (sr).withNumChannels (1).withBitsPerSample (24);
+                    if (auto wr = wf.createWriterFor (os, opts))
+                    {
+                        const float* chans[1] = { v->data() };
+                        wr->writeFromFloatArrays (chans, 1, (int) v->size());
+                    }
+                }
+        }
+        const auto md = restoreMetrics (c2, x2, sr), mo = restoreMetrics (c2, y2, sr);
+        auto line = [] (const char* n, const RestoreMetrics& m)
+        {
+            return String (n) + " errore per finestra (dB): bassi " + String (m.lo, 2) + ", medi " + String (m.mid, 2) + ", alti " + String (m.hi, 2) + ", tutto " + String (m.all, 2)
+                 + " | timbro a lungo termine: bassi " + String (m.ltLo, 2) + ", medi " + String (m.ltMid, 2) + ", alti " + String (m.ltHi, 2) + "\n";
+        };
+        out << "degradazione: " << what.joinIntoString (",") << ", latenza " << dd << " campioni (" << String (dd / 48.0, 1) << " ms), CPU "
+            << String (100.0 * pr.cpuSec / jmax (1e-9, pr.audioSec), 2) << " %\n";
+        out << line ("DEGRADATA", md) << line ("RESTAURATA", mo);
+        {
+            // com'e' la "pulita": spettro a lungo termine e rumore di fondo (finestre piu' deboli rispetto alla mediana)
+            std::vector<double> fe;
+            for (size_t i = 0; i + 960 < c2.size(); i += 960) { double e = 0; for (int k = 0; k < 960; ++k) e += c2[i + (size_t) k] * c2[i + (size_t) k]; fe.push_back (10 * std::log10 (e / 960 + 1e-20)); }
+            std::sort (fe.begin(), fe.end());
+            if (! fe.empty()) out << "pulita: finestre 5%/50%/95% = " << String (fe[fe.size() / 20], 1) << " / " << String (fe[fe.size() / 2], 1) << " / " << String (fe[fe.size() * 19 / 20], 1) << " dB\n";
+            auto ls = powerSpectrum (c2, 12);
+            out << "pulita spettro:";
+            for (double f : { 50.0, 80.0, 120.0, 200.0, 500.0, 1000.0, 2000.0, 4000.0, 6000.0, 8000.0, 10000.0, 12000.0, 14000.0, 16000.0, 18000.0, 20000.0 })
+            { const int k = (int) (f * 4096 / sr); double s = 0; for (int j = jmax (1, k - 3); j <= k + 3; ++j) s += ls[(size_t) j]; out << " " << String (f / 1000.0, 2) << "k:" << String (10 * std::log10 (s / 7 + 1e-30), 0); }
+            out << "\n";
+        }
+        out << "spettro degradata-pulita: " << md.bands << "\n" << "spettro restaurata-pulita: " << mo.bands << "\n";
+        if (auto* vr = dynamic_cast<AuditionFx::VoiceRestore*> (&p))
+        {
+            out << "stato: " << vr->statusText() << "\n" << "f0:";
+            for (int i = 0; i < 16; ++i) out << " " << i * 25 << ":" << vr->f0Hist[(size_t) i].load();
+            out << "\n";
+        }
+        return out;
+    }
+
     inline String run (const File& project, const String& nameSub, bool detailed = false, bool cmp = false, const File& wav = {}, int bands = 0)
     {
         String out;
@@ -1306,6 +1611,7 @@ namespace PluginProbe
             int modeIdx = -1;
             for (int i = 0; i < params.size(); ++i) if (params[i]->getName (64).containsIgnoreCase ("mode")) modeIdx = i;
             if (bands == 6) return out + curveGrid (p, params);
+            if (bands == 12) return out + restoreEval (p, wav);
             if (bands == 7) return out + compareDynFile (p, wav);
             if (bands == 10) return out + stereoGrTrace (p, wav, File (SystemStats::getEnvironmentVariable ("BQ_OUTDIR", "")));
             if (bands == 11)

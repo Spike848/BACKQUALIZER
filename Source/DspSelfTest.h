@@ -720,6 +720,108 @@ namespace DspSelfTest
         return log;
     }
 
+    /** Restauro voce: bande ricostruite su una voce "al telefono", ritardo reale = dichiarato, valori validi, CPU. */
+    inline String voiceRestoreTest()
+    {
+        String log;
+        MidiBuffer midi;
+        const AuditionFx::Info* inf = nullptr;
+        for (auto& i : AuditionFx::infos()) if (i.kind == AuditionFx::Kind::voiceRestore) inf = &i;
+        if (inf == nullptr) return "Restauro voce non trovato  <-- ERRORE\n";
+        auto bandDb = [] (const std::vector<float>& v, size_t from, double sr, double f0, double f1)
+        {
+            const int order = 12, N = 1 << order; dsp::FFT fft (order);
+            std::vector<float> buf ((size_t) N * 2); double s = 0; int fr = 0;
+            for (size_t p = from; p + (size_t) N <= v.size(); p += (size_t) N, ++fr)
+            {
+                std::fill (buf.begin(), buf.end(), 0.0f);
+                for (int i = 0; i < N; ++i) buf[(size_t) i] = v[p + (size_t) i] * (float) (0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * i / N));
+                fft.performRealOnlyForwardTransform (buf.data(), true);
+                for (int k = (int) (f0 * N / sr); k <= (int) (f1 * N / sr); ++k) s += (double) buf[(size_t) (2 * k)] * buf[(size_t) (2 * k)] + (double) buf[(size_t) (2 * k + 1)] * buf[(size_t) (2 * k + 1)];
+            }
+            return 10.0 * std::log10 (s / jmax (1, fr) + 1e-30);
+        };
+        for (double sr : { 48000.0, 44100.0, 96000.0 })
+        {
+            // voce sintetica (sillabe da 250 ms, fondamentale 110-140 Hz) passata da un "telefono" (300-3400 Hz)
+            const int n = (int) (sr * 8.0);
+            std::vector<float> x ((size_t) n);
+            {
+                Random rnd (5);
+                double ph = 0; juce::IIRFilter h1, h2, l1, l2;
+                h1.setCoefficients (IIRCoefficients::makeHighPass (sr, 300.0, 0.54)); h2.setCoefficients (IIRCoefficients::makeHighPass (sr, 300.0, 1.31));
+                l1.setCoefficients (IIRCoefficients::makeLowPass (sr, 3400.0, 0.54)); l2.setCoefficients (IIRCoefficients::makeLowPass (sr, 3400.0, 1.31));
+                for (int i = 0; i < n; ++i)
+                {
+                    const double t = i / sr, syl = std::fmod (t, 0.25) / 0.25;
+                    const double env = syl < 0.8 ? std::sin (MathConstants<double>::pi * syl / 0.8) : 0.0;
+                    const double f0 = 110.0 + 30.0 * std::sin (t * 1.3);
+                    ph += f0 / sr; ph -= std::floor (ph);
+                    const double v = (2.0 * ph - 1.0) * 0.6 + (syl > 0.85 ? 0.3 * (rnd.nextFloat() * 2.0f - 1.0f) : 0.0);
+                    x[(size_t) i] = (float) (0.3 * (env * v + (syl > 0.85 ? v : 0.0)));
+                    x[(size_t) i] = l2.processSingleSampleRaw (l1.processSingleSampleRaw (h2.processSingleSampleRaw (h1.processSingleSampleRaw (x[(size_t) i]))));
+                }
+            }
+            for (int algo : { 3, 0 })
+            {
+                auto fx = AuditionFx::create (AuditionFx::describe (*inf));
+                auto* vr = dynamic_cast<AuditionFx::VoiceRestore*> (fx.get());
+                AuditionFx::EffectBase::setReal (*vr->algo, (float) algo);
+                fx->setRateAndBufferSizeDetails (sr, 256);
+                fx->prepareToPlay (sr, 256);
+                AudioBuffer<float> b (2, 256);
+                std::vector<float> out; bool fin = true; double secs = 0;
+                for (int pos = 0; pos + 256 <= n; pos += 256)
+                {
+                    for (int i = 0; i < 256; ++i) { b.setSample (0, i, x[(size_t) (pos + i)]); b.setSample (1, i, x[(size_t) (pos + i)]); }
+                    const auto t0 = Time::getHighResolutionTicks();
+                    fx->processBlock (b, midi);
+                    secs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
+                    for (int i = 0; i < 256; ++i) { const float v = b.getSample (0, i); fin = fin && std::isfinite (v) && std::abs (v) < 8.0f; out.push_back (v); }
+                }
+                const size_t from = (size_t) (sr * 4.0);
+                const double mid = bandDb (out, from, sr, 800, 2500), lo = bandDb (out, from, sr, 100, 250), hi = bandDb (out, from, sr, 4500, 9000);
+                const double loIn = bandDb (x, from, sr, 100, 250), hiIn = bandDb (x, from, sr, 4500, 9000), midIn = bandDb (x, from, sr, 800, 2500);
+                const bool ok = lo - mid > -25.0 && hi - mid > -35.0 && fin;
+                log << "Restauro voce a " << String (sr, 0) << " Hz, " << (algo == 3 ? "Solo ricostruzione" : "Studio") << ": bassi 100-250 Hz "
+                    << String (loIn - midIn, 1) << " -> " << String (lo - mid, 1) << " dB, alti 4,5-9 kHz " << String (hiIn - midIn, 1) << " -> " << String (hi - mid, 1)
+                    << " dB (rispetto ai medi)" << (ok ? "" : "  <-- NON RICOSTRUITO") << (fin ? "" : "  VALORI NON VALIDI") << ", CPU " << String (secs / (n / sr) * 100.0, 2) << " %; "
+                    << vr->statusText() << "\n";
+            }
+        }
+        // Mix 0%: esce l'originale, ritardato esattamente della latenza dichiarata; L e R diversi restano separati
+        {
+            auto fx = AuditionFx::create (AuditionFx::describe (*inf));
+            auto* vr = dynamic_cast<AuditionFx::VoiceRestore*> (fx.get());
+            AuditionFx::EffectBase::setReal (*vr->mix, 0.0f);
+            fx->setRateAndBufferSizeDetails (48000.0, 256);
+            fx->prepareToPlay (48000.0, 256);
+            AudioBuffer<float> b (2, 256);
+            Random rnd (9);
+            std::vector<float> inL, inR, oL, oR;
+            for (int pos = 0; pos < 48000 * 3; pos += 256)
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float l = 0.1f * (rnd.nextFloat() * 2.0f - 1.0f), r = 0.2f * (float) std::sin ((pos + i) * 0.031);
+                    inL.push_back (l); inR.push_back (r); b.setSample (0, i, l); b.setSample (1, i, r);
+                }
+                fx->processBlock (b, midi);
+                for (int i = 0; i < 256; ++i) { oL.push_back (b.getSample (0, i)); oR.push_back (b.getSample (1, i)); }
+            }
+            const int L = fx->getLatencySamples();
+            double e = 0, ee = 0;
+            for (size_t i = 48000; i + (size_t) L < oL.size(); ++i)
+            {
+                const double dl = oL[i + (size_t) L] - inL[i], dr = oR[i + (size_t) L] - inR[i];
+                e += dl * dl + dr * dr; ee += (double) inL[i] * inL[i] + (double) inR[i] * inR[i];
+            }
+            log << "Restauro voce, Mix 0%: latenza dichiarata " << L << " campioni (" << String (L / 48.0, 1) << " ms), differenza dall'ingresso ritardato "
+                << String (10.0 * std::log10 ((e + 1e-20) / (ee + 1e-20)), 1) << " dB" << (e < ee * 1e-6 ? "" : "  <-- RITARDO DIVERSO") << "\n";
+        }
+        return log;
+    }
+
     /** Voce profonda: intonazione, ritardo reale = dichiarato, nessun valore non valido, CPU. */
     inline String voiceDeepenerTest()
     {
@@ -1083,6 +1185,8 @@ namespace DspSelfTest
         log << "\n== Voce profonda ==\n" << voiceDeepenerTest();
         mark ("Autotune");
         log << "\n== Autotune ==\n" << pitchCorrectorTest();
+        mark ("Restauro voce");
+        log << "\n== Restauro voce ==\n" << voiceRestoreTest();
         mark ("Creazione");
         log << "\n== Creazione ==\n" << nrCreationTest();
         mark ("CPU (percentuale di un core)");

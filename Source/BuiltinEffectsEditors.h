@@ -550,6 +550,101 @@ namespace AuditionFx
         int lastLat = -1;
     };
 
+    class VoiceRestoreEditor : public EditorBase, public TooltipClient
+    {
+    public:
+        explicit VoiceRestoreEditor (VoiceRestore& v) : EditorBase (v, 640, 560), p (v)
+        {
+            algoBox = &combo (*v.algo);
+            algoBox->setTooltip (tipAlgo);
+            rows = { &knob (*v.mix, "Mix:", false), &knob (*v.mixLow, "Mix bassi:", false), &knob (*v.mixMid, "Mix medi:", false),
+                     &knob (*v.mixHigh, "Mix alti:", false), &knob (*v.xLow, "Incrocio bassi/medi:", false), &knob (*v.xHigh, "Incrocio medi/alti:", false),
+                     &knob (*v.inGain, "Guadagno di input:", false), &knob (*v.outGain, "Guadagno di output:", false) };
+            rows[0]->setTooltip ("Quanto restauro: 0% = voce originale, 100% = tutta restaurata. Se senti artefatti, abbassalo un po'.");
+            rows[1]->setTooltip ("Quanto restauro nei bassi (sotto l'incrocio bassi/medi), in proporzione al Mix: qui finiscono i bassi ricostruiti.");
+            rows[2]->setTooltip ("Quanto restauro nei medi (tra i due incroci), in proporzione al Mix.");
+            rows[3]->setTooltip ("Quanto restauro negli alti (sopra l'incrocio medi/alti), in proporzione al Mix: qui finiscono gli alti ricostruiti.");
+            rows[4]->setTooltip ("Dove finiscono i bassi e iniziano i medi, per i Mix per banda.");
+            rows[5]->setTooltip ("Dove finiscono i medi e iniziano gli alti, per i Mix per banda.");
+            rows[6]->setTooltip ("Volume prima del restauro: alzalo solo se la voce e' molto bassa.");
+            rows[7]->setTooltip ("Volume dopo il restauro.");
+            resized();
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (14);
+            r.removeFromBottom (18);
+            auto x = r.removeFromTop (38); algoLab = x.removeFromLeft (150); algoBox->setBounds (x.reduced (6, 5).withWidth (400));
+            for (auto* s : rows) placeRow (*s, r.removeFromTop (32));
+            r.removeFromTop (6);
+            info = r.removeFromTop (36).withTrimmedLeft (6);
+            r.removeFromTop (4);
+            graph = r.reduced (6, 0);
+        }
+        void paintExtra (Graphics& g) override
+        {
+            g.setColour (Palette::text);
+            g.setFont (FontOptions (13.0f));
+            g.drawText ("Algoritmo:", algoLab, Justification::centredRight);
+            g.setColour (Palette::textDim);
+            g.setFont (FontOptions (12.0f));
+            g.drawFittedText (p.statusText(), info, Justification::topLeft, 2);
+            // spettro: originale pieno, restaurato come linea
+            auto gr = graph.toFloat();
+            g.setColour (Colour (0xff050304));
+            g.fillRect (gr);
+            g.setColour (Palette::outline);
+            g.drawRect (gr);
+            const float top = -20.0f, bottom = -100.0f;
+            auto xOf = [&] (float hz) { return gr.getX() + gr.getWidth() * (float) (std::log2 (hz / 40.0f) / std::log2 (22000.0f / 40.0f)); };
+            auto yOf = [&] (float db) { return gr.getY() + gr.getHeight() * jlimit (0.0f, 1.0f, (top - db) / (top - bottom)); };
+            g.setFont (FontOptions (10.0f));
+            for (float hz : { 100.0f, 300.0f, 1000.0f, 3000.0f, 10000.0f })
+            {
+                g.setColour (Palette::outline.withAlpha (0.6f));
+                g.drawVerticalLine ((int) xOf (hz), gr.getY(), gr.getBottom());
+                g.setColour (Palette::textDim);
+                g.drawText (hz >= 1000 ? String ((int) (hz / 1000)) + "k" : String ((int) hz), Rectangle<float> (xOf (hz) + 2, gr.getBottom() - 13, 30, 12), Justification::left);
+            }
+            Path in, out;
+            in.startNewSubPath (gr.getX(), gr.getBottom());
+            for (int b = 0; b < VoiceRestore::numBands; ++b)
+            {
+                const float x0 = xOf (VoiceRestore::bandHz[b]);
+                in.lineTo (x0, yOf (p.specIn[(size_t) b].load()));
+                if (b == 0) out.startNewSubPath (x0, yOf (p.specOut[(size_t) b].load()));
+                else out.lineTo (x0, yOf (p.specOut[(size_t) b].load()));
+            }
+            in.lineTo (xOf (VoiceRestore::bandHz[VoiceRestore::numBands - 1]), gr.getBottom());
+            in.closeSubPath();
+            g.setColour (Palette::textDim.withAlpha (0.35f));
+            g.fillPath (in);
+            g.setColour (Palette::text);
+            g.strokePath (out, PathStrokeType (1.5f));
+            g.setColour (Palette::textDim);
+            g.drawText ("pieno = originale, linea = restaurata", gr.reduced (6, 4), Justification::topRight);
+        }
+        void repaintChanged() override { repaint (graph); repaint (info); }
+        String getTooltip() override
+        {
+            const auto m = getMouseXYRelative();
+            if (algoLab.contains (m)) return tipAlgo;
+            if (graph.contains (m)) return "Spettro della voce: area piena = originale, linea = restaurata. Dove l'area manca (bassi o alti tagliati) la linea mostra le frequenze ricostruite.";
+            if (info.contains (m)) return "Cosa sta ricostruendo il restauro in questo momento: bande ricostruite, eco misurata, picchi riparati e latenza.";
+            return {};
+        }
+        static constexpr const char* tipAlgo = "Studio: toglie rumore ed eco, ricostruisce le frequenze mancanti e da' il timbro di una voce registrata in studio. "
+                                               "Naturale: come Studio ma lascia il timbro originale. Delicata: pulizia leggera, resta un po' di ambiente. "
+                                               "Solo ricostruzione: non toglie rumore ne' eco, ricostruisce solo le frequenze e il timbro.";
+    private:
+        VoiceRestore& p;
+        ComboBox* algoBox = nullptr;
+        std::vector<Slider*> rows;
+        Rectangle<int> algoLab, info, graph;
+    };
+
+    inline AudioProcessorEditor* VoiceRestore::createEditor()        { return new VoiceRestoreEditor (*this); }
+
     inline AudioProcessorEditor* PitchCorrector::createEditor()      { return new PitchCorrectorEditor (*this); }
 
     inline AudioProcessorEditor* DynamicBand::createEditor()         { return new DynamicBandEditor (*this); }
