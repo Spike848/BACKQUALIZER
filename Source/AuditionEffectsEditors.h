@@ -42,12 +42,14 @@ namespace AuditionFx
         void showDisplay (Rectangle<int> area, DisplayKind k)
         {
             display.kind = k;
+            display.setInterceptsMouseClicks ((bool) displayMouse, false);
             display.setBounds (area);
             display.setVisible (true);
             if (k != DisplayKind::orb) enableSpectrum();
         }
         /** Attiva l'analisi dell'audio (spettro fluido calcolato a ogni fotogramma). */
         void enableSpectrum() { fx.enableAnalysis(); wantSpectrum = true; }
+        void setDisplayCursor (const MouseCursor& c) { display.setMouseCursor (c); }
 
         // ------------------------------------------------------------ analizzatore di spettro
         struct Spectrum
@@ -535,11 +537,13 @@ namespace AuditionFx
                     g.setColour (Palette::grid);
                     g.drawHorizontalLine ((int) (plot.getY() + plot.getHeight() * (-db) / 90.0f), plot.getX(), plot.getRight());
                 }
+                lastPlot = plot;
                 if (ed.displayOverlay) ed.displayOverlay (g, plot, xOf);
                 ed.drawSpectrum (g, plot, xOf);
+                if (ed.displayOverlayTop) ed.displayOverlayTop (g, plot, xOf);
                 g.setColour (Palette::textDim.withAlpha (0.8f));
                 g.setFont (uiFont (10.5f));
-                g.drawText ("grigio = ingresso   arancio = uscita", plot.reduced (8.0f, 5.0f), Justification::topLeft);
+                if (! ed.displayOverlayTop) g.drawText ("grigio = ingresso   arancio = uscita", plot.reduced (8.0f, 5.0f), Justification::topLeft);
             }
             void paintScope (Graphics& g, Rectangle<float> r)
             {
@@ -584,14 +588,33 @@ namespace AuditionFx
                     }
                 }
             }
+            // interazione col mouse (per esempio bande e incroci del multibanda trascinabili sullo spettro)
+            void send (int type, const MouseEvent& e, const MouseWheelDetails* w = nullptr)
+            {
+                if (! ed.displayMouse || lastPlot.isEmpty()) return;
+                const float lo = ed.spectrum.lo, hi = ed.spectrum.hi;
+                const auto plot = lastPlot;
+                ed.displayMouse (type, e, plot, [plot, lo, hi] (float x) { return lo * std::pow (hi / lo, jlimit (0.0f, 1.0f, (x - plot.getX()) / plot.getWidth())); }, w);
+                repaint();
+            }
+            void mouseMove (const MouseEvent& e) override        { send (0, e); }
+            void mouseDown (const MouseEvent& e) override        { send (1, e); }
+            void mouseDrag (const MouseEvent& e) override        { send (2, e); }
+            void mouseUp (const MouseEvent& e) override          { send (3, e); }
+            void mouseExit (const MouseEvent& e) override        { send (4, e); }
+            void mouseDoubleClick (const MouseEvent& e) override { send (5, e); }
+            void mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w) override { if (ed.displayMouse) send (6, e, &w); else Component::mouseWheelMove (e, w); }
             EditorBase& ed;
             DisplayKind kind = DisplayKind::orb;
             float scale = 1.0f;
+            Rectangle<float> lastPlot;
         };
         Display display { *this };
     public:
         /** Disegni extra sullo spettro del display (bande, incroci): riceve la zona e la conversione Hz -> x. */
-        std::function<void (Graphics&, Rectangle<float>, const std::function<float (float)>&)> displayOverlay;
+        std::function<void (Graphics&, Rectangle<float>, const std::function<float (float)>&)> displayOverlay, displayOverlayTop;
+        /** Mouse sul display: tipo 0 movimento, 1 premuto, 2 trascinato, 3 rilasciato, 4 uscito, 5 doppio clic, 6 rotella. */
+        std::function<void (int, const MouseEvent&, Rectangle<float>, const std::function<float (float)>&, const MouseWheelDetails*)> displayMouse;
     private:
         VBlankAttachment vblank { this, [this] { onFrame(); } };
         double lastFrame = 0.0, heldIn = 0.0, heldOut = 0.0;

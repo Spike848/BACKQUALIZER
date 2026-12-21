@@ -58,7 +58,7 @@ namespace AuditionFx
     class MultibandEditor : public EditorBase
     {
     public:
-        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 760, 610), p (m)
+        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 820, 740), p (m)
         {
             xl = &knob (*m.xLow, "Incrocio basse/medie");
             xh = &knob (*m.xHigh, "Incrocio medie/alte");
@@ -76,23 +76,169 @@ namespace AuditionFx
                 col[k].k = { &knob (*b.threshold, "Soglia"), &knob (*b.ratio, "Rapporto"), &knob (*b.attack, "Attacco"),
                              &knob (*b.release, "Rilascio"), &knob (*b.gain, "Guadagno") };
             }
+            // come FabFilter Pro-MB: si lavora direttamente sullo spettro
             displayOverlay = [this] (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf)
             {
                 const float xs[] = { xOf (p.xLow->get()), xOf (p.xHigh->get()) };
-                const char* names[] = { "BASSE", "MEDIE", "ALTE" };
                 float prev = r.getX();
                 for (int k = 0; k < 3; ++k)
                 {
                     const float next = k < 2 ? xs[k] : r.getRight();
-                    g.setColour (Palette::textDim.withAlpha (0.7f));
-                    g.setFont (uiFont (11.0f, Font::bold));
-                    g.drawText (names[k], Rectangle<float>::leftTopRightBottom (prev, r.getY() + 22.0f, next, r.getY() + 36.0f), Justification::centred);
+                    auto band = Rectangle<float>::leftTopRightBottom (prev, r.getY(), next, r.getBottom());
+                    const bool off = p.band[k].bypass->get();
+                    if (k == selBand || k == hoverBand)
+                    {
+                        g.setGradientFill (ColourGradient (Palette::accent.withAlpha (k == selBand ? 0.16f : 0.08f), 0, r.getY(), Palette::accent.withAlpha (0.0f), 0, r.getBottom(), false));
+                        g.fillRect (band);
+                    }
+                    if (off) { g.setColour (Colours::black.withAlpha (0.45f)); g.fillRect (band); }
                     prev = next;
                 }
-                for (float x : xs)
+            };
+            displayOverlayTop = [this] (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf)
+            {
+                using namespace Palette;
+                const float xs[] = { xOf (p.xLow->get()), xOf (p.xHigh->get()) };
+                const char* names[] = { "BASSE", "MEDIE", "ALTE" };
+                const float gr[] = { p.meterA.load(), p.meterB.load(), p.meterC.load() };
+                auto yOfDb = [r] (float db) { return r.getY() + r.getHeight() * jlimit (0.0f, 1.0f, -db / 90.0f); };
+                // curva di risposta dinamica (guadagno della banda + riduzione in tempo reale), morbida agli incroci
+                const float zeroY = r.getY() + r.getHeight() * 0.58f, span = r.getHeight() * 0.22f;
+                for (int k = 0; k < 3; ++k)
                 {
-                    g.setColour (Palette::accent.withAlpha (0.25f)); g.fillRect (x - 3.0f, r.getY(), 6.0f, r.getHeight());
-                    g.setColour (Palette::accentLight); g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+                    const float target = p.band[k].bypass->get() ? 0.0f : p.band[k].gain->get() + gr[k];
+                    grSmooth[k] += (target - grSmooth[k]) * 0.25f;
+                }
+                Path resp, fill;
+                for (float x = r.getX(); x <= r.getRight(); x += 2.0f)
+                {
+                    const float f = hzOfXCached (x, r);
+                    const float w0 = 1.0f / (1.0f + std::pow (f / p.xLow->get(), 4.0f));
+                    const float w2 = 1.0f / (1.0f + std::pow (p.xHigh->get() / f, 4.0f));
+                    const float w1 = jmax (0.0f, 1.0f - w0 - w2);
+                    const float db = w0 * grSmooth[0] + w1 * grSmooth[1] + w2 * grSmooth[2];
+                    const float y = zeroY - jlimit (-1.0f, 1.0f, db / 18.0f) * span;
+                    if (x == r.getX()) { resp.startNewSubPath (x, y); fill.startNewSubPath (x, zeroY); }
+                    resp.lineTo (x, y); fill.lineTo (x, y);
+                }
+                fill.lineTo (r.getRight(), zeroY); fill.closeSubPath();
+                g.setColour (textDim.withAlpha (0.35f));
+                g.drawHorizontalLine ((int) zeroY, r.getX(), r.getRight());
+                g.setGradientFill (ColourGradient (accentLight.withAlpha (0.35f), 0, zeroY, accent.withAlpha (0.10f), 0, zeroY + span, false));
+                g.fillPath (fill);
+                PluginLook::glowCurve (g, resp, 2.0f, accentLight, glow());
+                // incroci trascinabili
+                for (int i = 0; i < 2; ++i)
+                {
+                    const bool hot = hoverX == i || dragKind == 1 + i;
+                    g.setColour (accent.withAlpha (hot ? 0.35f : 0.18f)); g.fillRect (xs[i] - 4.0f, r.getY(), 8.0f, r.getHeight());
+                    g.setColour (hot ? Colours::white : accentLight); g.drawVerticalLine ((int) xs[i], r.getY(), r.getBottom());
+                    auto knobR = Rectangle<float> (12.0f, 12.0f).withCentre ({ xs[i], r.getY() + 40.0f });
+                    g.setColour (accent); g.fillEllipse (knobR);
+                    g.setColour (Colours::white); g.drawEllipse (knobR, 1.2f);
+                    g.setFont (uiFont (10.5f, Font::bold));
+                    const float hz = i == 0 ? p.xLow->get() : p.xHigh->get();
+                    g.drawText (hz >= 1000.0f ? String (hz / 1000.0f, 1) + " k" : String (roundToInt (hz)), Rectangle<float> (xs[i] - 30.0f, r.getY() + 50.0f, 60.0f, 12.0f), Justification::centred);
+                }
+                // soglie: linea tratteggiata e maniglia al centro di ogni banda
+                float prev = r.getX();
+                for (int k = 0; k < 3; ++k)
+                {
+                    const float next = k < 2 ? xs[k] : r.getRight();
+                    const float y = yOfDb (p.band[k].threshold->get());
+                    const bool hot = k == hoverBand || (dragKind == 3 && dragBand == k);
+                    const float dl[] = { 5.0f, 4.0f };
+                    g.setColour ((hot ? Colours::white : accentLight).withAlpha (p.band[k].bypass->get() ? 0.3f : 0.9f));
+                    g.drawDashedLine ({ prev + 4.0f, y, next - 4.0f, y }, dl, 2, hot ? 1.6f : 1.1f);
+                    const auto hc = Point<float> ((prev + next) * 0.5f, y);
+                    if (hot) { g.setColour (accent.withAlpha (0.35f)); g.fillEllipse (Rectangle<float> (26.0f, 26.0f).withCentre (hc)); }
+                    g.setColour (k == selBand ? accent : Colour (0xff2a2a2e)); g.fillEllipse (Rectangle<float> (16.0f, 16.0f).withCentre (hc));
+                    g.setColour (Colours::white); g.drawEllipse (Rectangle<float> (16.0f, 16.0f).withCentre (hc), 1.4f);
+                    g.setColour (textDim.withAlpha (0.85f)); g.setFont (uiFont (11.0f, Font::bold));
+                    g.drawText (names[k], Rectangle<float>::leftTopRightBottom (prev, r.getY() + 6.0f, next, r.getY() + 20.0f), Justification::centred);
+                    prev = next;
+                }
+                // valori della banda sotto il mouse
+                const int k = dragKind == 3 ? dragBand : hoverBand;
+                if (k >= 0)
+                {
+                    const String t = String (names[k]) + "   soglia " + String (p.band[k].threshold->get(), 1) + " dB   rapporto " + String (p.band[k].ratio->get(), 1)
+                                     + ":1   guadagno " + String (p.band[k].gain->get(), 1) + " dB";
+                    auto box = Rectangle<float> (r.getX() + 8.0f, r.getBottom() - 38.0f, r.getWidth() - 16.0f, 16.0f);
+                    g.setColour (Colours::black.withAlpha (0.6f)); g.fillRoundedRectangle (box.withSizeKeepingCentre (GlyphArrangement::getStringWidth (Font (uiFont (11.5f)), t) + 20.0f, 16.0f), 8.0f);
+                    g.setColour (Colours::white); g.setFont (uiFont (11.5f));
+                    g.drawText (t, box, Justification::centred);
+                }
+                else
+                {
+                    g.setColour (textDim.withAlpha (0.75f)); g.setFont (uiFont (11.0f));
+                    g.drawText ("trascina: soglia e incroci   rotella: rapporto   Ctrl+trascina: guadagno   doppio clic: escludi", r.withTrimmedBottom (22.0f), Justification::centredBottom);
+                }
+            };
+            displayMouse = [this] (int type, const MouseEvent& e, Rectangle<float> r, const std::function<float (float)>& hzOfX, const MouseWheelDetails* w)
+            {
+                const auto pos = e.position;
+                auto xOfHz = [&] (float hz) { return r.getX() + r.getWidth() * std::log (hz / spectrum.lo) / std::log (spectrum.hi / spectrum.lo); };
+                const float xs[] = { xOfHz (p.xLow->get()), xOfHz (p.xHigh->get()) };
+                auto bandAt = [&] (float x) { return x < xs[0] ? 0 : x < xs[1] ? 1 : 2; };
+                auto setP = [] (AudioParameterFloat& prm, float v) { prm.setValueNotifyingHost (prm.convertTo0to1 (prm.getNormalisableRange().snapToLegalValue (v))); };
+                if (type == 0 || type == 4)
+                {
+                    hoverX = -1; hoverBand = -1;
+                    if (type == 0)
+                    {
+                        for (int i = 0; i < 2; ++i) if (std::abs (pos.x - xs[i]) < 7.0f) hoverX = i;
+                        if (hoverX < 0) hoverBand = bandAt (pos.x);
+                    }
+                    setDisplayCursor (hoverX >= 0 ? MouseCursor::LeftRightResizeCursor : MouseCursor::UpDownResizeCursor);
+                }
+                else if (type == 1)
+                {
+                    dragKind = 0;
+                    for (int i = 0; i < 2; ++i) if (std::abs (pos.x - xs[i]) < 7.0f) dragKind = 1 + i;
+                    if (dragKind != 0)
+                    {
+                        dragParam = dragKind == 1 ? p.xLow : p.xHigh;
+                    }
+                    else
+                    {
+                        dragKind = 3; dragBand = bandAt (pos.x); selBand = dragBand;
+                        dragParam = e.mods.isCtrlDown() ? p.band[dragBand].gain : p.band[dragBand].threshold;
+                        repaint();
+                    }
+                    dragStart = dragParam->get();
+                    dragParam->beginChangeGesture();
+                }
+                else if (type == 2 && dragParam != nullptr)
+                {
+                    if (dragKind == 1 || dragKind == 2)
+                    {
+                        float hz = hzOfX (pos.x);
+                        if (dragKind == 1) hz = jmin (hz, p.xHigh->get() / 1.5f); else hz = jmax (hz, p.xLow->get() * 1.5f);
+                        setP (*dragParam, hz);
+                    }
+                    else
+                    {
+                        const float perPx = dragParam == p.band[dragBand].gain ? 36.0f / r.getHeight() : 90.0f / r.getHeight();
+                        setP (*dragParam, dragStart - (float) e.getDistanceFromDragStartY() * perPx * (e.mods.isShiftDown() ? 0.25f : 1.0f));
+                    }
+                }
+                else if (type == 3)
+                {
+                    if (dragParam != nullptr) dragParam->endChangeGesture();
+                    dragParam = nullptr; dragKind = 0;
+                }
+                else if (type == 5)
+                {
+                    auto& b = *p.band[bandAt (pos.x)].bypass;
+                    b.beginChangeGesture(); b.setValueNotifyingHost (b.get() ? 0.0f : 1.0f); b.endChangeGesture();
+                }
+                else if (type == 6 && w != nullptr)
+                {
+                    const int k = bandAt (pos.x);
+                    auto& prm = e.mods.isCtrlDown() ? *p.band[k].gain : *p.band[k].ratio;
+                    const float step = (w->deltaY > 0 ? 1.0f : -1.0f) * (&prm == p.band[k].ratio ? jmax (0.1f, prm.get() * 0.1f) : 0.5f);
+                    prm.beginChangeGesture(); setP (prm, prm.get() + step); prm.endChangeGesture();
                 }
             };
             resized();
@@ -102,7 +248,7 @@ namespace AuditionFx
             sections.clear();
             auto r = body().reduced (10);
             r.removeFromBottom (18);
-            showDisplay (r.removeFromTop (150), DisplayKind::spectrum);
+            showDisplay (r.removeFromTop (270), DisplayKind::spectrum);
             placeKnobs ({ xl, xh, kn, la, out }, r.removeFromTop (108), 140);
             r.removeFromTop (6);
             const int w = r.getWidth() / MultibandCompressor::numBands;
@@ -123,6 +269,12 @@ namespace AuditionFx
         void paintExtra (Graphics& g) override
         {
             const float v[] = { p.meterA.load(), p.meterB.load(), p.meterC.load() };
+            if (selBand >= 0 && selBand < sections.size())
+            {
+                auto s = sections[selBand].toFloat();
+                g.setColour (Palette::accent.withAlpha (0.25f)); g.drawRoundedRectangle (s.expanded (2.0f), 12.0f, 4.0f);
+                g.setColour (Palette::accent); g.drawRoundedRectangle (s, 10.0f, 1.5f);
+            }
             for (int k = 0; k < MultibandCompressor::numBands; ++k)
             {
                 g.setColour (Palette::text);
@@ -140,6 +292,10 @@ namespace AuditionFx
     private:
         MultibandCompressor& p;
         Slider *xl, *xh, *out, *kn, *la;
+        int selBand = 1, hoverBand = -1, hoverX = -1, dragKind = 0, dragBand = -1;
+        AudioParameterFloat* dragParam = nullptr;
+        float dragStart = 0.0f, grSmooth[3] {};
+        float hzOfXCached (float x, Rectangle<float> r) const { return spectrum.lo * std::pow (spectrum.hi / spectrum.lo, jlimit (0.0f, 1.0f, (x - r.getX()) / r.getWidth())); }
         struct Col
         {
             String title;
