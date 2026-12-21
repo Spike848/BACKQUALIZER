@@ -28,16 +28,14 @@ namespace AuditionFx
         void paintExtra (Graphics& g) override
         {
             // correlazione: -1 (fase invertita) ... 0 (molto largo) ... +1 (mono)
-            g.setColour (Colour (0xff050304));
-            g.fillRect (meter);
-            g.setColour (Palette::outline);
-            g.drawRect (meter, 1.0f);
             const float c = jlimit (-1.0f, 1.0f, p.meterA.load());
-            const float x = meter.getX() + (c + 1.0f) * 0.5f * meter.getWidth();
-            g.setColour (Palette::outline.brighter (0.5f));
-            g.drawVerticalLine ((int) meter.getCentreX(), meter.getY(), meter.getBottom());
-            g.setColour (c < 0.0f ? Palette::danger : Palette::text);
-            g.fillRect (Rectangle<float> (x - 2.0f, meter.getY(), 4.0f, meter.getHeight()));
+            const float pc = (c + 1.0f) * 0.5f;
+            PluginLook::ledBar (g, meter, jmin (0.5f, pc) - 0.02f, jmax (0.5f, pc) + 0.02f, glow());
+            const float x = meter.getX() + pc * meter.getWidth();
+            g.setColour ((c < 0.0f ? Palette::danger : Colours::white).withAlpha (0.4f));
+            g.fillRoundedRectangle (Rectangle<float> (x - 4.0f, meter.getY() - 4.0f, 8.0f, meter.getHeight() + 8.0f), 3.0f);
+            g.setColour (c < 0.0f ? Palette::danger : Colours::white);
+            g.fillRoundedRectangle (Rectangle<float> (x - 1.5f, meter.getY() - 3.0f, 3.0f, meter.getHeight() + 6.0f), 1.5f);
             g.setColour (Palette::textDim);
             g.setFont (uiFont (12.0f));
             g.drawText ("correlazione " + String (c, 2) + (c < 0.0f ? "  (attenzione: fase)" : ""),
@@ -188,12 +186,9 @@ namespace AuditionFx
             drawGrMeter (g, meter, p.meterA.load(), 24.0f);
             // quanto le sibilanti superano la soglia: verde sotto, giallo/arancio sopra (da -12 a +12 dB)
             const float a = jlimit (-12.0f, 12.0f, p.meterB.load());
-            g.setColour (Palette::panelLight);
-            g.fillRect (activity);
             const float mid = activity.getX() + activity.getWidth() * 0.5f;
-            const float x = activity.getX() + (a + 12.0f) / 24.0f * activity.getWidth();
-            g.setColour (a > 0.0f ? Palette::fireOrange : Colour (0xff3dd68c));
-            g.fillRect (Rectangle<float>::leftTopRightBottom (jmin (mid, x), activity.getY(), jmax (mid, x), activity.getBottom()));
+            const float pa = (a + 12.0f) / 24.0f;
+            PluginLook::ledBar (g, activity, jmin (0.5f, pa), jmax (0.5f, pa), a > 0.0f ? 1.0f : 0.0f);
             g.setColour (Palette::text);
             g.fillRect (mid - 0.5f, activity.getY() - 3.0f, 1.0f, activity.getHeight() + 6.0f);
         }
@@ -443,12 +438,11 @@ namespace AuditionFx
             {
                 const auto cell = noteCell (k).toFloat();
                 const bool on = ((act >> k) & 1) != 0;
-                g.setColour (on ? Palette::accent : Colour (0xff0a0a0a)); g.fillRoundedRectangle (cell.reduced (1.0f), 3.0f);
-                g.setColour (on ? Palette::accentLight : Colour (0xff4a4a4a)); g.drawRoundedRectangle (cell.reduced (1.0f), 3.0f, 1.0f);
-                g.setColour (on ? Colours::black : Palette::textDim);
+                PluginLook::pill (g, cell.reduced (2.0f, 3.0f), on, false, false, k == heard ? 1.0f : 0.0f, glow(), true);
+                g.setColour (on ? Colours::white : Palette::textDim);
                 g.setFont (uiFont (12.0f, Font::bold));
                 g.drawText (PitchCorrector::noteClass (k), cell.toNearestInt(), Justification::centred);
-                if (k == heard) { g.setColour (on ? Colours::black : Palette::text); g.fillRect (cell.reduced (5.0f, 0.0f).removeFromBottom (3.0f).translated (0.0f, -2.0f)); }
+                if (k == heard) { g.setColour (on ? Colours::white : Palette::accent); g.fillRect (cell.reduced (5.0f, 0.0f).removeFromBottom (3.0f).translated (0.0f, -2.0f)); }
             }
             g.setColour (Palette::text);
             g.setFont (uiFont (13.0f));
@@ -469,13 +463,9 @@ namespace AuditionFx
             }
             g.drawText (s, noteArea, Justification::centredLeft);
             // correzione applicata: -100 ... +100 cent
-            g.setColour (Colours::black); g.fillRect (meter);
-            g.setColour (Colour (0xff3a3a3a)); g.drawRect (meter, 1.0f);
-            g.setColour (Palette::textDim); g.drawVerticalLine ((int) meter.getCentreX(), meter.getY(), meter.getBottom());
             const float c = jlimit (-100.0f, 100.0f, cents);
-            const float x0 = meter.getCentreX(), x1 = meter.getCentreX() + c / 100.0f * meter.getWidth() * 0.5f;
-            g.setColour (Palette::accent);
-            g.fillRect (Rectangle<float> (jmin (x0, x1), meter.getY() + 2.0f, jmax (2.0f, std::abs (x1 - x0)), meter.getHeight() - 4.0f));
+            const float p1 = 0.5f + c / 200.0f;
+            PluginLook::ledBar (g, meter, jmin (0.5f, p1) - 0.01f, jmax (0.5f, p1) + 0.01f, std::abs (c) / 100.0f);
             g.setColour (Palette::textDim);
             g.setFont (uiFont (12.0f));
             g.drawText ("Correzione " + String (roundToInt (cents)) + " cent. Latenza " + String (p.getLatencySamples() * 1000.0 / jmax (1.0, p.getSampleRate()), 1) + " ms.",
@@ -633,13 +623,14 @@ namespace AuditionFx
             {
                 Graphics::ScopedSaveState s (g);
                 g.reduceClipRegion (gr.reduced (1.0f).toNearestInt());
-                PluginLook::glowCurve (g, out, 2.2f);
+                PluginLook::glowCurve (g, out, 2.2f, Palette::accent, glow());
             }
             g.setColour (Palette::textDim);
             g.setFont (uiFont (11.0f));
             g.drawText ("grigio = originale, arancio = restaurata", gr.reduced (8, 4), Justification::bottomRight);
         }
         void repaintChanged() override { repaint (graph); repaint (info); }
+        void audioChanged() override { repaint (graph); }
         String getTooltip() override
         {
             const auto m = getMouseXYRelative();

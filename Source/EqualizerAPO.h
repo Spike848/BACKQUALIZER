@@ -255,7 +255,7 @@
             rebuild (false, true);   // riusa le copie degli Include gia' lette: niente I/O su disco qui
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             // lock pieno (non "try"): il message thread lo tiene solo per scambiare due puntatori,
             // cosi' l'EQ non salta mai un blocco mentre si cambia configurazione

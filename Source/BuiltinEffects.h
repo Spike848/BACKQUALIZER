@@ -71,7 +71,7 @@ namespace AuditionFx
             curW = width->get() * 0.01f; curG = (float) fromDb (outGain->get());
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int n = b.getNumSamples();
             const float w = width->get() * 0.01f, g = (float) fromDb (outGain->get());
@@ -183,7 +183,7 @@ namespace AuditionFx
             latency.update();   // latenza corretta gia' prima del primo blocco
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             const float nyq = (float) sampleRate * 0.45f;   // i filtri restano stabili anche a frequenze di campionamento basse
@@ -330,7 +330,7 @@ namespace AuditionFx
             setLatencySamples (half);   // look-ahead: il rilevatore vede il segnale prima di quando viene corretto
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             updateFilters (b.getNumSamples());

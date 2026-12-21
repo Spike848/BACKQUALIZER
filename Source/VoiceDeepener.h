@@ -55,7 +55,7 @@ namespace AuditionFx
         /** Ritardo medio delle testine: costante (centro dell'oscillazione), qualunque sia il periodo della voce. */
         double latencyHeads() const { return dCentre; }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             if (n == 0 || nc == 0) return;

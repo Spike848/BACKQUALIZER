@@ -248,7 +248,7 @@ namespace DspSelfTest
         {
             CrashFx() : EffectBase (AuditionFx::infos()[2]) {}
             void prepareToPlay (double, int) override {}
-            void processBlock (AudioBuffer<float>&, MidiBuffer&) override
+            void processFx (AudioBuffer<float>&, MidiBuffer&) override
             {
                 if (++calls == 3) { volatile int* bad = nullptr; *bad = 1; }
             }

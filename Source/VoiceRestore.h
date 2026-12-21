@@ -123,7 +123,7 @@ namespace AuditionFx
             setLatencySamples (Lc + nrLat + N);
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             ScopedNoDenormals noDenormals;
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();

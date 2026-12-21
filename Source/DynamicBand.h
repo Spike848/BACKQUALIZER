@@ -96,7 +96,7 @@ namespace AuditionFx
             meterA = 0.0f;
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             if (nc == 0 || delay[0].empty()) return;

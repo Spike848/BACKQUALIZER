@@ -235,6 +235,28 @@ namespace AuditionFx
         // misure per l'interfaccia
         std::atomic<float> meterA { 0.0f }, meterB { 0.0f }, meterC { 0.0f }, meterD { 0.0f };
 
+        // livelli per far illuminare la finestra con l'audio: misurati solo mentre la finestra e' aperta
+        std::atomic<int> editorsOpen { 0 };
+        std::atomic<float> visIn { 0.0f }, visOut { 0.0f };
+
+        void processBlock (AudioBuffer<float>& b, MidiBuffer& m) final
+        {
+            if (editorsOpen.load (std::memory_order_relaxed) <= 0) { processFx (b, m); return; }
+            auto peak = [&b]
+            {
+                float p = 0.0f;
+                for (int c = 0; c < b.getNumChannels(); ++c) p = jmax (p, b.getMagnitude (c, 0, b.getNumSamples()));
+                return p;
+            };
+            const float pin = peak();
+            processFx (b, m);
+            const float pout = peak();
+            if (pin > visIn.load (std::memory_order_relaxed)) visIn.store (pin, std::memory_order_relaxed);
+            if (pout > visOut.load (std::memory_order_relaxed)) visOut.store (pout, std::memory_order_relaxed);
+        }
+        /** Elaborazione dell'effetto (processBlock misura i livelli attorno a questa). */
+        virtual void processFx (AudioBuffer<float>& b, MidiBuffer& m) = 0;
+
     protected:
         AudioParameterFloat* addFloat (const String& id, const String& name, float mn, float mx, float def,
                                        const String& unit, int decimals, float centre = 0.0f)
@@ -361,7 +383,7 @@ namespace AuditionFx
 
         void prepareToPlay (double sr, int) override { sampleRate = sr; gr = 0.0; }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             const double thr = threshold->get(), slope = 1.0 / jmax (1.0f, ratio->get()) - 1.0;
@@ -473,7 +495,7 @@ namespace AuditionFx
             sampleRate = sr; env = 0.0; gateGain = 1.0; holdLeft = 0; compGr = expGr = 0.0; limGain = 1.0;
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             const double sr = sampleRate;
@@ -631,7 +653,7 @@ namespace AuditionFx
             latency.update();
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             // la latenza la dichiara il thread dei messaggi (LatencyFollower): qui si legge soltanto
@@ -974,7 +996,7 @@ namespace AuditionFx
             hasRun = false;
         }
 
-        void processBlock (AudioBuffer<float>& b, MidiBuffer&) override
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
 
