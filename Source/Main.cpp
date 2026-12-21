@@ -219,8 +219,8 @@ public:
                 juce::Timer::callAfterDelay (1200, [this, dir, log]() mutable
                 {
                     const auto* d = juce::Desktop::getInstance().getDisplays().getDisplayForRect (mainWindow->getBounds());
-                    log << "massimizzata: " << mainWindow->getBounds().toString() << "  area utile schermo: " << (d != nullptr ? d->userArea.toString() : juce::String ("?"))
-                        << "  fullscreen=" << (int) mainWindow->isFullScreen() << "\n";
+                    log << "massimizzata: " << mainWindow->getBounds().toString() << "  area utile schermo: " << (d != nullptr ? d->userBounds.toNearestInt().toString() : juce::String ("?"))
+                        << "  massimizzata=" << (int) mainWindow->isMaximisedLike() << "\n";
                     if (auto* peer = mainWindow->getPeer()) captureWindowToPng (peer->getNativeHandle(), dir.getChildFile ("massimizzata.png"));
                     mainWindow->maximiseButtonPressed();
                     juce::Timer::callAfterDelay (1000, [this, dir, log]() mutable
@@ -983,7 +983,7 @@ public:
             : DocumentWindow ("BACKQUALIZER", Palette::background, DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (false);   // barra del titolo disegnata da noi (StudioLookAndFeel)
-            setTitleBarHeight (38);
+            setTitleBarHeight (0);   // la barra in alto dell'app fa da barra del titolo (trascina, doppio clic, pulsanti)
             // il contenuto ha una dimensione minima di progetto: sotto quella si rimpicciolisce tutto in proporzione
             auto* mc = new MainComponent();
             auto* sc = new ScaledContent (mc, 760, 520, ScaledContent::Mode::fill);
@@ -998,7 +998,7 @@ public:
                      juce::jmax (260, juce::jmin (860, area.getHeight() - 60)));
             setResizable (true, false);
             setResizeLimits (480, 260, 10000, 10000);
-            setTitleBarButtonsRequired (DocumentWindow::allButtons, false);   // dopo setResizable: altrimenti "massimizza" resta disattivato
+            setTitleBarButtonsRequired (0, false);
             centreWithSize (getWidth(), getHeight());
             if (startVisible) setVisible (true);
             applyIcon();
@@ -1039,6 +1039,29 @@ public:
             setMinimised (false);
             toFront (true);
         }
+
+        // massimizza senza barra del titolo: si occupa l'area utile dello schermo (la barra delle applicazioni resta visibile)
+        void maximiseButtonPressed() override
+        {
+            const bool isMax = (bool) getProperties()["bq.maximised"];
+            if (isMax)
+            {
+                getProperties().set ("bq.maximised", false);
+                setBounds (restoreBounds);
+            }
+            else
+            {
+                restoreBounds = getBounds();
+                if (const auto* d = juce::Desktop::getInstance().getDisplays().getDisplayForRect (getBounds()))
+                {
+                    getProperties().set ("bq.maximised", true);
+                    setBounds (d->userBounds.toNearestInt());
+                }
+            }
+            repaint();
+        }
+        bool isMaximisedLike() const { return (bool) getProperties()["bq.maximised"]; }
+        juce::Rectangle<int> restoreBounds;
 
         // clic sul nome del progetto nella barra del titolo: menu del progetto
         void mouseUp (const juce::MouseEvent& e) override

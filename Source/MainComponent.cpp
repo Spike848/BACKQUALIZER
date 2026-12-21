@@ -63,6 +63,8 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     Ui::style (monoButton, "pill");
     muteButton.setClickingTogglesState (true);
     muteButton.setColour (TextButton::buttonOnColourId, Palette::mute);
+    muteButton.getProperties().set ("bq.tint", (juce::int64) Palette::violet.getARGB());
+    soloButton.getProperties().set ("bq.tint", (juce::int64) Palette::fireOrange.getARGB());
     muteButton.setColour (TextButton::textColourOnId, Colours::white);
     muteButton.setToggleState (track.mute, dontSendNotification);
     muteButton.setTooltip ("Mute");
@@ -88,11 +90,11 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         addAndMakeVisible (monoButton);
 
         Ui::style (removeButton, "ghost");
-        Ui::icon (removeButton, "trash");
+        Ui::icon (removeButton, "chev-down");
         removeButton.setColour (TextButton::textColourOffId, Palette::textDim);
-        removeButton.getProperties().set ("bq.hover", (juce::int64) Palette::mute.getARGB());
-        removeButton.setTooltip ("Elimina traccia");
-        removeButton.onClick = [this] { owner.removeTrack (track); };
+        removeButton.getProperties().set ("bq.hover", (juce::int64) Palette::fireOrange.getARGB());
+        removeButton.setTooltip ("Opzioni traccia: rinomina, sposta, preset, elimina");
+        removeButton.onClick = [this] { showTrackMenu(); };
         addAndMakeVisible (removeButton);
     }
 
@@ -447,6 +449,8 @@ void TrackRow::paint (Graphics& g)
     // etichette piccole delle colonne
     g.setFont (FontOptions (11.0f));
     g.setColour (Palette::textDim);
+    if (! track.isMaster)   // microfono arancio accanto al nome
+        Ui::drawIcon (g, "mic", Rectangle<float> (16.0f, 16.0f).withCentre ({ (float) nameLabel.getX() - 6.0f, (float) nameLabel.getBounds().getCentreY() }), Palette::fireOrange);
     // ingresso e uscita: icone (microfono, altoparlante); il nome completo e' nel tooltip dei menu
     auto capIcon = [&g] (Rectangle<int> c, const char* name)
     {
@@ -584,6 +588,7 @@ void TrackRow::resized()
 
     auto head = r.removeFromTop (20);
     if (! track.isMaster) { removeButton.setBounds (head.removeFromRight (20)); head.removeFromRight (2); }
+    if (! track.isMaster) head.removeFromLeft (18);   // icona del microfono
     nameLabel.setBounds (head.translated (-4, 0));
     r.removeFromTop (4);
     auto line = [&r] { auto a = r.removeFromTop (22); r.removeFromTop (3); return a; };
@@ -715,6 +720,19 @@ MainComponent::MainComponent()
     // toolbar
     for (auto* b : { &newButton, &openButton, &saveButton, &saveAsButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &zoomButton, &lockButton })
         addAndMakeVisible (b);
+    // file: niente pulsanti nella barra, stanno nel menu del progetto (clic sul nome) e nelle scorciatoie Ctrl+N/O/S
+    for (auto* b : { &newButton, &openButton, &saveButton, &saveAsButton }) b->setVisible (false);
+    addAndMakeVisible (projectButton);
+    Ui::style (projectButton, "ghost");
+    Ui::icon (projectButton, "chev-down");
+    projectButton.setTooltip ("Progetto: nuovo, apri, salva, salva come (Ctrl+N / Ctrl+O / Ctrl+S)");
+    projectButton.onClick = [this] { showProjectMenu (projectButton.getScreenBounds().getBottomLeft()); };
+    // pulsanti della finestra (la barra del titolo di Windows non c'e': questa barra fa da barra del titolo)
+    for (auto* b : { (Button*) &minButton, (Button*) &maxButton, (Button*) &closeButton }) { addAndMakeVisible (b); b->setTooltip (b->getName()); }
+    minButton.onClick = [this] { if (auto* w = dynamic_cast<DocumentWindow*> (getTopLevelComponent())) w->setMinimised (true); };
+    maxButton.onClick = [this] { if (auto* w = dynamic_cast<DocumentWindow*> (getTopLevelComponent())) { w->maximiseButtonPressed(); maxButton.repaint(); } };
+    closeButton.onClick = [this] { if (auto* w = dynamic_cast<DocumentWindow*> (getTopLevelComponent())) w->closeButtonPressed(); };
+    closeButton.setTooltip ("Chiudi la finestra (l'audio continua: per uscire, icona nella tray -> Esci)");
     Ui::style (lockButton, "ghost");
     Ui::icon (lockButton, "lock");
     lockButton.onClick = [this] { setLocked (! locked); };
@@ -775,6 +793,9 @@ MainComponent::MainComponent()
 
     statusLabel.setColour (Label::textColourId, Palette::textDim);
     statusLabel.setFont (FontOptions (12.0f));
+    statusLabel.getProperties().set ("bq.pills", true);
+    projectLabel.getProperties().set ("bq.pills", true);
+    projectLabel.getProperties().set ("bq.accent", true);
     statusLabel.setJustificationType (Justification::centredLeft);
     statusLabel.setMinimumHorizontalScale (1.0f);
     addAndMakeVisible (statusLabel);
@@ -988,9 +1009,34 @@ void MainComponent::renderBackdrop (float px)
             g.strokePath (curve (wv.spread * (float) k / 13.0f), PathStrokeType (k == 0 ? 1.8f : 0.9f));
         }
     }
+    // scintille lungo l'onda principale (pulviscolo luminoso)
+    {
+        Random rng (7);
+        const auto& wv = waves[0];
+        for (int i = 0; i < 260; ++i)
+        {
+            const float t = 0.15f + 0.6f * rng.nextFloat();
+            const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase));
+            const float spread = (rng.nextFloat() - 0.3f) * 0.12f * (1.0f - std::abs (t - 0.4f));
+            const Point<float> pt (-0.05f * w + t * 1.1f * w, (y + spread) * h);
+            const float sz = 0.8f + 1.8f * rng.nextFloat() * rng.nextFloat();
+            g.setColour (Palette::fireOrange.interpolatedWith (Palette::fireYellow, rng.nextFloat()).withAlpha (0.25f + 0.6f * rng.nextFloat()));
+            g.fillEllipse (Rectangle<float> (sz, sz).withCentre (pt));
+        }
+    }
     // vignettatura ai bordi
     g.setGradientFill (ColourGradient (Colours::transparentBlack, w * 0.5f, h * 0.45f, Colours::black.withAlpha (0.55f), 0.0f, h * 1.1f, true));
     g.fillAll();
+    // bordi della finestra: luce arancio a sinistra, viola a destra
+    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.22f), 0.0f, h * 0.6f, Palette::fireOrange.withAlpha (0.0f), w * 0.12f, h * 0.6f, false));
+    g.fillRect (0.0f, 0.0f, w * 0.12f, h);
+    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.22f), w, h * 0.4f, Palette::violet.withAlpha (0.0f), w * 0.88f, h * 0.4f, false));
+    g.fillRect (w * 0.88f, 0.0f, w * 0.12f, h);
+    {
+        ColourGradient eg (Palette::fireOrange.withAlpha (0.8f), 0.0f, 0.0f, Palette::violet.withAlpha (0.8f), w, 0.0f, false);
+        g.setGradientFill (eg);
+        g.drawRoundedRectangle (Rectangle<float> (0.5f, 0.5f, w - 1.0f, h - 1.0f), 10.0f, 1.2f);
+    }
 }
 
 void MainComponent::paint (Graphics& g)
@@ -1076,41 +1122,46 @@ void MainComponent::resized()
     auto r = getLocalBounds();
     auto top = r.removeFromTop (toolbarHeight).reduced (6, 6);
 
-    // barra in alto: [logo] | file | + Traccia | impostazioni ............ test, zoom
+    // barra in alto (fa anche da barra del titolo): [logo BACKQUALIZER  progetto v]   [+ Traccia | Audio Plugin Preset]   [Test Blocca 100%  _ [] X]
     toolbarSeparators.clear();
     const bool tiny = getWidth() < 980;   // finestra stretta: solo icone e logo senza nome
     logoTextVisible = ! tiny;
-    top.removeFromLeft (tiny ? 40 : 170);
     const Font bf (FontOptions (14.0f));
-    // larghezza dal testo (carattere monospazio) + icona
     auto widthOf = [&bf] (TextButton& b) { return (int) GlyphArrangement::getStringWidth (bf, b.getButtonText()) + (b.getButtonText().isEmpty() ? 28 : 40); };
-    auto place = [&] (TextButton& b) { b.setBounds (top.removeFromLeft (widthOf (b))); top.removeFromLeft (2); };
-    auto separator = [&] { top.removeFromLeft (6); toolbarSeparators.push_back (top.getX()); top.removeFromLeft (8); };
-    // finestra stretta: i pulsanti dei file mostrano solo l'icona (il nome resta nel tooltip)
-    const bool compact = true;   // icone sole: il nome e' nel tooltip
-    const std::pair<TextButton*, const char*> fileButtons[] = { { &newButton, "Nuovo" }, { &openButton, "Apri" }, { &saveButton, "Salva" }, { &saveAsButton, "Salva come" } };
-    for (auto& [b, text] : fileButtons) b->setButtonText (compact ? String() : String (text));
-    top.removeFromLeft (8);
-    const int groupX = top.getX();
-    for (auto& fb : fileButtons) place (*fb.first);
     {
         static const char* const names[] = { "Audio", "Plugin", "Preset", "Test L/R" };
         TextButton* bs[] = { &audioButton, &pluginsButton, &presetButton, &testButton };
         for (int i = 0; i < 4; ++i) bs[i]->setButtonText (tiny ? String() : String (names[i]));
     }
-    separator();
-    place (addTrackButton);
-    separator();
-    place (audioButton); place (pluginsButton); place (presetButton);
-    toolbarGroup = Rectangle<int> (groupX - 8, 4, presetButton.getRight() + 8 - (groupX - 8), toolbarHeight - 8);
+    // destra: pulsanti della finestra, poi zoom, blocca, test
+    closeButton.setBounds (top.removeFromRight (44));
+    top.removeFromRight (2);
+    maxButton.setBounds (top.removeFromRight (40));
+    minButton.setBounds (top.removeFromRight (40));
+    top.removeFromRight (10);
     zoomButton.setBounds (top.removeFromRight (widthOf (zoomButton)));
     top.removeFromRight (2);
     lockButton.setBounds (top.removeFromRight (widthOf (lockButton)));
     top.removeFromRight (2);
     testButton.setBounds (top.removeFromRight (widthOf (testButton)));
+    top.removeFromRight (10);
+    // sinistra: logo, nome, progetto
+    top.removeFromLeft (tiny ? 40 : 170);
+    projectButton.setBounds (top.removeFromLeft (jmin (tiny ? 120 : 220, widthOf (projectButton))));
+    top.removeFromLeft (10);
+    // centro: azioni principali in un riquadro, centrato nello spazio libero
+    const int groupW = widthOf (addTrackButton) + widthOf (audioButton) + widthOf (pluginsButton) + widthOf (presetButton) + 6 + 14 + 16;
+    int gx = jmax (top.getX() + 8, top.getCentreX() - groupW / 2);
+    auto placeAt = [&] (TextButton& b) { b.setBounds (gx, top.getY(), widthOf (b), top.getHeight()); gx += b.getWidth() + 2; };
+    gx += 8;
+    const int groupX = gx;
+    placeAt (addTrackButton);
+    gx += 6; toolbarSeparators.push_back (gx); gx += 8;
+    placeAt (audioButton); placeAt (pluginsButton); placeAt (presetButton);
+    toolbarGroup = Rectangle<int> (groupX - 8, 4, presetButton.getRight() + 8 - (groupX - 8), toolbarHeight - 8);
 
     // barra di stato in basso: dispositivo a sinistra, CPU / latenza / L-R a destra
-    statusBarArea = r.removeFromBottom (28);
+    statusBarArea = r.removeFromBottom (34);
     noDeviceArea = {};
     if (showNoDeviceBanner)
     {
@@ -1119,9 +1170,9 @@ void MainComponent::resized()
     }
     configureAudioButton.setVisible (showNoDeviceBanner);
     {
-        auto sb = statusBarArea.reduced (16, 5);
+        auto sb = statusBarArea.reduced (14, 5);
         cpuLabel.setBounds (sb.removeFromRight (jmin (420, sb.getWidth() / 2)));
-        const int pw = jmin (sb.getWidth() / 2, (int) GlyphArrangement::getStringWidth (Font (FontOptions (12.0f, Font::bold)), projectLabel.getText()) + 16);
+        const int pw = jmin (sb.getWidth() / 2, (int) GlyphArrangement::getStringWidth (Font (FontOptions (12.5f)), projectLabel.getText()) + 56);
         projectLabel.setBounds (sb.removeFromLeft (pw));
         statusLabel.setBounds (sb);
     }
@@ -2228,8 +2279,34 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
     });
 }
 
+void MainComponent::mouseDown (const MouseEvent& e)
+{
+    // la barra in alto fa da barra del titolo: trascinandola si sposta la finestra
+    draggingWindow = false;
+    if (e.eventComponent != this || e.y >= toolbarHeight || e.mods.isPopupMenu()) return;
+    if (auto* w = dynamic_cast<ResizableWindow*> (getTopLevelComponent()); w != nullptr && ! w->isFullScreen() && ! (bool) w->getProperties()["bq.maximised"])
+    {
+        draggingWindow = true;
+        windowDragger.startDraggingComponent (w, e.getEventRelativeTo (w));
+    }
+}
+
+void MainComponent::mouseDrag (const MouseEvent& e)
+{
+    if (draggingWindow)
+        if (auto* w = getTopLevelComponent())
+            windowDragger.dragComponent (w, e.getEventRelativeTo (w), nullptr);
+}
+
+void MainComponent::mouseDoubleClick (const MouseEvent& e)
+{
+    if (e.eventComponent == this && e.y < toolbarHeight)
+        if (auto* w = dynamic_cast<DocumentWindow*> (getTopLevelComponent())) { w->maximiseButtonPressed(); maxButton.repaint(); }
+}
+
 void MainComponent::mouseUp (const MouseEvent& e)
 {
+    draggingWindow = false;
     if (e.eventComponent == &cpuLabel && ! e.mods.isPopupMenu())
         showLatencyPanel();
 }
@@ -2739,6 +2816,8 @@ void MainComponent::updateTitle()
     if (auto* w = findParentComponentOfClass<DocumentWindow>())
         w->setName ("BACKQUALIZER  -  " + name + (dirty ? " *" : ""));
     projectLabel.setText (name + (dirty ? "  * modificato" : ""), dontSendNotification);
+    projectButton.setButtonText (name + (dirty ? " *" : ""));
+    resized();
     projectLabel.setColour (Label::textColourId, dirty ? Palette::fireYellow : Palette::text);
     projectLabel.setTooltip (dirty ? "Ci sono modifiche non salvate nel progetto (Ctrl+S per salvare).\n"
                                      "La sessione resta comunque ripristinata alla prossima apertura."

@@ -311,7 +311,7 @@ public:
             else if (type == 2)
             {
                 auto* tlw = dynamic_cast<juce::ResizableWindow*> (getTopLevelComponent());
-                if (tlw != nullptr && (tlw->isFullScreen() || tlw->isKioskMode()))
+                if (tlw != nullptr && (tlw->isFullScreen() || tlw->isKioskMode() || (bool) tlw->getProperties()["bq.maximised"]))
                 {
                     g.drawRect (juce::Rectangle<float> (9.0f, 9.0f).withCentre (c.translated (-1.5f, 1.5f)), 1.3f);
                     g.drawLine (c.x - 3.0f + 1.5f, c.y - 6.0f + 1.5f, c.x + 6.0f - 1.5f + 1.5f, c.y - 6.0f + 1.5f, 1.3f);
@@ -398,6 +398,41 @@ public:
         g.drawRect (0, 0, w, h, 1);
     }
 
+    /** Etichette a "pillole" (barra di stato): il testo diviso da "  |  " diventa una fila di riquadri arrotondati. */
+    void drawLabel (juce::Graphics& g, juce::Label& l) override
+    {
+        if (! l.getProperties().contains ("bq.pills")) { LookAndFeel_V4::drawLabel (g, l); return; }
+        const juce::Font f (juce::FontOptions (12.5f));
+        g.setFont (f);
+        const bool accent = l.getProperties().contains ("bq.accent");
+        float x = 0.0f;
+        const float h = juce::jmin (22.0f, (float) l.getHeight()), y = ((float) l.getHeight() - h) * 0.5f;
+        for (auto part : juce::StringArray::fromTokens (l.getText(), "|", ""))
+        {
+            part = part.trim();
+            if (part.isEmpty()) continue;
+            const bool logoPill = accent && x == 0.0f;
+            const float w = juce::GlyphArrangement::getStringWidth (f, part) + (logoPill ? 48.0f : 24.0f);
+            if (x + w > (float) l.getWidth()) break;
+            juce::Rectangle<float> r (x, y, w, h);
+            g.setColour (juce::Colour (0xcc17141f));
+            g.fillRoundedRectangle (r, 8.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.09f));
+            g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f);
+            auto tr = r.reduced (11.0f, 0.0f);
+            if (logoPill)
+            {
+                static const juce::Image lg = juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+                g.setOpacity (1.0f);
+                g.drawImage (lg, tr.removeFromLeft (16.0f).withSizeKeepingCentre (16.0f, 16.0f), juce::RectanglePlacement::centred);
+                tr.removeFromLeft (6.0f);
+            }
+            g.setColour (accent ? Palette::fireOrange : l.findColour (juce::Label::textColourId).withMultipliedAlpha (0.92f));
+            g.drawText (part, tr, juce::Justification::centredLeft, true);
+            x += w + 6.0f;
+        }
+    }
+
     /** Riempimento "lucido": sfumatura verticale, riflesso in alto, bordo sottile. */
     static void glossyFill (juce::Graphics& g, juce::Rectangle<float> r, float radius, juce::Colour c, bool hover, bool down)
     {
@@ -478,6 +513,8 @@ public:
             else
             {
                 auto base = on ? onCol : (style == "chip" ? bg.interpolatedWith (Palette::panelLight, 0.6f) : Palette::panelLight);
+                if (! on && b.getProperties().contains ("bq.tint"))   // spento ma colorato (M viola, S arancio): si riconoscono a colpo d'occhio
+                    base = Palette::panelLight.interpolatedWith (juce::Colour ((juce::uint32) (juce::int64) b.getProperties()["bq.tint"]), 0.45f);
                 if (! en) base = base.withMultipliedAlpha (0.5f);
                 glossyFill (g, r, radius, base, highlighted && en, down);
                 if (on)

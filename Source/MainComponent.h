@@ -402,19 +402,24 @@ public:
         const juce::Font f (juce::FontOptions (12.0f));
         g.setFont (f);
         float x = (float) getWidth();
-        const float h = juce::jmin (18.0f, (float) getHeight() - 2.0f), y = ((float) getHeight() - h) * 0.5f;
+        const float h = juce::jmin (22.0f, (float) getHeight()), y = ((float) getHeight() - h) * 0.5f;
         for (auto it = pills.rbegin(); it != pills.rend(); ++it)
         {
-            const float w = juce::GlyphArrangement::getStringWidth (f, it->text) + 24.0f;
+            const float w = juce::GlyphArrangement::getStringWidth (f, it->text) + 34.0f;
             x -= w;
             juce::Rectangle<float> r (x, y, w, h);
-            g.setColour (Palette::panelLight);
-            g.fillRect (r);
+            g.setColour (juce::Colour (0xcc17141f));
+            g.fillRoundedRectangle (r, 8.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.09f));
+            g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f);
+            const auto c = juce::Point<float> (r.getX() + 13.0f, r.getCentreY());
+            g.setColour (it->dot.withAlpha (0.3f));
+            g.fillEllipse (juce::Rectangle<float> (13.0f, 13.0f).withCentre (c));
             g.setColour (it->dot);
-            g.fillRect (juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ r.getX() + 9.0f, r.getCentreY() }));
+            g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre (c));
             g.setColour (Palette::text);
-            g.drawText (it->text, r.withTrimmedLeft (17.0f).withTrimmedRight (6.0f), juce::Justification::centredLeft, false);
-            x -= 4.0f;
+            g.drawText (it->text, r.withTrimmedLeft (24.0f).withTrimmedRight (6.0f), juce::Justification::centredLeft, false);
+            x -= 6.0f;
         }
     }
 
@@ -510,18 +515,21 @@ class FxSlotRow : public juce::Component
 public:
     FxSlotRow()
     {
-        for (auto* b : { (juce::Button*) &power, (juce::Button*) &name, (juce::Button*) &remove }) addAndMakeVisible (b);
+        // acceso/spento dal pallino colorato del nome; la X compare solo passandoci sopra
+        for (auto* b : { (juce::Button*) &name, (juce::Button*) &remove }) addAndMakeVisible (b);
+        addChildComponent (power);
         remove.setButtonText ("x");
+        remove.setVisible (false);
         power.setClickingTogglesState (false);
+        addMouseListener (this, true);
     }
+    void mouseEnter (const juce::MouseEvent&) override { remove.setVisible (true); }
+    void mouseExit (const juce::MouseEvent&) override { remove.setVisible (isMouseOver (true)); }
     void resized() override
     {
         auto r = getLocalBounds();
-        power.setBounds (r.removeFromLeft (34));
-        r.removeFromLeft (2);
-        remove.setBounds (r.removeFromRight (18));
-        r.removeFromRight (2);
         name.setBounds (r);
+        remove.setBounds (r.removeFromRight (22).reduced (1));
     }
     juce::TextButton power, remove;
     FxSlotButton name;
@@ -1074,6 +1082,9 @@ public:
     int xrunBase = 0;                   // interruzioni del driver al momento di "Azzera contatori"
     juce::uint32 lastXRunMs = 0;
     void mouseUp (const juce::MouseEvent&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
     void removeTrack (Track&);
     void removeTrackNow (Track&);
     void removeTrackImmediately (Track*);
@@ -1206,6 +1217,10 @@ private:
     juce::TextButton newButton { "Nuovo" }, openButton { "Apri" }, saveButton { "Salva" }, saveAsButton { "Salva come" },
                      addTrackButton { "Traccia" }, audioButton { "Audio" }, pluginsButton { "Plugin" },
                      presetButton { "Preset" }, testButton { "Test L/R" }, zoomButton { "100%" }, lockButton { "Blocca" };
+    juce::TextButton projectButton;     // nome del progetto nella barra in alto: clic = menu del progetto
+    StudioLookAndFeel::TitleBarButton minButton { 1 }, maxButton { 2 }, closeButton { 4 };   // pulsanti della finestra
+    juce::ComponentDragger windowDragger;   // la barra in alto sposta la finestra (niente barra del titolo di Windows)
+    bool draggingWindow = false;
     bool locked = false;
     int statusCounter = 0;
     static constexpr int toolbarHeight = 38;
