@@ -1,0 +1,1245 @@
+#pragma once
+// Colore retro: colore "lo-fi" a moduli in serie (Rumore, Oscillazione, Distorsione, Digitale, Spazio, Perdita, Eco)
+// con sezione master (Cut, Tono, Compressione, Larghezze, guadagni) e soft-clipper cubico sempre attivo.
+// Formule e tabelle ricavate dalle misure di un effetto lo-fi commerciale (render offline a 48 kHz). Nei commenti:
+//   [A] misurato con precisione, [B] misurato con modello approssimato, [C] stimato (non misurato).
+// Ordine del segnale: In Gain -> In Width -> (Rumore pre) -> Oscillazione -> Distorsione -> Digitale -> Spazio ->
+// Perdita -> Eco -> EQ master (Cut + Tono) -> Compressione -> (Rumore post) -> soft-clipper -> Out Width -> Out Gain
+// -> latenza fissa (64 campioni + passa-tutto misurato).
+// Le parti casuali (rumore, flux, usura, dropout) usano generatori deterministici: stesso seme, stesso risultato.
+// Valori iniziali = preset "Color Film" dell'originale. Nessuna allocazione in processFx (tutto in prepareToPlay).
+// Incluso da AuditionEffects.h (dopo AutoVocoder.h, stesso namespace e stessa base EffectBase).
+
+namespace AuditionFx
+{
+    namespace RetroDsp
+    {
+        /** [A] Passa-basso di 1 ordine "matched" (polo in e^(-2 pi f/fs), nessuno zero a Nyquist): a 20 kHz scende
+            dolcemente come nell'originale invece di andare a zero come la versione bilineare. */
+        inline Biquad lowPass1m (double sr, double f)
+        {
+            const double a = std::exp (-MathConstants<double>::twoPi * f / sr);
+            return { 1.0 - a, 0.0, 0.0, -a, 0.0 };
+        }
+        constexpr float twoPi = 6.283185307179586f;
+
+        /** Generatore pseudo-casuale deterministico (xorshift64*), seme passato per splitmix64. */
+        struct Rng
+        {
+            uint64 s = 0x9E3779B97F4A7C15ull;
+            void seed (uint64 v) noexcept
+            {
+                uint64 z = v + 0x9E3779B97F4A7C15ull;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                s = (z ^ (z >> 31)) | 1ull;
+            }
+            inline uint64 next() noexcept { s ^= s >> 12; s ^= s << 25; s ^= s >> 27; return s * 2685821657736338717ull; }
+            inline float uni() noexcept   { return (float) (next() >> 40) * (1.0f / 16777216.0f); }   // [0, 1)
+            inline float bi() noexcept    { return uni() * 2.0f - 1.0f; }                             // [-1, 1)
+            inline float gauss() noexcept { return (uni() + uni() + uni() + uni() - 2.0f) * 1.7320508f; }   // ~N(0,1)
+        };
+
+        /** Valore casuale lento: punti casuali a "inc" punti per campione, interpolati (Catmull-Rom). */
+        struct SmoothRand
+        {
+            static constexpr float invStd = 2.0f;   // l'uscita ha deviazione standard circa 0,5: * invStd ~ N(0,1)
+            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            double ph = 0.0;
+            void reset (Rng& r) noexcept { p0 = r.bi(); p1 = r.bi(); p2 = r.bi(); p3 = r.bi(); ph = (double) r.uni(); }
+            inline float next (Rng& r, double inc) noexcept
+            {
+                ph += inc;
+                while (ph >= 1.0) { ph -= 1.0; p0 = p1; p1 = p2; p2 = p3; p3 = r.bi(); }
+                const float t = (float) ph;
+                return 0.5f * (2.0f * p1 + (p2 - p0) * t + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t * t
+                               + (3.0f * (p1 - p2) + p3 - p0) * t * t * t);
+            }
+        };
+
+        /** Interpolazione lineare su tabella (x crescenti), valori fuori tabella tenuti agli estremi. */
+        template <size_t N>
+        inline float table (const float (&xs)[N], const float (&ys)[N], float x) noexcept
+        {
+            if (x <= xs[0]) return ys[0];
+            for (size_t k = 1; k < N; ++k)
+                if (x <= xs[k]) return ys[k - 1] + (ys[k] - ys[k - 1]) * (x - xs[k - 1]) / (xs[k] - xs[k - 1]);
+            return ys[N - 1];
+        }
+
+        /** Linea di ritardo circolare (dimensione potenza di 2, preparata fuori dal thread audio). */
+        struct Ring
+        {
+            std::vector<float> buf;
+            int mask = 0, w = 0;
+            void prepare (int minSize)
+            {
+                int s = 16;
+                while (s < minSize) s <<= 1;
+                buf.assign ((size_t) s, 0.0f);
+                mask = s - 1; w = 0;
+            }
+            void clear() { std::fill (buf.begin(), buf.end(), 0.0f); w = 0; }
+            int size() const noexcept { return mask + 1; }
+            inline void push (float x) noexcept { buf[(size_t) w] = x; w = (w + 1) & mask; }
+            /** Campione scritto d campioni fa (d = 0: l'ultimo scritto). */
+            inline float at (int d) const noexcept { return buf[(size_t) ((w - 1 - d) & mask)]; }
+            /** Lettura frazionaria (Hermite a 4 punti), d in campioni (almeno 1). */
+            inline float read (double d) const noexcept
+            {
+                d = jlimit (1.0, (double) (mask - 4), d);
+                const int i = (int) d;
+                const float f = (float) (d - (double) i);
+                const float xm1 = at (i - 1), x0 = at (i), x1 = at (i + 1), x2 = at (i + 2);
+                const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+                const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+                return ((c3 * f + c2) * f + c1) * f + x0;
+            }
+        };
+
+        /** Passa-tutto di Schroeder (diffusione del riverbero). */
+        struct Allpass
+        {
+            Ring r; int len = 8; float g = 0.65f;
+            inline float process (float x) noexcept
+            {
+                const float d = r.at (len - 1);
+                const float v = x + g * d;
+                r.push (v);
+                return d - g * v;
+            }
+        };
+
+        /** Valore levigato con un polo (k = frazione per campione). */
+        struct Smooth
+        {
+            float now = 0.0f, target = 0.0f;
+            void jump() noexcept { now = target; }
+            inline float next (float k) noexcept { now += (target - now) * k; return now; }
+        };
+
+        inline float softSat (float u) noexcept { return u / std::sqrt (1.0f + u * u); }
+
+        /** Piega a triangolo: identita' in [-1, 1], poi riflessa (periodo 4). */
+        inline float triFold (float u) noexcept
+        {
+            float m = std::fmod (u + 1.0f, 4.0f);
+            if (m < 0.0f) m += 4.0f;
+            return m < 2.0f ? m - 1.0f : 3.0f - m;
+        }
+
+        /** [A] Larghezza M/S misurata (In e Out identiche): w <= 1 -> M, S*w; w > 1 -> M*2^-(w-1), S*2^(w-1). */
+        inline void applyWidth (float& l, float& r, float w) noexcept
+        {
+            if (std::abs (w - 1.0f) < 1.0e-4f) return;
+            float m = 0.5f * (l + r), s = 0.5f * (l - r);
+            if (w <= 1.0f) s *= w;
+            else { const float e = std::exp2 (w - 1.0f); m /= e; s *= e; }
+            l = m + s; r = m - s;
+        }
+
+        /** [A] Soft-clipper cubico sempre attivo (pendenza nell'origine +0,96 dB, tetto -0,1 dBFS, senza memoria,
+            non sovracampionato come l'originale). */
+        inline float clip (float v) noexcept
+        {
+            if (v > 1.3625f)  return 0.98855f;
+            if (v < -1.3625f) return -0.98855f;
+            return v * (1.117092f - 0.210911f * v * v);
+        }
+
+        //==========================================================================================================
+        /** Motore della distorsione (9 tipi): pre-EQ -> guadagno -> waveshaper (+ bias da Overload) -> DC block
+            -> post-EQ. Per ogni tipo: guadagno a piccolo segnale G0 (sinusoide 1 kHz a -40 dBFS) e livello di
+            saturazione P (curva statica a 0 dBFS) misurati a quantita' 25/50/100 % [B]; y = P * (f(G x / P + b) - f(b)).
+            Nessun sovracampionamento, come l'originale (stesso aliasing). */
+        struct DistortCore
+        {
+            struct TypeDef { float g0[3]; float p[3]; float bias, ovBias; };
+            static const TypeDef& typeDef (int t) noexcept
+            {
+                static const TypeDef d[9] = {
+                    { { -0.6f,  2.4f,  6.9f }, { 1.0f,  0.33f,  0.04f  }, 0.25f, 0.50f },   // 0 coppia valvole: pari + dispari, potenza 0,75 oltre il ginocchio
+                    { { -0.7f, -1.1f,  1.9f }, { 1.2f,  0.8f,   0.25f  }, 0.0f,  0.10f },   // 1 raddrizzatore: semionda negativa schiacciata (H2)
+                    { { -0.2f,  1.6f, 13.2f }, { 0.97f, 0.51f,  0.22f  }, 0.0f,  0.05f },   // 2 crunch: clip duro simmetrico
+                    { { -1.6f, -0.6f,  3.1f }, { 0.2f,  0.08f,  0.03f  }, 0.0f,  0.05f },   // 3 piega: wave-folder sinusoidale
+                    { { -4.2f,  0.7f, 10.3f }, { 0.9f,  0.35f,  0.04f  }, 0.0f,  0.05f },   // 4 zap: lineare poi piega a triangolo (p = soglia d'ingresso)
+                    { {  1.1f,  2.0f,  6.4f }, { 1.29f, 1.29f,  0.25f  }, 0.0f,  0.05f },   // 5 trasformatore morbido
+                    { { -1.5f,  2.5f, 14.0f }, { 0.68f, 0.29f,  0.06f  }, 0.0f,  0.08f },   // 6 nastro (default)
+                    { {  1.1f,  4.9f, 12.6f }, { 0.2f,  0.125f, 0.072f }, 0.15f, 0.20f },   // 7 quadra asimmetrica
+                    { {  5.2f, 10.9f, 23.1f }, { 0.019f, 0.022f, 0.041f }, 0.05f, 0.20f } }; // 8 cassetta 4 piste
+                return d[jlimit (0, 8, t)];
+            }
+
+            int type = 6;
+            double sr = 48000.0;
+            StereoBiquad pre[2], post[2], dc;
+            int nPre = 0, nPost = 0;
+            float gT = 1.0f, pT = 8.0f, bT = 0.0f;           // obiettivi del blocco
+            float gNow = 1.0f, pNow = 8.0f, bNow = 0.0f;     // valori levigati
+            float gEff = 1.0f, fb0 = 0.0f, sm = 0.01f;
+
+            void prepare (double sampleRate)
+            {
+                sr = sampleRate;
+                sm = (float) (1.0 - std::exp (-1.0 / (0.01 * sr)));
+                dc.c = Biquad::pass1 (sr, 10.0, true);
+                setType (type, true);
+                reset();
+            }
+            void reset()
+            {
+                for (auto& f : pre) f.reset();
+                for (auto& f : post) f.reset();
+                dc.reset();
+                gNow = gT; pNow = pT; bNow = bT;
+            }
+            void setType (int t, bool force = false)
+            {
+                t = jlimit (0, 8, t);
+                if (t == type && ! force) return;
+                type = t;
+                nPre = nPost = 0;
+                auto lim = [this] (double f) { return jmin (f, 0.45 * sr); };
+                switch (type)
+                {
+                    case 0:   // [B] passa-alto ripido ~45 Hz e passa-basso dolce ~6 kHz
+                        pre[0].c = Biquad::pass2 (sr, 45.0, 0.7071, true); pre[1].c = pre[0].c; nPre = 2;
+                        post[0].c = RetroDsp::lowPass1m (sr, lim (6000.0)); nPost = 1; break;
+                    case 1:   // [B] +3,4 dB sotto ~200 Hz, passa-basso dolce ~12 kHz
+                        post[0].c = Biquad::lowShelf1 (sr, 200.0, 3.4); post[1].c = RetroDsp::lowPass1m (sr, lim (12000.0)); nPost = 2; break;
+                    case 2:
+                        post[0].c = RetroDsp::lowPass1m (sr, lim (14000.0)); nPost = 1; break;
+                    case 4:
+                        post[0].c = RetroDsp::lowPass1m (sr, lim (9000.0)); nPost = 1; break;
+                    case 5:   // [B] passa-alto ripido ~50 Hz ("trasformatore")
+                        pre[0].c = Biquad::pass2 (sr, 57.0, 0.7071, true); pre[1].c = pre[0].c; nPre = 2; break;
+                    case 6:   // [B] "head bump": +4..+6 dB sotto 200 Hz rispetto ai medi
+                        pre[0].c = Biquad::lowShelf2 (sr, 250.0, 3.8); pre[1].c = Biquad::peak (sr, 60.0, 1.0, 2.2); nPre = 2; break;
+                    default: break;
+                }
+                for (auto& f : pre) f.reset();
+                for (auto& f : post) f.reset();
+            }
+            /** amt 0..1 (0 = pulito), overload 0..1 (default 0,29: le tabelle sono misurate li'). */
+            void setAmount (float amt, float overload)
+            {
+                const auto& d = typeDef (type);
+                static const float xs[4] = { 0.0f, 0.25f, 0.5f, 1.0f };
+                const float gs[4] = { 0.0f, d.g0[0], d.g0[1], d.g0[2] };
+                const float ps[4] = { std::log (8.0f), std::log (d.p[0]), std::log (d.p[1]), std::log (d.p[2]) };
+                const float ramp = jmin (1.0f, amt * 4.0f);   // sotto il 25 % l'Overload entra gradualmente
+                // [B] Overload: circa +6 dB di drive per unita' e bias (asimmetria -> H2) prima del waveshaper
+                const float gDb = table (xs, gs, amt) + 6.0f * (overload - 0.29f) * ramp;
+                gT = std::pow (10.0f, gDb / 20.0f);
+                float p = std::exp (table (xs, ps, amt));
+                if (type == 4) p *= gT;   // zap: la tabella da' la soglia d'ingresso, l'uscita piega a soglia * guadagno
+                pT = p;
+                bT = (d.bias + d.ovBias * overload * overload) * ramp;
+            }
+            inline float shape (float u) const noexcept
+            {
+                switch (type)
+                {
+                    case 0:  return u / std::sqrt (std::sqrt (std::sqrt (1.0f + u * u)));   // u / (1+u^2)^(1/8): oltre il ginocchio cresce come u^0,75
+                    case 1:  { if (u >= 0.0f) return softSat (u); return 0.12f * softSat (u * (1.0f / 0.12f)); }
+                    case 2:
+                    case 8:  return jlimit (-1.0f, 1.0f, u);
+                    case 3:  return std::sin (u);
+                    case 4:  return triFold (u);
+                    case 7:  return jlimit (-1.06f, 1.0f, u);
+                    default: return softSat (u);
+                }
+            }
+            /** Una volta per campione, prima dei canali. fluxMul: modulazione casuale del drive (Flux). */
+            inline void tick (float fluxMul) noexcept
+            {
+                gNow += (gT - gNow) * sm; pNow += (pT - pNow) * sm; bNow += (bT - bNow) * sm;
+                gEff = gNow * fluxMul / jmax (1.0e-6f, pNow);
+                fb0 = shape (bNow);
+            }
+            inline float process (float x, int ch) noexcept
+            {
+                for (int k = 0; k < nPre; ++k) x = pre[k].process (x, ch);
+                float y = pNow * (shape (x * gEff + bNow) - fb0);
+                y = dc.process (y, ch);
+                for (int k = 0; k < nPost; ++k) y = post[k].process (y, ch);
+                return y;
+            }
+        };
+    }
+
+    //==============================================================================================================
+    class RetroColor : public EffectBase
+    {
+    public:
+        static constexpr int kLatency = 64;   // [A] latenza dichiarata dall'originale (piu' il passa-tutto: picco a 66)
+
+        explicit RetroColor (const Info& i) : EffectBase (i)
+        {
+            // --- le 8 manopole grandi (default: preset "Color Film")
+            magnitude   = addFloat ("magnitude", "Intensita' globale", 0.0f, 100.0f, 100.0f, "%", 0);
+            noiseAmt    = addFloat ("noise", "Rumore", 0.0f, 100.0f, 12.38f, "%", 1);
+            wobbleAmt   = addFloat ("wobble", "Oscillazione", 0.0f, 100.0f, 41.23f, "%", 1);
+            distortAmt  = addFloat ("distort", "Distorsione", 0.0f, 100.0f, 25.0f, "%", 1);
+            digitalAmt  = addFloat ("digital", "Digitale", 0.0f, 100.0f, 6.19f, "%", 1);
+            spaceAmt    = addFloat ("space", "Spazio", 0.0f, 100.0f, 10.0f, "%", 1);
+            lossAmt     = addFloat ("loss", "Perdita", 0.0f, 100.0f, 15.0f, "%", 1);
+            echoAmt     = addFloat ("echo", "Eco", 0.0f, 100.0f, 15.0f, "%", 1);
+            // --- distorsione
+            distType    = addChoice ("distType", "Distorsione - Tipo", distTypeNames(), 6);
+            distOverload = addFloat ("distOverload", "Distorsione - Sovraccarico", 0.0f, 100.0f, 29.02f, "%", 0);
+            distMix     = addFloat ("distMix", "Distorsione - Mix", 0.0f, 100.0f, 100.0f, "%", 0);
+            distFlux    = addFloat ("distFlux", "Distorsione - Flux", 0.0f, 100.0f, 7.41f, "%", 0);
+            distLo      = addFloat ("distLo", "Distorsione - Filtro basso", 20.0f, 20000.0f, 20.0f, "Hz", 0, 632.0f);
+            distHi      = addFloat ("distHi", "Distorsione - Filtro alto", 20.0f, 20000.0f, 20000.0f, "Hz", 0, 632.0f);
+            distFilterMode = addChoice ("distFilterMode", "Distorsione - Modo filtro", { "Focus", "Taglio" }, 0);
+            // --- rumore
+            noiseTone   = addFloat ("noiseTone", "Rumore - Tono", -12.0f, 12.0f, 4.5f, "dB", 1);
+            noisePrePost = addFloat ("noisePrePost", "Rumore - Pre/Post", 0.0f, 100.0f, 100.0f, "%", 0);
+            noiseFollow = addFloat ("noiseFollow", "Rumore - Segue il segnale", 0.0f, 100.0f, 9.77f, "%", 0);
+            noiseDuck   = addFloat ("noiseDuck", "Rumore - Duck", 0.0f, 100.0f, 0.0f, "%", 0);
+            noiseFlux   = addFloat ("noiseFlux", "Rumore - Flux", 0.0f, 100.0f, 0.0f, "%", 0);
+            noiseLo     = addFloat ("noiseLo", "Rumore - Taglio bassi", 20.0f, 20000.0f, 20.0f, "Hz", 0, 632.0f);
+            noiseHi     = addFloat ("noiseHi", "Rumore - Taglio alti", 20.0f, 20000.0f, 20000.0f, "Hz", 0, 632.0f);
+            // --- oscillazione (wow & flutter)
+            wowFlutter  = addFloat ("wowFlutter", "Oscillazione - Wow/Flutter", 0.0f, 100.0f, 10.42f, "%", 0);
+            wobbleRate  = addFloat ("wobbleRate", "Oscillazione - Velocita' wow", 0.1f, 4.0f, 0.208f, "Hz", 2, 1.0f);
+            flutterRate = addFloat ("flutterRate", "Oscillazione - Velocita' flutter", 6.0f, 20.0f, 8.0f, "Hz", 1, 10.0f);
+            wobbleStereo = addBool ("wobbleStereo", "Oscillazione - Stereo", false);
+            wobbleShape = addFloat ("wobbleShape", "Oscillazione - Forma", -100.0f, 100.0f, 42.1f, "%", 0);
+            wobbleWarp  = addFloat ("wobbleWarp", "Oscillazione - Deformazione", -100.0f, 100.0f, 36.84f, "%", 0);
+            wobbleMix   = addFloat ("wobbleMix", "Oscillazione - Mix", 0.0f, 100.0f, 100.0f, "%", 0);
+            wobbleFlux  = addFloat ("wobbleFlux", "Oscillazione - Flux", 0.0f, 100.0f, 44.1f, "%", 0);
+            // --- digitale
+            digitalRateBits = addFloat ("digitalRateBits", "Digitale - Frequenza/Bit", 0.0f, 100.0f, 14.91f, "%", 0);
+            digitalSmooth   = addFloat ("digitalSmooth", "Digitale - Levigatura", 0.0f, 100.0f, 10.22f, "%", 0);
+            digitalSputter  = addFloat ("digitalSputter", "Digitale - Batteria scarica", 0.0f, 100.0f, 30.28f, "%", 0);
+            digitalDrive    = addFloat ("digitalDrive", "Digitale - Drive", 0.0f, 100.0f, 0.0f, "%", 0);
+            digitalMix      = addFloat ("digitalMix", "Digitale - Mix", 0.0f, 100.0f, 100.0f, "%", 0);
+            // --- spazio (riverbero a piastra) [C]
+            spaceDecay    = addFloat ("spaceDecay", "Spazio - Durata", 0.2f, 10.0f, 1.6f, "s", 2, 1.5f);
+            spacePreDelay = addFloat ("spacePreDelay", "Spazio - Predelay", 0.0f, 300.0f, 0.0f, "ms", 0, 50.0f);
+            spaceWidth    = addFloat ("spaceWidth", "Spazio - Larghezza", -100.0f, 100.0f, 100.0f, "%", 0);
+            spaceLo       = addFloat ("spaceLo", "Spazio - Taglio bassi", 20.0f, 20000.0f, 20.0f, "Hz", 0, 632.0f);
+            spaceHi       = addFloat ("spaceHi", "Spazio - Taglio alti", 20.0f, 20000.0f, 20000.0f, "Hz", 0, 632.0f);
+            spaceDuck     = addFloat ("spaceDuck", "Spazio - Duck", 0.0f, 100.0f, 0.0f, "%", 0);
+            // --- perdita (nastro magnetico)
+            lossWearFlutter = addFloat ("lossWearFlutter", "Perdita - Usura/Flutter", 0.0f, 100.0f, 28.12f, "%", 0);
+            lossDropouts    = addFloat ("lossDropouts", "Perdita - Buchi", 0.0f, 100.0f, 0.0f, "%", 0);
+            lossStereo      = addBool ("lossStereo", "Perdita - Usura stereo", true);
+            lossFlutterRate = addFloat ("lossFlutterRate", "Perdita - Velocita' flutter", 6.0f, 30.0f, 20.0f, "Hz", 1, 20.0f);
+            lossFlux        = addFloat ("lossFlux", "Perdita - Flux", 0.0f, 100.0f, 10.0f, "%", 0);
+            // --- eco
+            echoTime     = addFloat ("echoTime", "Eco - Tempo", 2.0f, 8000.0f, 300.0f, "ms", 0, 300.0f);
+            echoSync     = addChoice ("echoSync", "Eco - Sincro", echoSyncNames(), 6);
+            echoFeedback = addFloat ("echoFeedback", "Eco - Ripetizioni", 0.0f, 120.0f, 20.36f, "%", 0);
+            echoLo       = addFloat ("echoLo", "Eco - Taglio bassi", 20.0f, 20000.0f, 145.0f, "Hz", 0, 632.0f);
+            echoHi       = addFloat ("echoHi", "Eco - Taglio alti", 20.0f, 20000.0f, 3504.0f, "Hz", 0, 632.0f);
+            echoWidth    = addFloat ("echoWidth", "Eco - Larghezza", 0.0f, 200.0f, 150.0f, "%", 0);
+            echoPingPong = addFloat ("echoPingPong", "Eco - Ping-pong", -100.0f, 100.0f, -38.14f, "%", 0);
+            echoDuck     = addFloat ("echoDuck", "Eco - Duck", 0.0f, 100.0f, 41.52f, "%", 0);
+            echoFlux     = addFloat ("echoFlux", "Eco - Flux", 0.0f, 100.0f, 10.42f, "%", 0);
+            echoDistort  = addFloat ("echoDistort", "Eco - Distorsione nelle ripetizioni", 0.0f, 100.0f, 23.66f, "%", 0);
+            // --- master
+            inGain     = addFloat ("inGain", "Guadagno di ingresso", -18.0f, 18.0f, 0.0f, "dB", 1);
+            outGain    = addFloat ("outGain", "Guadagno di uscita", -18.0f, 18.0f, 0.0f, "dB", 1);
+            eqEnable   = addBool ("eqOn", "EQ master attivo", true);
+            cutLo      = addFloat ("cutLo", "Taglio bassi", 20.0f, 20000.0f, 60.0f, "Hz", 0, 632.0f);
+            cutLoMode  = addChoice ("cutLoMode", "Taglio bassi - Pendenza", { "Morbido", "Ripido" }, 0);
+            cutHi      = addFloat ("cutHi", "Taglio alti", 20.0f, 20000.0f, 4994.0f, "Hz", 0, 632.0f);
+            cutHiMode  = addChoice ("cutHiMode", "Taglio alti - Pendenza", { "Morbido", "Ripido" }, 0);
+            tone       = addFloat ("tone", "Tono", -12.0f, 12.0f, -1.0f, "dB", 1);
+            toneMode   = addChoice ("toneMode", "Tono - Modo", { "Tilt", "Medi" }, 1);
+            compress   = addFloat ("compress", "Compressione", 0.0f, 100.0f, 39.87f, "%", 0);
+            inWidth    = addFloat ("inWidth", "Larghezza in ingresso", 0.0f, 200.0f, 60.34f, "%", 0);
+            outWidth   = addFloat ("width", "Larghezza", 0.0f, 200.0f, 100.0f, "%", 0);
+        }
+
+        static StringArray distTypeNames()
+        {
+            return { "Coppia valvole", "Raddrizzatore", "Crunch", "Piega", "Zap", "Trasformatore morbido",
+                     "Nastro", "Quadra asimmetrica", "Cassetta 4 piste" };
+        }
+        static StringArray echoSyncNames()
+        {
+            return { "Libero (ms)", "1/32", "1/16T", "1/16", "1/16D", "1/8T", "1/8", "1/8D", "1/4T", "1/4", "1/4D", "1/2", "1/2D", "1/1" };
+        }
+
+        // ---------------------------------------------------------------------------------------------------
+        // Valori per la grafica (solo lettura, aggiornati dal thread audio a ogni blocco)
+        std::atomic<float> levelNoise { 0.0f }, levelWobble { 0.0f }, levelDistort { 0.0f }, levelDigital { 0.0f },
+                           levelSpace { 0.0f }, levelLoss { 0.0f }, levelEcho { 0.0f };   // 0..1: quanto lavora ogni modulo
+        std::atomic<float> wobblePhase { 0.0f }, flutterPhase { 0.0f };    // fase degli LFO (0..1)
+        std::atomic<float> wobbleRateHz { 0.0f }, flutterRateHz { 0.0f };  // velocita' in uso
+        std::atomic<float> wobbleDelayMs { 0.0f };   // ritardo attuale della testina (canale sinistro)
+        std::atomic<float> wobbleCents { 0.0f };     // deviazione d'intonazione istantanea
+        std::atomic<float> wobbleDepth { 0.0f };     // 0..1: profondita' attuale (picco-picco / 24 ms)
+        std::atomic<float> compGainDb { 0.0f };      // guadagno del compressore (> 0 alza i passaggi piano, < 0 riduce)
+        std::atomic<float> clipAmount { 0.0f };      // 0..1: quanto lavora il soft-clipper finale
+        std::atomic<float> echoTimeMs { 0.0f };      // tempo dell'eco in uso (anche in sincro)
+
+        float moduleLevel (int m) const
+        {
+            switch (m) { case 0: return levelNoise; case 1: return levelWobble; case 2: return levelDistort; case 3: return levelDigital;
+                         case 4: return levelSpace; case 5: return levelLoss; case 6: return levelEcho; default: return 0.0f; }
+        }
+
+        /** Seme dei generatori casuali (applicato al prossimo prepareToPlay). */
+        uint64 seed = 0x52433230ull;
+        void setSeed (uint64 s) { seed = s; }
+
+        double getTailLengthSeconds() const override { return 8.0; }
+
+        // ---------------------------------------------------------------------------------------------------
+        void prepareToPlay (double sr, int) override
+        {
+            sampleRate = sr;
+            const double s = sr;
+            for (int c = 0; c < 2; ++c)
+            {
+                wobRing[c].prepare ((int) (0.12 * s) + 16);
+                echoRing[c].prepare ((int) (8.1 * s) + 64);
+                latRing[c].prepare (kLatency + 32);
+            }
+            haasRing.prepare ((int) (0.03 * s) + 16);
+            preRing.prepare ((int) (0.31 * s) + 16);
+            static const float fdnMs[8] = { 29.7f, 33.9f, 37.1f, 41.3f, 43.9f, 47.3f, 51.1f, 56.3f };
+            for (int k = 0; k < 8; ++k)
+            {
+                fdnLen[k] = jmax (8, (int) std::round (fdnMs[k] * 0.001 * s));
+                fdn[k].prepare (fdnLen[k] + 8);
+                fdnDamp[k] = 0.0f;
+            }
+            static const float apMs[4] = { 4.77f, 3.59f, 12.73f, 9.31f };
+            for (int k = 0; k < 4; ++k)
+            {
+                diff[k].len = jmax (4, (int) std::round (apMs[k] * 0.001 * s));
+                diff[k].g = 0.65f;
+                diff[k].r.prepare (diff[k].len + 8);
+            }
+
+            kG       = coefMs (10.0);
+            kPar     = coefMs (30.0);
+            kEchoT   = coefMs (100.0);
+            kDrop    = coefMs (2.0);
+            kFolA    = coefMs (25.0);  kFolR  = coefMs (47.0);    // [B] Follow: attacco ~25 ms, rilascio ~47 ms
+            kDuckA   = coefMs (5.0);   kDuckR = coefMs (125.0);   // [B] Duck del rumore: attacco < 10 ms, rilascio ~125 ms
+            kEchoR   = coefMs (250.0);                             // [C] Duck dell'eco: rilascio >= 250 ms
+            kCompDet = coefMs (5.0);   kCompA = coefMs (8.0); kCompR = coefMs (60.0);   // [B] 7-10 ms / 55-65 ms
+            dampK    = (float) (1.0 - std::exp (-MathConstants<double>::twoPi * 5000.0 / s));
+
+            distCore.prepare (s);
+            echoDist.type = 6;
+            echoDist.prepare (s);
+            for (auto* f : { &hissLp, &lowLp, &lowHp, &ntA, &ntB, &nLo, &nHi, &dLo, &dHi, &digHp1, &digHp2, &smOne, &smA, &smB,
+                             &digAA, &sLo, &sHi, &eLo, &eHi, &eqLo, &eqHi0, &eqHi1, &toneA, &toneB })
+                f->reset();
+            hissLp.c = RetroDsp::lowPass1m (s, jmin (12000.0, 0.45 * s));   // [B] fruscio: bianco con passa-basso dolce
+            lowLp.c  = RetroDsp::lowPass1m (s, 300.0);                      // [B] componente grave del fruscio
+            lowHp.c  = Biquad::pass1 (s, 25.0, true);
+            digHp1.c = Biquad::pass1 (s, 20.0, true); digHp2.c = digHp1.c;   // [A] 2 poli a ~20 Hz all'ingresso del Digitale
+            digAA.c  = RetroDsp::lowPass1m (s, jmin (16000.0, 0.45 * s));   // [B] filtro anti-alias dolce sempre presente
+            // valori in cache: forzano il ricalcolo dei filtri al primo blocco
+            cNoiseTone = cSmFc = cDecay = cEqT = 1.0e9f; cEqMode = cLoMode = cHiMode = -1;
+            cNoiseLo = cNoiseHi = cDistLo = cDistHi = cSpaceLo = cSpaceHi = cEchoLo = cEchoHi = cEqLo = cEqHi = -1.0f;
+
+            // generatori casuali deterministici
+            for (int c = 0; c < 2; ++c) noiseRng[c].seed (seed + 1 + (uint64) c);
+            nfRng.seed (seed + 3); wobRng.seed (seed + 4); distRng.seed (seed + 5); lossRng.seed (seed + 6);
+            dropRng.seed (seed + 7); echoRng.seed (seed + 8);
+            nFluxRand.reset (nfRng); wobDrift.reset (wobRng); distRand.reset (distRng); echoRand.reset (echoRng);
+            wearRand.reset (lossRng);
+            for (int c = 0; c < 2; ++c) { wearRandC[c].reset (lossRng); wearFastC[c].reset (lossRng); }
+
+            humPh = wowPh = flPh = lflPh = shPh = 0.0;
+            envF = envD = envE = cEnv = 0.0f; cg = 0.0f;
+            held[0] = held[1] = 0.0f;
+            gDrop[0] = gDrop[1] = 1.0f; dropLeft[0] = dropLeft[1] = 0; dropNext[0] = dropNext[1] = 0; dropWasOn = false;
+            prevWobD = 0.0f;
+
+            updateBlock();
+            for (auto* sm : { &inG, &outG, &noiseLevel, &wobMix, &distMixS, &digMixS, &digGain, &spaceDry, &spaceWet, &echoDry, &echoWet })
+                sm->jump();
+            Dw = DwT; Df = DfT; dStd = dStdT;
+            echoD = echoDT;
+            distCore.reset(); echoDist.reset();
+            setLatencySamples (kLatency);
+            prepared = true;
+        }
+
+        void processFx (AudioBuffer<float>& b, MidiBuffer&) override
+        {
+            const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
+            if (n == 0 || nc == 0 || ! prepared) return;
+            ScopedNoDenormals noDenormals;
+            updateBlock();
+
+            static const float kAp[10] = { 0.0396f, -0.3821f, 0.8464f, 0.3518f, 0.1065f, 0.0284f, 0.0071f, 0.0017f, 0.0004f, 0.0001f };
+            float* chL = b.getWritePointer (0);
+            float* chR = nc > 1 ? b.getWritePointer (1) : nullptr;
+            double eIn[7] {}, eDiff[7] {}, eNoise = 0.0, eOut = 0.0, eClip = 0.0;
+            float minCg = 0.0f, maxCg = 0.0f;
+            bool anyComp = false;
+
+            auto acc = [&eIn, &eDiff] (int m, const float (&a)[2], const float (&z)[2])
+            {
+                eIn[m] += (double) a[0] * a[0] + (double) a[1] * a[1];
+                const double d0 = (double) z[0] - a[0], d1 = (double) z[1] - a[1];
+                eDiff[m] += d0 * d0 + d1 * d1;
+            };
+
+            for (int i = 0; i < n; ++i)
+            {
+                float x[2] = { chL[i], chR != nullptr ? chR[i] : chL[i] };
+
+                if (! bypassAll)
+                {
+                    // ---- ingresso
+                    const float gi = inG.next (kG);
+                    x[0] *= gi; x[1] *= gi;
+                    RetroDsp::applyWidth (x[0], x[1], inW);
+
+                    // inviluppi dell'ingresso (Follow/gate del rumore, duck di rumore, spazio ed eco)
+                    const float pw = 0.5f * (x[0] * x[0] + x[1] * x[1]);
+                    envF += (pw - envF) * (pw > envF ? kFolA : kFolR);
+                    envD += (pw - envD) * (pw > envD ? kDuckA : kDuckR);
+                    envE += (pw - envE) * (pw > envE ? kDuckA : kEchoR);
+
+                    // ---- rumore (generato una volta, sommato prima e/o dopo secondo Pre/Post)
+                    float nz[2] = { 0.0f, 0.0f };
+                    if (noiseOn)
+                    {
+                        makeNoise (nz);
+                        eNoise += (double) nz[0] * nz[0] + (double) nz[1] * nz[1];
+                        if (noisePre > 0.0f) { x[0] += noisePre * nz[0]; x[1] += noisePre * nz[1]; }
+                    }
+
+                    float a[2] = { x[0], x[1] };
+                    if (wobOn) { doWobble (x); acc (1, a, x); }
+                    else { wobRing[0].push (x[0]); wobRing[1].push (x[1]); }
+
+                    if (distOn) { a[0] = x[0]; a[1] = x[1]; doDistort (x); acc (2, a, x); }
+                    if (digOn)  { a[0] = x[0]; a[1] = x[1]; doDigital (x); acc (3, a, x); }
+                    if (spaceOn) { a[0] = x[0]; a[1] = x[1]; doSpace (x); acc (4, a, x); }
+                    if (lossOn) { a[0] = x[0]; a[1] = x[1]; doLoss (x); acc (5, a, x); }
+                    if (echoOn) { a[0] = x[0]; a[1] = x[1]; doEcho (x); acc (6, a, x); }
+                    else { echoRing[0].push (x[0]); echoRing[1].push (x[1]); haasRing.push (0.0f); }
+
+                    // ---- EQ master (il compressore ascolta il segnale prima dell'EQ, come nell'originale [A])
+                    const float preP2 = 0.5f * (x[0] * x[0] + x[1] * x[1]);
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        float v = x[c];
+                        if (eqLoOn) v = eqLo.process (v, c);
+                        if (eqHiOn) { v = eqHi0.process (v, c); if (eqHiHard) v = eqHi1.process (v, c); }
+                        if (toneOn) v = toneGain * toneB.process (toneA.process (v, c), c);
+                        x[c] = v;
+                    }
+
+                    // ---- compressore "a perno" [A statica]: out_dB = P + (in_dB - P) / R, P = -10,8 dBFS di picco
+                    if (compOn)
+                    {
+                        // [B] il rilevatore dell'originale sente il taglio alti solo a meta': media in dB tra prima e dopo l'EQ
+                        cEnv += ((float) std::sqrt ((double) preP2 * (0.5 * (x[0] * x[0] + x[1] * x[1]))) - cEnv) * kCompDet;
+                        // [A] nessun tetto al guadagno: sotto circa -60 dBFS la curva si appiattisce dolcemente
+                        // (livello equivalente con un fondo di -63,5 dBFS sommato in potenza)
+                        const float L = (float) (10.0 * std::log10 (2.0 * (double) cEnv + 4.4668e-7));
+                        const float tgt = (compP - L) * compSlope;
+                        cg += (tgt - cg) * (tgt < cg ? kCompA : kCompR);
+                        const float g = (float) fromDb (cg);
+                        x[0] *= g; x[1] *= g;
+                        minCg = anyComp ? jmin (minCg, cg) : cg; maxCg = anyComp ? jmax (maxCg, cg) : cg; anyComp = true;
+                    }
+
+                    // ---- rumore post (dopo EQ e compressore) [C posizione esatta]
+                    if (noiseOn && noisePost > 0.0f) { x[0] += noisePost * nz[0]; x[1] += noisePost * nz[1]; }
+
+                    // ---- soft-clipper sempre attivo, larghezza e guadagno d'uscita
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const float v = x[c];
+                        x[c] = RetroDsp::clip (v);
+                        const double d = (double) x[c] - 1.117092 * v;
+                        eClip += d * d; eOut += (double) v * v;
+                    }
+                    RetroDsp::applyWidth (x[0], x[1], outW);
+                    const float go = outG.next (kG);
+                    x[0] *= go; x[1] *= go;
+                }
+
+                // ---- latenza fissa + passa-tutto misurato [A]
+                for (int c = 0; c < 2; ++c)
+                {
+                    latRing[c].push (x[c]);
+                    float y = 0.0f;
+                    for (int k = 0; k < 10; ++k) y += kAp[k] * latRing[c].at (kLatency + k);
+                    x[c] = y;
+                }
+                chL[i] = x[0];
+                if (chR != nullptr) chR[i] = x[1];
+            }
+
+            // ---- valori per la grafica
+            auto lv = [] (double d, double e) { return (float) jlimit (0.0, 1.0, std::sqrt (d / (e + 1.0e-9))); };
+            {
+                const double rmsN = std::sqrt (eNoise / (2.0 * n));
+                levelNoise = noiseOn ? jlimit (0.0f, 1.0f, ((float) dB (rmsN) + 80.0f) / 60.0f) : 0.0f;
+            }
+            levelWobble  = wobOn ? lv (eDiff[1], eIn[1]) : 0.0f;
+            levelDistort = distOn ? lv (eDiff[2], eIn[2]) : 0.0f;
+            levelDigital = digOn ? lv (eDiff[3], eIn[3]) : 0.0f;
+            levelSpace   = spaceOn ? lv (eDiff[4], eIn[4]) : 0.0f;
+            levelLoss    = lossOn ? lv (eDiff[5], eIn[5]) : 0.0f;
+            levelEcho    = echoOn ? lv (eDiff[6], eIn[6]) : 0.0f;
+            clipAmount   = bypassAll ? 0.0f : lv (eClip, eOut);
+            compGainDb   = anyComp ? (std::abs (minCg) > std::abs (maxCg) ? minCg : maxCg) : 0.0f;
+            meterA = compGainDb.load();
+            wobblePhase = (float) wowPh; flutterPhase = (float) flPh;
+            wobbleRateHz = wowHz; flutterRateHz = flHz;
+            wobbleDelayMs = wobOn ? prevWobD : 0.0f;
+            wobbleCents = wobOn ? wobCents : 0.0f;
+            wobbleDepth = wobOn ? jlimit (0.0f, 1.0f, (Dw + Df) / 24.0f) : 0.0f;
+            echoTimeMs = (float) (echoDT * 1000.0 / sampleRate);
+            sanitize();
+        }
+
+        bool readAudition (const XmlElement&) override { return false; }
+        void writeAudition (XmlElement&) override {}
+        AudioProcessorEditor* createEditor() override;
+
+        AudioParameterFloat *magnitude, *noiseAmt, *wobbleAmt, *distortAmt, *digitalAmt, *spaceAmt, *lossAmt, *echoAmt;
+        AudioParameterChoice *distType, *distFilterMode;
+        AudioParameterFloat *distOverload, *distMix, *distFlux, *distLo, *distHi;
+        AudioParameterFloat *noiseTone, *noisePrePost, *noiseFollow, *noiseDuck, *noiseFlux, *noiseLo, *noiseHi;
+        AudioParameterFloat *wowFlutter, *wobbleRate, *flutterRate, *wobbleShape, *wobbleWarp, *wobbleMix, *wobbleFlux;
+        AudioParameterBool  *wobbleStereo;
+        AudioParameterFloat *digitalRateBits, *digitalSmooth, *digitalSputter, *digitalDrive, *digitalMix;
+        AudioParameterFloat *spaceDecay, *spacePreDelay, *spaceWidth, *spaceLo, *spaceHi, *spaceDuck;
+        AudioParameterFloat *lossWearFlutter, *lossDropouts, *lossFlutterRate, *lossFlux;
+        AudioParameterBool  *lossStereo;
+        AudioParameterFloat *echoTime, *echoFeedback, *echoLo, *echoHi, *echoWidth, *echoPingPong, *echoDuck, *echoFlux, *echoDistort;
+        AudioParameterChoice *echoSync;
+        AudioParameterFloat *inGain, *outGain, *cutLo, *cutHi, *tone, *compress, *inWidth, *outWidth;
+        AudioParameterBool  *eqEnable;
+        AudioParameterChoice *cutLoMode, *cutHiMode, *toneMode;
+
+        /** [A] Profondita' (picco-picco del ritardo, ms) del wow in funzione della quantita'. */
+        static float depthMs (float a)
+        {
+            static const float xs[11] = { 0.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f };
+            static const float ys[11] = { 0.0f, 0.645f, 1.404f, 2.310f, 3.410f, 4.774f, 6.511f, 8.795f, 11.937f, 16.529f, 23.875f };
+            return RetroDsp::table (xs, ys, a);
+        }
+
+    private:
+        using Ring = RetroDsp::Ring;
+        double sampleRate = 48000.0;
+        bool prepared = false, bypassAll = false;
+
+        float coefMs (double ms) const { return (float) (1.0 - std::exp (-1.0 / (ms * 0.001 * sampleRate))); }
+        float kG = 0.002f, kPar = 0.001f, kEchoT = 0.0002f, kDrop = 0.01f, kFolA = 0.001f, kFolR = 0.001f, kDuckA = 0.004f,
+              kDuckR = 0.0002f, kEchoR = 0.0001f, kCompDet = 0.004f, kCompA = 0.003f, kCompR = 0.0003f, dampK = 0.5f;
+
+        // ---- master
+        RetroDsp::Smooth inG, outG;
+        float inW = 1.0f, outW = 1.0f;
+        StereoBiquad eqLo, eqHi0, eqHi1, toneA, toneB;
+        bool eqLoOn = false, eqHiOn = false, eqHiHard = false, toneOn = false;
+        float toneGain = 1.0f;
+        float cEqLo = -1.0f, cEqHi = -1.0f, cEqT = 1.0e9f; int cEqMode = -1, cLoMode = -1, cHiMode = -1;
+        bool compOn = false; float compP = -10.8f, compSlope = 0.0f, cEnv = 0.0f, cg = 0.0f;
+        Ring latRing[2];
+
+        // ---- rumore
+        bool noiseOn = false; float noisePre = 0.0f, noisePost = 1.0f;
+        RetroDsp::Smooth noiseLevel;
+        RetroDsp::Rng noiseRng[2], nfRng;
+        RetroDsp::SmoothRand nFluxRand;
+        StereoBiquad hissLp, lowLp, lowHp, ntA, ntB, nLo, nHi;
+        bool ntOn = false, nLoOn = false, nHiOn = false, folOn = false, nDuckOn = false;
+        float cNoiseTone = 1.0e9f, cNoiseLo = -1.0f, cNoiseHi = -1.0f;
+        float folK = 36.0f, folMax = 0.0f, nDuckThr = 0.0f, nFlux = 0.0f, hissSigma = 0.0f, lowSigma = 0.0f;
+        double humPh = 0.0, humInc = 0.0;
+        float envF = 0.0f, envD = 0.0f, envE = 0.0f;
+
+        // ---- oscillazione
+        bool wobOn = false, wobStereo = false;
+        Ring wobRing[2];
+        RetroDsp::Rng wobRng; RetroDsp::SmoothRand wobDrift;
+        RetroDsp::Smooth wobMix;
+        double wowPh = 0.0, flPh = 0.0;
+        float wowHz = 0.2f, flHz = 8.0f, DwT = 0.0f, DfT = 0.0f, dStdT = 0.0f, Dw = 0.0f, Df = 0.0f, dStd = 0.0f;
+        float shapeK = 0.0f, shapeNorm = 1.0f; double warpM = 0.5;
+        float prevWobD = 0.0f, wobCents = 0.0f;
+
+        // ---- distorsione
+        bool distOn = false, distFocus = true, dLoOn = false, dHiOn = false;
+        RetroDsp::DistortCore distCore;
+        RetroDsp::Smooth distMixS;
+        RetroDsp::Rng distRng; RetroDsp::SmoothRand distRand;
+        StereoBiquad dLo, dHi;
+        float cDistLo = -1.0f, cDistHi = -1.0f, distFluxV = 0.0f;
+
+        // ---- digitale
+        bool digOn = false, rateOn = false, qOn = false, driveOn = false;
+        double shPh = 0.0, shInc = 1.0;
+        float held[2] {}, qS = 0.0f, sputT = 0.0f, driveG = 1.0f, smoothV = 0.0f, cSmFc = 1.0e9f;
+        StereoBiquad digHp1, digHp2, smOne, smA, smB, digAA;
+        RetroDsp::Smooth digMixS, digGain;
+
+        // ---- spazio
+        bool spaceOn = false, sLoOn = false, sHiOn = false;
+        Ring preRing, fdn[8];
+        RetroDsp::Allpass diff[4];
+        int fdnLen[8] {}, preD = 0;
+        float fdnG[8] {}, fdnDamp[8] {}, cDecay = 1.0e9f, spaceW = 1.0f, spaceDuckV = 0.0f, cSpaceLo = -1.0f, cSpaceHi = -1.0f;
+        StereoBiquad sLo, sHi;
+        RetroDsp::Smooth spaceDry, spaceWet;
+
+        // ---- perdita
+        bool lossOn = false, lossStereoOn = true;
+        RetroDsp::Rng lossRng, dropRng;
+        RetroDsp::SmoothRand wearRand, wearRandC[2], wearFastC[2];
+        float wearD = 0.0f, flutD = 0.0f, flutM = 1.0f, lossFluxV = 0.0f, dropLambda = 0.0f;
+        double lflPh = 0.0, lflInc = 0.0;
+        float gDrop[2] { 1.0f, 1.0f }, dropDepth[2] { 1.0f, 1.0f };
+        int dropLeft[2] {}, dropNext[2] {};
+        bool dropWasOn = false;
+
+        // ---- eco
+        bool echoOn = false, eLoOn = false, eHiOn = false, echoDistOn = false;
+        Ring echoRing[2], haasRing;
+        RetroDsp::DistortCore echoDist;
+        RetroDsp::Rng echoRng; RetroDsp::SmoothRand echoRand;
+        StereoBiquad eLo, eHi;
+        RetroDsp::Smooth echoDry, echoWet;
+        double echoD = 0.0, echoDT = 0.0;
+        float echoFb = 0.0f, ppIn = 0.0f, ppX = 0.0f, haasD = 0.0f, echoMS = 1.0f, echoDuckV = 0.0f, echoFluxV = 0.0f;
+        float cEchoLo = -1.0f, cEchoHi = -1.0f;
+
+        //==========================================================================================================
+        /** Filtro passa-alto/passa-basso opzionale: attivo solo se lontano dagli estremi (20 Hz / 20 kHz). */
+        void setCut (StereoBiquad& f, float hz, bool high, double q, float& cache, bool& on)
+        {
+            on = high ? hz > 20.5f : hz < 19900.0f;
+            if (hz == cache) return;
+            cache = hz;
+            f.c = Biquad::pass2 (sampleRate, jmin ((double) hz, 0.45 * sampleRate), q, high);
+        }
+
+        /** Legge i parametri (una volta per blocco), applica Magnitude e aggiorna i filtri che sono cambiati. */
+        void updateBlock()
+        {
+            const double sr = sampleRate;
+            // [A] Magnitude: ogni controllo interpolato nel dominio normalizzato dal valore neutro a quello impostato;
+            // 0 = bypass totale (uscita = ingresso, a parte la latenza)
+            const float M = jlimit (0.0f, 1.0f, magnitude->get() * 0.01f);
+            bypassAll = M <= 0.0f;
+            auto amt = [M] (AudioParameterFloat* p) { return jlimit (0.0f, 1.0f, M * p->get() * 0.01f); };
+            const float aNoise = amt (noiseAmt), aWobble = amt (wobbleAmt), aDist = amt (distortAmt), aDig = amt (digitalAmt);
+            const float aSpace = amt (spaceAmt), aLoss = amt (lossAmt), aEcho = amt (echoAmt);
+            noiseOn = aNoise > 0.0f; wobOn = aWobble > 0.0f; distOn = aDist > 0.0f; digOn = aDig > 0.0f;
+            spaceOn = aSpace > 0.0f; lossOn = aLoss > 0.0f; echoOn = aEcho > 0.0f;
+
+            inG.target  = Decibels::decibelsToGain (M * inGain->get(), -200.0f);
+            outG.target = Decibels::decibelsToGain (M * outGain->get(), -200.0f);
+            inW  = 1.0f + M * (inWidth->get() * 0.01f - 1.0f);
+            outW = 1.0f + M * (outWidth->get() * 0.01f - 1.0f);
+
+            // ------------------------------------------------------------------ rumore
+            {
+                // [A] livello rms del solo rumore (dBFS) per quantita' (Tone 0, Follow 0, Duck 0)
+                static const float xs[5] = { 0.1238f, 0.25f, 0.5f, 0.75f, 1.0f };
+                static const float ys[5] = { -63.2f, -46.9f, -31.3f, -23.8f, -19.4f };
+                float L = -300.0f;
+                if (aNoise > 0.0f) L = aNoise < xs[0] ? ys[0] + 42.0f * std::log10 (aNoise / xs[0]) : RetroDsp::table (xs, ys, aNoise);
+                noiseLevel.target = aNoise > 0.0f ? Decibels::decibelsToGain (L + 19.4f, -300.0f) : 0.0f;   // componenti tarate per -19,4 dBFS
+                const float pp = noisePrePost->get() * 0.01f;
+                noisePre = jmin (1.0f, 2.0f * (1.0f - pp)); noisePost = jmin (1.0f, 2.0f * pp);
+                // [B] Follow: gain_dB = min(Gmax, L_in + K), pendenza 1 dB/dB
+                const float fol = noiseFollow->get() * 0.01f;
+                folOn = fol > 0.001f;
+                static const float fx[3] = { 0.0977f, 0.5f, 1.0f }, fk[3] = { 36.0f, 14.7f, 13.0f };
+                folK = fol < 0.0977f ? 36.0f + 40.0f * (0.0977f - fol) / 0.0977f : RetroDsp::table (fx, fk, fol);
+                folMax = 8.7f * jlimit (0.0f, 1.0f, (fol - 0.0977f) / 0.4023f);
+                // [B] Duck: attenuazione 0,65 dB/dB sopra una soglia che scende con il Duck (1 -> -47,7 dBFS)
+                const float dk = noiseDuck->get() * 0.01f;
+                nDuckOn = dk > 0.0f; nDuckThr = 0.1f - 47.8f * dk;
+                nFlux = noiseFlux->get() * 0.01f;
+                // [A] Tone: tilt +-T (pivot ~800 Hz, transizione 125 Hz..4 kHz)
+                const float T = noiseTone->get();
+                if (T != cNoiseTone)
+                {
+                    cNoiseTone = T; ntOn = std::abs (T) > 0.01f;
+                    ntA.c = Biquad::lowShelf2 (sr, 400.0, -T); ntB.c = Biquad::highShelf2 (sr, jmin (1800.0, 0.4 * sr), T);
+                }
+                setCut (nLo, noiseLo->get(), true, 0.5, cNoiseLo, nLoOn);
+                setCut (nHi, noiseHi->get(), false, 0.5, cNoiseHi, nHiOn);
+                // [B] composizione a quantita' 100 %: ronzio 60 Hz (mono) -21,5 dBFS rms + fruscio decorrelato L/R
+                const float srk = (float) std::sqrt (sr / 48000.0);   // densita' spettrale indipendente dalla frequenza di campionamento
+                hissSigma = 0.0668f * srk; lowSigma = 0.1216f * srk;
+                humInc = 60.0 / sr;
+            }
+
+            // ------------------------------------------------------------------ oscillazione
+            {
+                // [A] Wow<>Flutter moltiplica la quantita' prima della curva
+                const float v = wowFlutter->get() * 0.01f;
+                const float wa = aWobble * jmin (1.0f, 2.0f * (1.0f - v)), fa = aWobble * jmin (1.0f, 2.0f * v);
+                wowHz = wobbleRate->get(); flHz = flutterRate->get();
+                DwT = depthMs (wa);
+                DfT = depthMs (fa) * 0.193f * std::pow (8.0f / flHz, 0.45f);   // [A] flutter: x 0,193 a 8 Hz, dipende dalla velocita'
+                const float fx = wobbleFlux->get() * 0.01f;
+                dStdT = 6.6f * std::pow (fx, 1.4f) * (DwT + DfT) / 4.8f;   // [B] deriva casuale lenta (std in ms)
+                wobStereo = wobbleStereo->get();
+                wobMix.target = wobbleMix->get() * 0.01f;
+                // [A/B] forma: tanh(k sin)/tanh(k), k dalla Forma; Deformazione = distorsione di fase dell'LFO
+                static const float mx[5] = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f }, mk[5] = { 0.0f, 1.5f, 2.5f, 4.0f, 30.0f };
+                shapeK = RetroDsp::table (mx, mk, 0.5f * (wobbleShape->get() * 0.01f + 1.0f));
+                shapeNorm = shapeK > 0.01f ? 1.0f / std::tanh (shapeK) : 1.0f;
+                warpM = 0.5 + 0.45 * (double) jlimit (-1.0f, 1.0f, wobbleWarp->get() * 0.01f);
+            }
+
+            // ------------------------------------------------------------------ distorsione
+            {
+                distCore.setType (distType->getIndex());
+                distCore.setAmount (aDist, distOverload->get() * 0.01f);
+                distMixS.target = std::pow (distMix->get() * 0.01f, 1.9f);   // [B] il Mix non e' lineare (~mix^1,9)
+                distFluxV = distFlux->get() * 0.01f;
+                setCut (dLo, distLo->get(), true, 0.5, cDistLo, dLoOn);
+                setCut (dHi, distHi->get(), false, 0.5, cDistHi, dHiOn);
+                distFocus = distFilterMode->getIndex() == 0;
+            }
+
+            // ------------------------------------------------------------------ digitale
+            {
+                const float v = digitalRateBits->get() * 0.01f;
+                const float rateA = aDig * jmin (1.0f, 2.0f * (1.0f - v)), bitsA = aDig * jmin (1.0f, 2.0f * v);
+                // [A] frequenza effettiva del sample&hold: Fs' ~ 29270 * exp(-3,05 * amt)
+                const float fsr = jmin ((float) sr, 29270.0f * std::exp (-3.05f * rateA));
+                rateOn = rateA > 0.0f && fsr < (float) sr * 0.999f;
+                shInc = (double) fsr / sr;
+                // [B] bit effettivi (quantizzatore senza livello zero), sotto il 30 % trascurabile
+                static const float bx[8] = { 0.0f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.75f, 1.0f };
+                static const float by[8] = { 16.0f, 12.0f, 7.7f, 5.9f, 4.6f, 3.6f, 2.8f, 1.0f };
+                qOn = bitsA > 0.0f;
+                qS = qOn ? std::exp2 (1.0f - RetroDsp::table (bx, by, bitsA)) : 0.0f;
+                // [B] Sputter: zona morta prima del quantizzatore, T ~ 0,5 * passo * sputter^1,4
+                sputT = qS * 0.5f * std::pow (digitalSputter->get() * 0.01f, 1.4f);
+                const float dr = digitalDrive->get() * 0.01f;
+                driveOn = dr > 0.0f;
+                driveG = Decibels::decibelsToGain (16.0f * dr);   // [B] 0..+16 dB con clip a +-1
+                smoothV = digitalSmooth->get() * 0.01f;
+                const float fc = (float) jmin (0.5 * fsr, 0.45 * sr);
+                if (std::abs (fc - cSmFc) > 0.5f)
+                {
+                    cSmFc = fc;
+                    smOne.c = RetroDsp::lowPass1m (sr, fc);
+                    smA.c = Biquad::pass2 (sr, fc, 0.5412, false); smB.c = Biquad::pass2 (sr, fc, 1.3066, false);
+                }
+                // [B] guadagno del modulo: -1 dB di base + perdita della riduzione di frequenza e dei bit
+                static const float rx[4] = { 0.0f, 0.02f, 0.5f, 1.0f }, ry[4] = { 0.0f, -0.4f, -2.3f, -5.7f };
+                static const float qx[5] = { 0.0f, 0.1f, 0.5f, 0.75f, 1.0f }, qy[5] = { 0.0f, -0.7f, -3.7f, -9.8f, -19.2f };
+                digGain.target = Decibels::decibelsToGain (-1.0f + RetroDsp::table (rx, ry, rateA) + RetroDsp::table (qx, qy, bitsA));
+                digMixS.target = digitalMix->get() * 0.01f;
+            }
+
+            // ------------------------------------------------------------------ spazio [C]
+            {
+                spaceDry.target = jmin (1.0f, 2.0f * (1.0f - aSpace));   // [A] legge del dry misurata
+                spaceWet.target = jmin (1.0f, 2.0f * aSpace) * 0.35f;     // [C] livello del wet stimato
+                const float T60 = spaceDecay->get();
+                if (T60 != cDecay)
+                {
+                    cDecay = T60;
+                    for (int k = 0; k < 8; ++k) fdnG[k] = std::pow (10.0f, -3.0f * (float) fdnLen[k] / (T60 * (float) sr));
+                }
+                preD = jlimit (0, preRing.size() - 8, (int) std::round (spacePreDelay->get() * 0.001 * sr));
+                spaceW = spaceWidth->get() * 0.01f;
+                spaceDuckV = spaceDuck->get() * 0.01f;
+                setCut (sLo, spaceLo->get(), true, 0.7071, cSpaceLo, sLoOn);
+                setCut (sHi, spaceHi->get(), false, 0.7071, cSpaceHi, sHiOn);
+            }
+
+            // ------------------------------------------------------------------ perdita
+            {
+                const float v = lossWearFlutter->get() * 0.01f;
+                const float wa = aLoss * jmin (1.0f, 2.0f * (1.0f - v)), fa = aLoss * jmin (1.0f, 2.0f * v);
+                // [B] usura: solo attenuazione lenta casuale, minimo -1,4 / -5,9 / -30 dB a 15 / 50 / 100 %
+                static const float wx[4] = { 0.0f, 0.15f, 0.5f, 1.0f }, wy[4] = { 0.0f, 1.4f, 5.9f, 30.0f };
+                wearD = RetroDsp::table (wx, wy, wa);
+                // [A] flutter: g = m + D cos(2 pi f t), D = 0,673 amt^1,2
+                flutD = fa > 0.0f ? 0.673f * std::pow (fa, 1.2f) : 0.0f;
+                flutM = 1.0f - (fa > 0.0f ? 0.285f * std::pow (fa, 1.6f) : 0.0f);
+                lflInc = lossFlutterRate->get() / sr;
+                lossFluxV = lossFlux->get() * 0.01f;
+                lossStereoOn = lossStereo->get();
+                dropLambda = 4.4f * aLoss * lossDropouts->get() * 0.01f;   // [B] eventi al secondo
+            }
+
+            // ------------------------------------------------------------------ eco
+            {
+                double ms = echoTime->get();
+                const int sync = echoSync->getIndex();
+                if (sync > 0)
+                {
+                    // [A] senza tempo dall'host vale 120 BPM (1/8 = 250 ms)
+                    static const double beats[13] = { 0.125, 1.0 / 6.0, 0.25, 0.375, 1.0 / 3.0, 0.5, 0.75, 2.0 / 3.0, 1.0, 1.5, 2.0, 3.0, 4.0 };
+                    double bpm = 120.0;
+                    if (auto* ph = getPlayHead())
+                        if (auto pos = ph->getPosition())
+                            if (auto bp = pos->getBpm())
+                                if (*bp > 20.0 && *bp < 999.0) bpm = *bp;
+                    ms = beats[jlimit (0, 12, sync - 1)] * 60000.0 / bpm;
+                }
+                echoDT = jlimit (1.0, (double) echoRing[0].size() - 16.0, ms * 0.001 * sr);
+                echoFb = echoFeedback->get() * 0.01f;   // [A] lineare fino al 120 %
+                // [B] ping-pong: negativo = prima eco sullo stesso canale poi alternanza, positivo = prima eco sull'altro
+                const float p = echoPingPong->get() * 0.01f;
+                ppX = jmin (1.0f, std::abs (p) * 4.0f);
+                ppIn = p > 0.0f ? jmin (1.0f, p * 4.0f) : 0.0f;
+                // [A] larghezza: 0 % mono, > 100 % aggiunge un ritardo Haas al canale destro (200 % -> +20 ms)
+                const float w = echoWidth->get() * 0.01f;
+                haasD = w > 1.0f ? (w - 1.0f) * 0.02f * (float) sr : 0.0f;
+                echoMS = jmin (1.0f, w);
+                echoDuckV = echoDuck->get() * 0.01f;
+                echoFluxV = 0.015f * echoFlux->get() * 0.01f;   // [C] deriva del tempo +-1,5 % a Flux 100 %
+                const float ed = echoDistort->get() * 0.01f;
+                echoDistOn = ed > 0.0f;
+                echoDist.setAmount (ed, 0.29f);
+                setCut (eLo, echoLo->get(), true, 0.55, cEchoLo, eLoOn);    // [B] 2 ordine, Q ~0,55, dentro il loop
+                setCut (eHi, echoHi->get(), false, 0.55, cEchoHi, eHiOn);
+                // [B] legge dry/wet misurata (dB)
+                static const float ex[11] = { 0.0f, 0.05f, 0.1f, 0.15f, 0.25f, 0.4f, 0.5f, 0.6f, 0.75f, 0.9f, 1.0f };
+                static const float edy[11] = { 0.0f, -0.4f, -0.6f, -0.8f, -1.3f, -2.3f, -3.3f, -4.7f, -8.9f, -22.8f, -120.0f };
+                static const float ewy[11] = { -120.0f, -38.6f, -21.8f, -14.5f, -7.9f, -3.7f, -2.3f, -1.3f, -0.3f, 0.4f, 0.8f };
+                echoDry.target = aEcho >= 1.0f ? 0.0f : Decibels::decibelsToGain (RetroDsp::table (ex, edy, aEcho), -110.0f);
+                echoWet.target = aEcho <= 0.0f ? 0.0f : Decibels::decibelsToGain (RetroDsp::table (ex, ewy, aEcho), -110.0f);
+            }
+
+            // ------------------------------------------------------------------ EQ master e compressore
+            {
+                const bool eq = eqEnable->get();
+                const float lg = std::log (1000.0f);
+                const float vLo = std::log (jmax (20.0f, cutLo->get()) / 20.0f) / lg, vHi = std::log (jmax (20.0f, cutHi->get()) / 20.0f) / lg;
+                const float fLo = 20.0f * std::pow (1000.0f, M * vLo), fHi = 20.0f * std::pow (1000.0f, 1.0f + M * (vHi - 1.0f));
+                const int loMode = cutLoMode->getIndex(), hiMode = cutHiMode->getIndex();
+                eqLoOn = eq && fLo > 20.5f;
+                eqHiOn = eq && fHi < 19900.0f;
+                eqHiHard = hiMode == 1;
+                if (fLo != cEqLo || loMode != cLoMode)
+                {
+                    cEqLo = fLo; cLoMode = loMode;
+                    const double f = jmin ((double) fLo, 0.45 * sr);
+                    // [A] Soft = passa-alto 1 ordine; Hard = 2 ordine risonante Q ~2,2
+                    eqLo.c = loMode == 0 ? Biquad::pass1 (sr, f, true) : Biquad::pass2 (sr, f, 2.2, true);
+                }
+                if (fHi != cEqHi || hiMode != cHiMode)
+                {
+                    cEqHi = fHi; cHiMode = hiMode;
+                    const double f = jmin ((double) fHi, 0.45 * sr);
+                    // [A] Soft = passa-basso 1 ordine; Hard = Linkwitz-Riley 4 ordine (-6 dB alla frequenza)
+                    if (hiMode == 0) eqHi0.c = RetroDsp::lowPass1m (sr, f);
+                    else { eqHi0.c = Biquad::pass2 (sr, f, 0.7071, false); eqHi1.c = eqHi0.c; }
+                }
+                // [A] Tone: mappatura quadratica => con Magnitude il valore in dB scala con M^2
+                const float T = tone->get() * M * M;
+                const int tm = toneMode->getIndex();
+                toneOn = eq && std::abs (T) > 0.01f;
+                if (T != cEqT || tm != cEqMode)
+                {
+                    cEqT = T; cEqMode = tm;
+                    if (tm == 0)
+                    {
+                        // [B] Tilt: -T sotto, +T sopra, pivot ~770 Hz (piu' ripido di un tilt di 1 ordine)
+                        toneA.c = Biquad::lowShelf2 (sr, 400.0, -T); toneB.c = Biquad::highShelf2 (sr, jmin (1500.0, 0.4 * sr), T);
+                        toneGain = 1.0f;
+                    }
+                    else
+                    {
+                        // [B] Medi: campana larga centrata ~750 Hz di T dB, estremi a -T ("sorriso" se T < 0)
+                        toneA.c = Biquad::lowShelf2 (sr, 200.0, -2.0f * T); toneB.c = Biquad::highShelf2 (sr, jmin (3200.0, 0.4 * sr), -2.0f * T);
+                        toneGain = Decibels::decibelsToGain (T);
+                    }
+                }
+                // [A] Compress: R = 1 + 2c + 0,95c^2 attorno al perno P = -10,8 dBFS di picco
+                const float c = jlimit (0.0f, 1.0f, M * compress->get() * 0.01f);
+                compOn = c > 0.0f;
+                const float R = 1.0f + 2.0f * c + 0.95f * c * c;
+                compSlope = 1.0f - 1.0f / R;
+                if (! compOn) cg = 0.0f;
+            }
+        }
+
+        //==========================================================================================================
+        inline void makeNoise (float (&nz)[2]) noexcept
+        {
+            // inviluppo dell'ingresso (dBFS di picco per una sinusoide)
+            const float Lf = (float) dB (std::sqrt (2.0f * envF));
+            float gdb = 0.0f;
+            if (folOn) gdb = jmin (folMax, Lf + folK);
+            if (nDuckOn) gdb -= jmax (0.0f, 0.65f * ((float) dB (std::sqrt (2.0f * envD)) - nDuckThr));
+            if (nFlux > 0.0f) gdb += nFlux * 2.0f * nFluxRand.next (nfRng, 0.3 / sampleRate) * RetroDsp::SmoothRand::invStd;
+            // [B] il rumore suona solo con segnale: muto sotto -100 dBFS, -15,6 dB a -80, pieno da -60 (rampa ~50 ms)
+            float gate = jlimit (0.0f, 1.0f, (Lf + 100.0f) / 40.0f);
+            gate = gate * gate * std::pow (jmax (gate, 1.0e-9f), 0.6f);
+            const float g = noiseLevel.next (kG) * gate * (float) fromDb (gdb);
+
+            // ronzio di rete 60 Hz con armoniche [A]: 120 -17 dB, 180 -27, 240 -29, 300 -34,5 (mono)
+            humPh += humInc; if (humPh >= 1.0) humPh -= 1.0;
+            const float th = (float) (humPh * MathConstants<double>::twoPi);
+            const float s1 = std::sin (th), c2 = 2.0f * std::cos (th);
+            const float s2 = c2 * s1, s3 = c2 * s2 - s1, s4 = c2 * s3 - s2, s5 = c2 * s4 - s3;
+            const float hum = 0.1189f * s1 + 0.0168f * s2 + 0.00532f * s3 + 0.00423f * s4 + 0.00223f * s5;
+
+            for (int c = 0; c < 2; ++c)
+            {
+                // fruscio decorrelato L/R: bianco con passa-basso ~12 kHz + componente grave (correlazione L/R totale ~0,6)
+                const float w = hissLp.process (noiseRng[c].gauss() * hissSigma, c);
+                const float lo = lowHp.process (lowLp.process (noiseRng[c].gauss() * lowSigma, c), c);
+                float v = hum + w + lo;
+                if (ntOn) v = ntB.process (ntA.process (v, c), c);
+                if (nLoOn) v = nLo.process (v, c);
+                if (nHiOn) v = nHi.process (v, c);
+                nz[c] = v * g;
+            }
+        }
+
+        inline float lfoShape (double ph) const noexcept
+        {
+            const double p = ph < warpM ? 0.5 * ph / warpM : 0.5 + 0.5 * (ph - warpM) / (1.0 - warpM);
+            const float s = std::sin ((float) (p * MathConstants<double>::twoPi));
+            return shapeK < 0.01f ? s : std::tanh (shapeK * s) * shapeNorm;
+        }
+
+        /** [A] Linea di ritardo modulata senza ritardo base fisso: il ritardo va da ~0 al picco-picco D. */
+        inline void doWobble (float (&x)[2]) noexcept
+        {
+            Dw += (DwT - Dw) * kPar; Df += (DfT - Df) * kPar; dStd += (dStdT - dStd) * kPar;
+            wowPh += (double) wowHz / sampleRate; if (wowPh >= 1.0) wowPh -= 1.0;
+            flPh  += (double) flHz / sampleRate;  if (flPh >= 1.0) flPh -= 1.0;
+            const float lw = lfoShape (wowPh), lf = lfoShape (flPh);
+            // [A] modo Stereo: LFO del wow a destra sfasato di ~150 gradi, ampiezza 0,95 (il flutter resta mono)
+            float lw2 = lw;
+            if (wobStereo) { double p2 = wowPh + 150.0 / 360.0; if (p2 >= 1.0) p2 -= 1.0; lw2 = 0.95f * lfoShape (p2); }
+            float dr = 0.0f;
+            if (dStd > 1.0e-4f) dr = jlimit (-3.0f, 3.0f, wobDrift.next (wobRng, 0.3 / sampleRate) * RetroDsp::SmoothRand::invStd);
+            const float base = 0.5f * (Dw + Df) + 3.0f * dStd + 0.05f;
+            const float msToS = (float) (0.001 * sampleRate);
+            const float mix = wobMix.next (kG);
+            for (int c = 0; c < 2; ++c)
+            {
+                const float dMs = base + 0.5f * Dw * (c == 0 ? lw : lw2) + 0.5f * Df * lf + dStd * dr;
+                wobRing[c].push (x[c]);
+                const float y = wobRing[c].read ((double) (dMs * msToS));
+                x[c] += mix * (y - x[c]);
+                if (c == 0)
+                {
+                    const float rate = 1.0f - (dMs - prevWobD) * msToS;
+                    wobCents = 1200.0f * std::log2 (jmax (0.001f, rate));
+                    prevWobD = dMs;
+                }
+            }
+        }
+
+        inline void doDistort (float (&x)[2]) noexcept
+        {
+            float fm = 1.0f;
+            if (distFluxV > 0.0f)   // [C] Flux: modulazione casuale del drive, +-3 dB a 100 %
+                fm = std::exp2 (distFluxV * 0.5f * distRand.next (distRng, 1.5 / sampleRate) * RetroDsp::SmoothRand::invStd);
+            distCore.tick (fm);
+            const float mx = distMixS.next (kG);
+            for (int c = 0; c < 2; ++c)
+            {
+                const float in = x[c];
+                float band = in;
+                if (dLoOn) band = dLo.process (band, c);
+                if (dHiOn) band = dHi.process (band, c);
+                float y = distCore.process (band, c);
+                // [B] Focus: fuori banda passa pulito; Taglio: fuori banda eliminato
+                if ((dLoOn || dHiOn) && distFocus) y += in - band;
+                x[c] = in + mx * (y - in);
+            }
+        }
+
+        /** [A/B] HP 20 Hz -> Drive -> sample&hold (accumulatore di fase) -> zona morta (Sputter) -> quantizzatore
+            senza zero -> Smooth (passa-basso a Fs'/2) -> anti-alias dolce -> guadagno. */
+        inline void doDigital (float (&x)[2]) noexcept
+        {
+            bool take = true;
+            if (rateOn) { shPh += shInc; take = shPh >= 1.0; if (take) shPh -= 1.0; }
+            const float mx = digMixS.next (kG), gain = digGain.next (kG);
+            for (int c = 0; c < 2; ++c)
+            {
+                float v = digHp2.process (digHp1.process (x[c], c), c);
+                if (driveOn) v = jlimit (-1.0f, 1.0f, v * driveG);
+                if (rateOn) { if (take) held[c] = v; v = held[c]; }
+                if (qOn)
+                {
+                    const float av = std::abs (v);
+                    if (av < sputT) v = 0.0f;
+                    else if (av > 0.0f) v = std::copysign (qS * std::ceil (av / qS), v);
+                }
+                if (rateOn)
+                {
+                    const float one = smOne.process (v, c);
+                    const float four = smB.process (smA.process (v, c), c);
+                    v = one + smoothV * (four - one);
+                }
+                v = digAA.process (v, c) * gain;
+                x[c] += mx * (v - x[c]);
+            }
+        }
+
+        /** [C] Piastra leggera: predelay -> 4 passa-tutto di diffusione -> FDN a 8 linee (Householder) con smorzamento. */
+        inline void doSpace (float (&x)[2]) noexcept
+        {
+            static const float inSign[8] = { 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f };
+            static const float sL[8] = { 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f };
+            static const float sR[8] = { 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f };
+            const float in = 0.5f * (x[0] + x[1]);
+            preRing.push (in);
+            float v = preD > 0 ? preRing.at (preD) : in;
+            for (auto& ap : diff) v = ap.process (v);
+            float o[8], sum = 0.0f;
+            for (int k = 0; k < 8; ++k) { o[k] = fdn[k].at (fdnLen[k] - 1); sum += o[k]; }
+            const float h = -0.25f * sum;
+            float wl = 0.0f, wr = 0.0f;
+            for (int k = 0; k < 8; ++k)
+            {
+                fdnDamp[k] += (o[k] + h - fdnDamp[k]) * dampK;
+                fdn[k].push (0.5f * v * inSign[k] + fdnG[k] * fdnDamp[k]);
+                wl += o[k] * sL[k]; wr += o[k] * sR[k];
+            }
+            float w2[2] = { wl, wr };
+            for (int c = 0; c < 2; ++c)
+            {
+                if (sLoOn) w2[c] = sLo.process (w2[c], c);
+                if (sHiOn) w2[c] = sHi.process (w2[c], c);
+            }
+            const float m = 0.5f * (w2[0] + w2[1]), s = 0.5f * (w2[0] - w2[1]) * spaceW;
+            float wet = spaceWet.next (kG);
+            if (spaceDuckV > 0.0f)
+                wet *= (float) fromDb (-spaceDuckV * 18.0f * jlimit (0.0f, 1.0f, ((float) dB (std::sqrt (2.0f * envE)) + 50.0f) / 40.0f));
+            const float dry = spaceDry.next (kG);
+            x[0] = x[0] * dry + wet * (m + s);
+            x[1] = x[1] * dry + wet * (m - s);
+        }
+
+        int nextDropInterval() noexcept
+        {
+            const float u = jmax (1.0e-6f, dropRng.uni());
+            return 1 + (int) jmin (1.0e9, -std::log ((double) u) / jmax (1.0e-3, (double) dropLambda) * sampleRate);
+        }
+
+        /** Perdita (modo magnetico): usura lenta casuale, flutter d'ampiezza, buchi casuali. */
+        inline void doLoss (float (&x)[2]) noexcept
+        {
+            float gw[2] = { 1.0f, 1.0f };
+            if (wearD > 0.0f)
+            {
+                const double inc = 0.5 / sampleRate;   // [B] spettro < 0,4 Hz (mediana 0,24 Hz)
+                const float sh = wearRand.next (lossRng, inc);
+                for (int c = 0; c < 2; ++c)
+                {
+                    // [B] correlazione L/R ~0,9 in modo Stereo; Flux rende l'usura piu' irregolare e meno correlata
+                    float v = sh;
+                    if (lossStereoOn) v = 0.9f * sh + 0.3f * wearRandC[c].next (lossRng, inc);
+                    if (lossFluxV > 0.0f) v += lossFluxV * 1.5f * wearFastC[c].next (lossRng, 1.2 / sampleRate);
+                    const float u = jlimit (0.0f, 1.0f, 0.5f + 0.55f * v);
+                    gw[c] = (float) fromDb (-wearD * u * u * u);
+                }
+            }
+            float fl = 1.0f;
+            if (flutD > 0.0f)
+            {
+                lflPh += lflInc; if (lflPh >= 1.0) lflPh -= 1.0;
+                fl = flutM + flutD * std::cos ((float) (lflPh * MathConstants<double>::twoPi));   // sempre mono
+            }
+            const bool dropOn = dropLambda > 0.0f;
+            if (dropOn && ! dropWasOn) { dropNext[0] = nextDropInterval(); dropNext[1] = nextDropInterval(); dropLeft[0] = dropLeft[1] = 0; }
+            dropWasOn = dropOn;
+            for (int c = 0; c < 2; ++c)
+            {
+                float target = 1.0f;
+                if (dropOn)
+                {
+                    if (dropLeft[c] > 0) { --dropLeft[c]; target = dropDepth[c]; }
+                    else if (--dropNext[c] <= 0)
+                    {
+                        // [B] durata log-uniforme 12..250 ms (mediana ~55 ms), profondita' -20..-140 dB, L/R indipendenti
+                        const float durMs = 12.0f * std::pow (250.0f / 12.0f, dropRng.uni());
+                        dropLeft[c] = jmax (1, (int) (durMs * 0.001 * sampleRate));
+                        dropDepth[c] = Decibels::decibelsToGain (-(20.0f + 120.0f * dropRng.uni()), -200.0f);
+                        dropNext[c] = nextDropInterval();
+                        target = dropDepth[c];
+                    }
+                }
+                gDrop[c] += (target - gDrop[c]) * kDrop;
+                x[c] *= gw[c] * fl * gDrop[c];
+            }
+        }
+
+        /** Eco: ritardo con filtri e saturazione nel loop, ping-pong, larghezza (Haas oltre il 100 %), duck. */
+        inline void doEcho (float (&x)[2]) noexcept
+        {
+            echoD += (echoDT - echoD) * kEchoT;
+            double d = echoD;
+            if (echoFluxV > 0.0f)
+                d *= 1.0 + (double) (echoFluxV * jlimit (-2.0f, 2.0f, echoRand.next (echoRng, 0.5 / sampleRate) * RetroDsp::SmoothRand::invStd));
+            if (echoDistOn) echoDist.tick (1.0f);
+            float f[2];
+            for (int c = 0; c < 2; ++c)
+            {
+                float v = echoRing[c].read (d);
+                if (echoDistOn) v = echoDist.process (v, c);
+                if (eLoOn) v = eLo.process (v, c);
+                if (eHiOn) v = eHi.process (v, c);
+                f[c] = v;
+            }
+            for (int c = 0; c < 2; ++c)
+            {
+                const int o = 1 - c;
+                const float in = x[c] + ppIn * (x[o] - x[c]);
+                const float fb = echoFb * (f[c] + ppX * (f[o] - f[c]));
+                // [A] oltre il 100 % auto-oscilla ma resta limitato: saturazione morbida nel loop
+                echoRing[c].push (2.0f * RetroDsp::softSat (0.5f * (in + fb)));
+            }
+            float wl = f[0], wr = f[1];
+            haasRing.push (wr);
+            if (haasD > 0.5f) wr = haasRing.read ((double) haasD);
+            if (echoMS < 1.0f)
+            {
+                const float m = 0.5f * (wl + wr), s = 0.5f * (wl - wr) * echoMS;
+                wl = m + s; wr = m - s;
+            }
+            float g = echoWet.next (kG);
+            if (echoDuckV > 0.0f)   // [C] duck dell'eco con il segnale d'ingresso (default 42 % -> circa -2 dB in coda)
+                g *= (float) fromDb (-echoDuckV * 10.0f * jlimit (0.0f, 1.0f, ((float) dB (std::sqrt (2.0f * envE)) + 50.0f) / 40.0f));
+            const float dry = echoDry.next (kG);
+            x[0] = x[0] * dry + g * wl;
+            x[1] = x[1] * dry + g * wr;
+        }
+
+        /** Protezione (una volta per blocco): stati non finiti azzerati. */
+        void sanitize()
+        {
+            for (auto* f : { &hissLp, &lowLp, &lowHp, &ntA, &ntB, &nLo, &nHi, &dLo, &dHi, &digHp1, &digHp2, &smOne, &smA, &smB,
+                             &digAA, &sLo, &sHi, &eLo, &eHi, &eqLo, &eqHi0, &eqHi1, &toneA, &toneB })
+                f->sanitize();
+            for (auto& f : distCore.pre) f.sanitize();
+            for (auto& f : distCore.post) f.sanitize();
+            distCore.dc.sanitize();
+            for (auto& f : echoDist.pre) f.sanitize();
+            for (auto& f : echoDist.post) f.sanitize();
+            echoDist.dc.sanitize();
+            if (! std::isfinite (cg) || ! std::isfinite (cEnv)) { cg = 0.0f; cEnv = 0.0f; }
+            bool bad = false;
+            for (auto& v : fdnDamp) if (! std::isfinite (v)) bad = true;
+            if (bad) { for (auto& v : fdnDamp) v = 0.0f; for (auto& r : fdn) r.clear(); }
+            for (int c = 0; c < 2; ++c)
+                if (! std::isfinite (echoRing[c].at (0))) { echoRing[0].clear(); echoRing[1].clear(); break; }
+            if (! std::isfinite (held[0]) || ! std::isfinite (held[1])) held[0] = held[1] = 0.0f;
+        }
+    };
+}

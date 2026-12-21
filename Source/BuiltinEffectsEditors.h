@@ -1298,6 +1298,377 @@ namespace AuditionFx
     };
     inline AudioProcessorEditor* AutoVocoder::createEditor()          { return new AutoVocoderEditor (*this); }
 
+    //==============================================================================================
+    // Colore retro: cassetta animata (bobine che girano con l'oscillazione), 7 moduli con la loro
+    // manopola, pannello di dettaglio del modulo scelto (tutti i suoi controlli) e sezione master.
+    class RetroColorEditor : public EditorBase, public TooltipClient
+    {
+    public:
+        static Colour retroA() { return Colour (0xffffb347); }   // ambra da nastro: il colore di Colore retro
+        static Colour cream()  { return Colour (0xfff3e3c3); }
+
+        explicit RetroColorEditor (RetroColor& r) : EditorBase (r, 1040, 790), p (r)
+        {
+            static const char* titles[7] = { "Rumore", "Oscillazione", "Distorsione", "Digitale", "Spazio", "Perdita", "Eco" };
+            AudioParameterFloat* amts[7] = { r.noiseAmt, r.wobbleAmt, r.distortAmt, r.digitalAmt, r.spaceAmt, r.lossAmt, r.echoAmt };
+            static const char* modTips[7] = {
+                "Fruscio di nastro e vinile, ronzio e crepitii.",
+                "Wow e flutter: l'intonazione che ondeggia come un nastro o un giradischi non perfetto.",
+                "Saturazione analogica: valvole, nastro, cassetta, trasformatore e altri tipi.",
+                "Riduzione di frequenza e di bit: il suono sgranato dei campionatori vecchi.",
+                "Riverbero d'ambiente.",
+                "Usura del nastro: perdita di alti, flutter veloce e buchi.",
+                "Eco a nastro sincronizzata al tempo, con ripetizioni sporche." };
+            for (int i = 0; i < 7; ++i)
+            {
+                mods[i].amt = &knob (*amts[i], titles[i]);
+                mods[i].amt->setTooltip (String (modTips[i]) + " Clicca il nome del modulo per vedere tutti i suoi controlli.");
+                mods[i].amt->addMouseListener (this, false);
+                mods[i].title = titles[i];
+            }
+            auto K = [&] (int m, AudioParameterFloat* prm, const char* name, const char* tip)
+            {
+                auto& s = knob (*prm, name); s.setTooltip (tip);
+                mods[m].items.push_back ({ &s, nullptr, nullptr, {} });
+            };
+            auto C = [&] (int m, AudioParameterChoice* prm, const char* cap, const char* tip)
+            {
+                auto& c = combo (*prm); c.setTooltip (tip);
+                mods[m].items.push_back ({ nullptr, &c, nullptr, cap });
+            };
+            auto T = [&] (int m, AudioParameterBool* prm, const char* text, const char* tip)
+            {
+                auto& t = toggle (*prm, text); t.setTooltip (tip);
+                mods[m].items.push_back ({ nullptr, nullptr, &t, {} });
+            };
+            // Rumore
+            K (0, r.noiseTone, "Tono", "Colore del fruscio: negativo = cupo, positivo = brillante.");
+            K (0, r.noisePrePost, "Pre/Post", "0% = il rumore passa negli altri moduli, 100% = aggiunto alla fine.");
+            K (0, r.noiseFollow, "Segue", "Quanto il rumore segue il volume del segnale.");
+            K (0, r.noiseDuck, "Duck", "Abbassa il rumore quando suona il segnale.");
+            K (0, r.noiseFlux, "Flux", "Variazioni casuali del livello del rumore.");
+            K (0, r.noiseLo, "Taglio bassi", "Toglie i bassi dal rumore.");
+            K (0, r.noiseHi, "Taglio alti", "Toglie gli acuti dal rumore.");
+            // Oscillazione
+            K (1, r.wowFlutter, "Wow/Flutter", "Bilancio tra ondulazione lenta (wow) e tremolio veloce (flutter).");
+            K (1, r.wobbleRate, "Vel. wow", "Velocita' dell'ondulazione lenta.");
+            K (1, r.flutterRate, "Vel. flutter", "Velocita' del tremolio veloce.");
+            K (1, r.wobbleShape, "Forma", "Forma dell'onda di oscillazione.");
+            K (1, r.wobbleWarp, "Deformazione", "Asimmetria dell'oscillazione (sale e scende a velocita' diverse).");
+            K (1, r.wobbleMix, "Mix", "Quanto segnale oscillato rispetto all'originale (sotto 100% = effetto chorus).");
+            K (1, r.wobbleFlux, "Flux", "Irregolarita' casuale dell'oscillazione.");
+            T (1, r.wobbleStereo, "Stereo", "Oscillazione diversa a sinistra e a destra.");
+            // Distorsione
+            C (2, r.distType, "TIPO", "Il carattere della saturazione.");
+            K (2, r.distOverload, "Sovraccarico", "Spinge di piu' dentro la saturazione.");
+            K (2, r.distMix, "Mix", "Quanto segnale saturato rispetto all'originale.");
+            K (2, r.distFlux, "Flux", "Variazioni casuali della saturazione.");
+            K (2, r.distLo, "Filtro basso", "Limite basso della banda che viene saturata.");
+            K (2, r.distHi, "Filtro alto", "Limite alto della banda che viene saturata.");
+            C (2, r.distFilterMode, "FILTRO", "Focus: satura solo la banda scelta. Taglio: filtra il segnale saturato.");
+            // Digitale
+            K (3, r.digitalRateBits, "Frequenza/Bit", "Bilancio tra riduzione di frequenza (sgranato) e di bit (granuloso).");
+            K (3, r.digitalSmooth, "Levigatura", "Ammorbidisce gli spigoli del suono digitale.");
+            K (3, r.digitalSputter, "Batteria scarica", "Interruzioni e crepitii di un apparecchio con la batteria scarica.");
+            K (3, r.digitalDrive, "Drive", "Spinge il segnale prima della conversione.");
+            K (3, r.digitalMix, "Mix", "Quanto segnale digitale rispetto all'originale.");
+            // Spazio
+            K (4, r.spaceDecay, "Durata", "Lunghezza della coda del riverbero.");
+            K (4, r.spacePreDelay, "Predelay", "Ritardo prima che parta il riverbero.");
+            K (4, r.spaceWidth, "Larghezza", "Apertura stereo del riverbero.");
+            K (4, r.spaceLo, "Taglio bassi", "Toglie i bassi dal riverbero.");
+            K (4, r.spaceHi, "Taglio alti", "Toglie gli acuti dal riverbero.");
+            K (4, r.spaceDuck, "Duck", "Abbassa il riverbero mentre suona il segnale.");
+            // Perdita
+            K (5, r.lossWearFlutter, "Usura/Flutter", "Bilancio tra usura del nastro (meno alti) e flutter veloce.");
+            K (5, r.lossDropouts, "Buchi", "Cali improvvisi di volume, come un nastro rovinato.");
+            K (5, r.lossFlutterRate, "Vel. flutter", "Velocita' del flutter dell'usura.");
+            K (5, r.lossFlux, "Flux", "Irregolarita' casuale dell'usura.");
+            T (5, r.lossStereo, "Usura stereo", "Usura diversa a sinistra e a destra.");
+            // Eco
+            C (6, r.echoSync, "SINCRO", "Tempo dell'eco in note (segue il BPM; Libero = usa il Tempo in ms).");
+            K (6, r.echoTime, "Tempo", "Tempo dell'eco in millisecondi (solo con Sincro su Libero).");
+            K (6, r.echoFeedback, "Ripetizioni", "Quante ripetizioni (oltre 100% = autooscillazione).");
+            K (6, r.echoLo, "Taglio bassi", "Toglie i bassi dalle ripetizioni.");
+            K (6, r.echoHi, "Taglio alti", "Toglie gli acuti dalle ripetizioni.");
+            K (6, r.echoWidth, "Larghezza", "Apertura stereo delle ripetizioni.");
+            K (6, r.echoPingPong, "Ping-pong", "Ripetizioni che rimbalzano tra sinistra e destra.");
+            K (6, r.echoDuck, "Duck", "Abbassa l'eco mentre suona il segnale.");
+            K (6, r.echoFlux, "Flux", "Irregolarita' del nastro dell'eco.");
+            K (6, r.echoDistort, "Saturazione", "Saturazione dentro le ripetizioni.");
+
+            // master
+            magnitude = &knob (*r.magnitude, "Intensita'");
+            magnitude->getProperties().set ("bq.big", true);
+            magnitude->setTooltip ("Quantita' globale di tutti i moduli insieme: 0% = suono pulito, 100% = come regolato.");
+            master = { &knob (*r.inGain, "Ingresso"), &knob (*r.outGain, "Uscita"), &knob (*r.compress, "Compressione"),
+                       &knob (*r.inWidth, "Largh. in"), &knob (*r.outWidth, "Larghezza") };
+            master[0]->setTooltip ("Guadagno prima dei moduli: piu' alto = satura di piu'.");
+            master[1]->setTooltip ("Guadagno in uscita.");
+            master[2]->setTooltip ("Compressione finale: tiene insieme il suono come un nastro.");
+            master[3]->setTooltip ("Larghezza stereo prima dei moduli.");
+            master[4]->setTooltip ("Larghezza stereo in uscita.");
+            eqRow = { &knob (*r.cutLo, "Taglio bassi"), &knob (*r.cutHi, "Taglio alti"), &knob (*r.tone, "Tono") };
+            eqRow[0]->setTooltip ("Filtro passa-alto dell'EQ finale.");
+            eqRow[1]->setTooltip ("Filtro passa-basso dell'EQ finale: il tipico suono ovattato.");
+            eqRow[2]->setTooltip ("Tilt: inclina tutto lo spettro. Medi: spinge o scava la zona centrale.");
+            eqOn = &toggle (*r.eqEnable, "EQ master");
+            eqOn->setTooltip ("Accende o spegne tutta la sezione EQ (tagli e tono).");
+            loMode = &combo (*r.cutLoMode); loMode->setTooltip ("Pendenza del taglio bassi.");
+            hiMode = &combo (*r.cutHiMode); hiMode->setTooltip ("Pendenza del taglio alti.");
+            toneMode = &combo (*r.toneMode); toneMode->setTooltip ("Tilt = inclina lo spettro, Medi = agisce sulle frequenze centrali.");
+            select (2);
+            resized();
+        }
+
+        void select (int m)
+        {
+            sel = jlimit (0, 6, m);
+            for (int i = 0; i < 7; ++i)
+                for (auto& it : mods[i].items)
+                {
+                    const bool v = i == sel;
+                    if (it.s != nullptr) it.s->setVisible (v);
+                    if (it.c != nullptr) it.c->setVisible (v);
+                    if (it.t != nullptr) it.t->setVisible (v);
+                }
+            layoutDetail();
+            repaint();
+        }
+
+        void resized() override
+        {
+            auto all = content();
+            auto top = all.removeFromTop (250);
+            cassette = top.removeFromLeft (top.getWidth() * 50 / 100).reduced (4);
+            hideOrb();
+            top.removeFromLeft (12);
+            auto t1 = top.removeFromTop (160);
+            placeKnob (*magnitude, t1.removeFromLeft (170).withSizeKeepingCentre (156, 156));
+            placeKnobs ({ master[2], eqRow[2] }, t1, 150);
+            placeKnobs ({ master[0], master[1], master[3], master[4] }, top.removeFromTop (90), 110);
+            // il tono va nella riga in alto: il suo slot nella riga EQ resta per i menu
+            all.removeFromTop (10);
+            modRow = all.removeFromTop (156);
+            const int cw = modRow.getWidth() / 7;
+            for (int i = 0; i < 7; ++i)
+            {
+                auto c = modRow.withX (modRow.getX() + i * cw).withWidth (cw).reduced (4, 0);
+                mods[i].head = c.removeFromTop (26);
+                mods[i].col = c.withTop (mods[i].head.getY());
+                placeKnob (*mods[i].amt, c.withSizeKeepingCentre (112, 112).translated (0, 2));
+            }
+            all.removeFromTop (10);
+            detail = all.removeFromTop (150);
+            all.removeFromTop (10);
+            auto eq = all.removeFromTop (110);
+            eqArea = eq;
+            auto e = eq.reduced (10, 6);
+            eqOn->setBounds (e.removeFromLeft (130).withSizeKeepingCentre (126, 28));
+            auto cell = [&] (Slider* s, ComboBox* c, Rectangle<int>& lab)
+            {
+                auto x = e.removeFromLeft (e.getWidth() / 2 > 0 ? jmin (260, e.getWidth()) : 0);
+                if (s != nullptr) placeKnob (*s, x.removeFromLeft (100).withSizeKeepingCentre (94, 94));
+                auto cc = x.reduced (8, 0).withSizeKeepingCentre (x.getWidth() - 16, 52);
+                lab = cc.removeFromTop (18);
+                c->setBounds (cc.withHeight (30));
+            };
+            cell (eqRow[0], loMode, loLab);
+            cell (eqRow[1], hiMode, hiLab);
+            cell (nullptr, toneMode, toneLab);
+            layoutDetail();
+        }
+
+        void layoutDetail()
+        {
+            if (detail.isEmpty()) return;
+            auto r = detail.reduced (14, 0).withTrimmedTop (28);
+            auto& items = mods[sel].items;
+            int need = 0;
+            for (auto& it : items) need += it.s != nullptr ? 92 : it.c != nullptr ? 170 : 130;
+            auto row = r.withSizeKeepingCentre (jmin (r.getWidth(), need), r.getHeight());
+            capRects.clear();
+            for (auto& it : items)
+            {
+                if (it.s != nullptr) placeKnob (*it.s, row.removeFromLeft (92).withSizeKeepingCentre (88, 88).translated (0, 4));
+                else if (it.c != nullptr)
+                {
+                    auto x = row.removeFromLeft (170).reduced (8, 0).withSizeKeepingCentre (154, 52);
+                    capRects.push_back ({ x.removeFromTop (18), it.cap });
+                    it.c->setBounds (x.withHeight (30));
+                }
+                else if (it.t != nullptr) it.t->setBounds (row.removeFromLeft (130).withSizeKeepingCentre (124, 28));
+            }
+        }
+
+        void mouseDown (const MouseEvent& e) override
+        {
+            for (int i = 0; i < 7; ++i)
+            {
+                if (e.eventComponent == mods[i].amt) { if (sel != i) select (i); return; }
+                if (e.eventComponent == this && mods[i].head.contains (e.getPosition())) { select (i); return; }
+            }
+        }
+
+        void paintExtra (Graphics& g) override
+        {
+            using namespace Palette;
+            paintCassette (g);
+            // colonne dei moduli
+            for (int i = 0; i < 7; ++i)
+            {
+                const auto c = mods[i].col.toFloat();
+                const bool on = i == sel;
+                const float lv = jlimit (0.0f, 1.0f, p.moduleLevel (i));
+                g.setColour (on ? retroA().withAlpha (0.10f) : Colours::white.withAlpha (0.025f));
+                g.fillRoundedRectangle (c, 8.0f);
+                g.setColour (on ? retroA().withAlpha (0.85f) : Colours::white.withAlpha (0.08f));
+                g.drawRoundedRectangle (c.reduced (0.5f), 8.0f, on ? 1.6f : 1.0f);
+                // led del modulo: si accende con la quantita' effettiva
+                auto h = mods[i].head.toFloat();
+                drawLed (g, Rectangle<float> (8.0f, 8.0f).withCentre ({ h.getX() + 14.0f, h.getCentreY() }), lv > 0.001f, retroA());
+                g.setColour (on ? cream() : textDim);
+                g.setFont (uiFont (11.5f, Font::bold));
+                g.drawText (mods[i].title.toUpperCase(), h.withTrimmedLeft (24.0f).toNearestInt(), Justification::centredLeft);
+                if (on)
+                {
+                    Path tri; const float x = c.getCentreX(), y = c.getBottom() + 2.0f;
+                    tri.addTriangle (x - 7.0f, y, x + 7.0f, y, x, y + 7.0f);
+                    g.setColour (retroA()); g.fillPath (tri);
+                }
+            }
+            // pannello di dettaglio
+            const auto d = detail.toFloat();
+            g.setColour (Colours::black.withAlpha (0.35f)); g.fillRoundedRectangle (d, 10.0f);
+            g.setColour (retroA().withAlpha (0.55f)); g.drawRoundedRectangle (d.reduced (0.5f), 10.0f, 1.2f);
+            g.setColour (cream()); g.setFont (uiFont (12.0f, Font::bold));
+            g.drawText (mods[sel].title.toUpperCase() + "  -  TUTTI I CONTROLLI", detail.reduced (16, 0).removeFromTop (28), Justification::centredLeft);
+            g.setColour (textDim); g.setFont (uiFont (10.5f, Font::bold));
+            for (auto& cr : capRects) g.drawText (cr.second, cr.first.withTrimmedLeft (4), Justification::centredLeft);
+            // EQ master
+            const auto ea = eqArea.toFloat();
+            g.setColour (Colours::white.withAlpha (0.03f)); g.fillRoundedRectangle (ea, 10.0f);
+            g.setColour (Colours::white.withAlpha (0.08f)); g.drawRoundedRectangle (ea.reduced (0.5f), 10.0f, 1.0f);
+            g.setColour (textDim); g.setFont (uiFont (10.5f, Font::bold));
+            g.drawText ("PENDENZA BASSI", loLab.withTrimmedLeft (4), Justification::centredLeft);
+            g.drawText ("PENDENZA ALTI", hiLab.withTrimmedLeft (4), Justification::centredLeft);
+            g.drawText ("MODO DEL TONO", toneLab.withTrimmedLeft (4), Justification::centredLeft);
+        }
+
+        void paintCassette (Graphics& g)
+        {
+            using namespace Palette;
+            auto a = cassette.toFloat();
+            const float it = introT();
+            if (it < 1.0f) a = a.withSizeKeepingCentre (a.getWidth() * (0.9f + 0.1f * it), a.getHeight() * (0.9f + 0.1f * it));
+            const float gl = glow();
+            // alone caldo che respira con il segnale
+            g.setGradientFill (ColourGradient (retroA().withAlpha (0.10f + 0.22f * gl), a.getCentreX(), a.getCentreY(), retroA().withAlpha (0.0f), a.getRight(), a.getCentreY(), true));
+            g.fillRect (a.expanded (6.0f));
+            // corpo della cassetta
+            auto body = a.reduced (10.0f, 8.0f);
+            g.setGradientFill (ColourGradient (Colour (0xff2a2522), body.getX(), body.getY(), Colour (0xff141210), body.getX(), body.getBottom(), false));
+            g.fillRoundedRectangle (body, 12.0f);
+            g.setColour (retroA().withAlpha (0.45f)); g.drawRoundedRectangle (body.reduced (0.5f), 12.0f, 1.4f);
+            // etichetta
+            auto label = body.reduced (18.0f, 14.0f).removeFromTop (body.getHeight() * 0.62f);
+            g.setGradientFill (ColourGradient (cream(), label.getX(), label.getY(), Colour (0xffd9c39a), label.getX(), label.getBottom(), false));
+            g.fillRoundedRectangle (label, 6.0f);
+            auto stripe = label.withHeight (10.0f).withY (label.getY() + 26.0f);
+            g.setColour (retroA()); g.fillRect (stripe);
+            g.setColour (Colour (0xffe0683a)); g.fillRect (stripe.translated (0.0f, 12.0f).withHeight (6.0f));
+            g.setColour (Colour (0xff3a2a1a)); g.setFont (uiFont (14.0f, Font::bold));
+            g.drawText ("COLORE RETRO", label.withHeight (24.0f).reduced (10.0f, 0.0f).toNearestInt(), Justification::centredLeft);
+            g.setFont (uiFont (10.0f, Font::bold));
+            g.drawText ("LATO A  -  60 MIN", label.withHeight (24.0f).reduced (10.0f, 0.0f).toNearestInt(), Justification::centredRight);
+            // finestra con le bobine
+            auto win = label.withTrimmedTop (48.0f).reduced (label.getWidth() * 0.14f, 6.0f);
+            g.setColour (Colour (0xff1a1614)); g.fillRoundedRectangle (win, win.getHeight() * 0.5f);
+            const float rr = win.getHeight() * 0.42f;
+            const Point<float> c1 (win.getX() + win.getHeight() * 0.5f, win.getCentreY()), c2 (win.getRight() - win.getHeight() * 0.5f, win.getCentreY());
+            // nastro tra le bobine (piu' pieno a sinistra)
+            g.setColour (Colour (0xff5a3a22));
+            g.fillEllipse (Rectangle<float> (rr * 1.9f, rr * 1.9f).withCentre (c1));
+            g.fillEllipse (Rectangle<float> (rr * 1.3f, rr * 1.3f).withCentre (c2));
+            auto reel = [&] (Point<float> c, float ang)
+            {
+                const float r0 = rr * 0.55f;
+                g.setColour (cream()); g.fillEllipse (Rectangle<float> (r0 * 2.0f, r0 * 2.0f).withCentre (c));
+                g.setColour (Colour (0xff1a1614)); g.fillEllipse (Rectangle<float> (r0 * 0.9f, r0 * 0.9f).withCentre (c));
+                g.setColour (cream());
+                for (int k = 0; k < 6; ++k)
+                {
+                    const float t = ang + (float) k * MathConstants<float>::twoPi / 6.0f;
+                    const auto q = c + Point<float> (std::cos (t), std::sin (t)) * (r0 * 0.42f);
+                    g.fillRect (Rectangle<float> (3.0f, 3.0f).withCentre (q));
+                }
+            };
+            reel (c1, reelAng); reel (c2, reelAng * 1.3f);
+            // indicatori dei moduli sotto l'etichetta
+            auto meters = body.reduced (18.0f, 12.0f).withTrimmedTop (body.getHeight() * 0.62f + 14.0f);
+            const float mw = meters.getWidth() / 7.0f;
+            static const char* sh[7] = { "RUM", "OSC", "DIST", "DIG", "SPAZ", "PERD", "ECO" };
+            for (int i = 0; i < 7; ++i)
+            {
+                auto m = meters.withX (meters.getX() + i * mw).withWidth (mw).reduced (4.0f, 0.0f);
+                auto txt = m.removeFromBottom (12.0f);
+                const float v = jlimit (0.0f, 1.0f, p.moduleLevel (i));
+                const int segs = 6;
+                const float sH = m.getHeight() / segs;
+                for (int s = 0; s < segs; ++s)
+                {
+                    const bool lit = v * segs > (float) s + 0.05f;
+                    auto cell = Rectangle<float> (m.getX(), m.getBottom() - (s + 1) * sH + 1.0f, m.getWidth(), sH - 2.0f);
+                    g.setColour (lit ? retroA().interpolatedWith (Colour (0xffe0683a), (float) s / segs) : Colours::white.withAlpha (0.06f));
+                    g.fillRoundedRectangle (cell, 1.5f);
+                }
+                g.setColour (i == sel ? cream() : textDim);
+                g.setFont (uiFont (9.0f, Font::bold));
+                g.drawText (sh[i], txt.toNearestInt(), Justification::centred);
+            }
+            // compressione e saturazione finale
+            g.setColour (textDim); g.setFont (uiFont (9.5f, Font::bold));
+            const float cg = p.compGainDb.load();
+            g.drawText ("COMP " + String (cg, 1) + " dB", Rectangle<float> (110.0f, 14.0f).withPosition (body.getX() + 18.0f, body.getBottom() - 16.0f).toNearestInt(), Justification::centredLeft);
+            drawLed (g, Rectangle<float> (8.0f, 8.0f).withCentre ({ body.getRight() - 24.0f, body.getBottom() - 9.0f }), p.clipAmount.load() > 0.05f, Colour (0xffe0683a));
+        }
+
+        void repaintChanged() override { repaint(); }
+        void audioChanged() override
+        {
+            // bobine: girano con la velocita' del nastro, che ondeggia con l'oscillazione
+            const double now = Time::getMillisecondCounterHiRes();
+            const float dt = lastT > 0.0 ? (float) jmin (0.1, (now - lastT) * 0.001) : 0.0f;
+            lastT = now;
+            reelAng += dt * 2.2f * (1.0f + p.wobbleCents.load() * 0.02f);
+            if (reelAng > 1000.0f) reelAng = std::fmod (reelAng, MathConstants<float>::twoPi);
+            repaint (cassette);
+            repaint (modRow);
+        }
+        String getTooltip() override
+        {
+            const auto m = getMouseXYRelative();
+            for (int i = 0; i < 7; ++i) if (mods[i].head.contains (m)) return "Clicca per vedere tutti i controlli del modulo " + mods[i].title + ".";
+            if (cassette.contains (m)) return "Le barre mostrano quanto lavora ogni modulo; le bobine girano con l'oscillazione del nastro.";
+            return {};
+        }
+    private:
+        struct Item { Slider* s; ComboBox* c; ToggleButton* t; String cap; };
+        struct Module { Slider* amt = nullptr; String title; std::vector<Item> items; Rectangle<int> head, col; };
+        RetroColor& p;
+        Module mods[7];
+        int sel = 2;
+        Slider* magnitude = nullptr;
+        std::vector<Slider*> master, eqRow;
+        ToggleButton* eqOn = nullptr;
+        ComboBox *loMode = nullptr, *hiMode = nullptr, *toneMode = nullptr;
+        Rectangle<int> cassette, modRow, detail, eqArea, loLab, hiLab, toneLab;
+        std::vector<std::pair<Rectangle<int>, String>> capRects;
+        float reelAng = 0.0f;
+        double lastT = 0.0;
+    };
+    inline AudioProcessorEditor* RetroColor::createEditor()          { return new RetroColorEditor (*this); }
+
 
     inline AudioProcessorEditor* DynamicBand::createEditor()         { return new DynamicBandEditor (*this); }
     inline AudioProcessorEditor* VoiceDeepener::createEditor()       { return new VoiceDeepenerEditor (*this); }
