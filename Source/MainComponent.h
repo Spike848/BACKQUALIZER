@@ -1078,7 +1078,7 @@ public:
     {
         spec.assign (numPoints, -100.0f);
         slow.assign (numPoints, -100.0f);
-        setTooltip ("Analizzatore della traccia selezionata (clic su una traccia per cambiarla)");
+        setTooltip ("Analizzatore: di base la traccia 1, si cambia dal menu in alto a sinistra");
     }
 
     void pushFrame (const float* samples, double sr)
@@ -1246,6 +1246,7 @@ public:
     std::unique_ptr<ChainStrip> chainStrip;
     juce::Rectangle<int> chainArea;
     int analysisTick = 0;
+    Track* analysisSource = nullptr;   // traccia dell'analizzatore (scelta dal suo menu; di base la traccia 1, mai il master)
     double demoPhase = 0.0;
     void updateAnalysis();
     SparkOverlay sparkLayer;   // scintille ai clic e animazione d'apertura (sopra tutto, non prende i clic)

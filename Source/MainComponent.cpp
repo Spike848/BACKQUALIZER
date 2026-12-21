@@ -4112,29 +4112,30 @@ void MainComponent::refreshTrackFx (Track& t)
 
 void MainComponent::showSourceMenu (Rectangle<int> screenArea)
 {
-    // sorgente dell'analizzatore = traccia selezionata
+    // sorgente dell'analizzatore: solo le tracce (niente master)
     PopupMenu m;
     int id = 1;
     std::vector<Track*> list;
-    for (auto& t : engine.getTracks()) { list.push_back (t.get()); m.addItem (id++, t->name, true, selectedTrack == t.get()); }
-    m.addSeparator();
-    list.push_back (&engine.getMaster());
-    m.addItem (id++, "Master", true, selectedTrack == nullptr || selectedTrack == &engine.getMaster());
+    for (auto& t : engine.getTracks()) { list.push_back (t.get()); m.addItem (id++, t->name, true, analysisSource == t.get()); }
     m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (screenArea), [this, list] (int r)
     {
         if (r <= 0 || r > (int) list.size()) return;
-        Track* t = list[(size_t) r - 1];
-        if (t == &engine.getMaster() || trackExists (t)) selectTrack (t);
+        if (trackExists (list[(size_t) r - 1])) analysisSource = list[(size_t) r - 1];
     });
 }
 
 void MainComponent::updateAnalysis()
 {
-    Track* t = (selectedTrack != nullptr && hasTrack (selectedTrack)) ? selectedTrack : &engine.getMaster();
-    AudioEngine::analysisTap.uid.store (t->uid, std::memory_order_relaxed);
-    if (chainStrip != nullptr && chainStrip->isVisible()) chainStrip->refresh (t);
+    Track* first = engine.getTracks().empty() ? nullptr : engine.getTracks().front().get();
+    // catena in basso: la traccia selezionata, altrimenti la traccia 1
+    Track* sel = (selectedTrack != nullptr && hasTrack (selectedTrack)) ? selectedTrack : first;
+    if (chainStrip != nullptr && chainStrip->isVisible()) chainStrip->refresh (sel);
+    // analizzatore: la traccia scelta nel suo menu, di base la traccia 1 (mai il master)
+    if (analysisSource == nullptr || ! trackExists (analysisSource)) analysisSource = first;
+    Track* t = analysisSource;
+    AudioEngine::analysisTap.uid.store (t != nullptr ? t->uid : -1, std::memory_order_relaxed);
     if (! spectrum.isVisible() || (++analysisTick & 1) != 0) return;   // 30 aggiornamenti al secondo bastano all'occhio
-    spectrum.sourceName = t->isMaster ? String ("Master") : t->name;
+    spectrum.sourceName = t != nullptr ? t->name : String ("nessuna traccia");
     std::array<float, SpectrumView::fftSize> buf;
     double sr = engine.getSampleRate();
     if (previewMode)
