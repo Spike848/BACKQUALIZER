@@ -116,7 +116,7 @@ namespace AuditionFx
 
             latency.update();
             centre = latency.get();
-            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f; spliceWait = spliceTries = 0; voiceRef = inRef = 0.0;
+            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f; spliceWait = spliceTries = 0; voiceRef = inRef = 0.0; patternMul = 1;
             r = rTarget = 1.0; rStep = 0.0;
             period = 0.0; voiced = false; unvoicedTime = 1.0;
             corr = over = 0.0; curTarget = -1; heldTime = 0.0;
@@ -267,7 +267,8 @@ namespace AuditionFx
 
         int centre = 0;
         double dA = 0.0, dB = 0.0;
-        int fadePos = -1, fadeLen = 1, spliceWait = 0, spliceTries = 0;
+        int fadePos = -1, fadeLen = 1, spliceWait = 0, spliceTries = 0, patternMul = 1;
+        double patternDiff = 0.0;
         double r = 1.0, rTarget = 1.0, rStep = 0.0;
 
         double period = 0.0;        // periodo della voce (campioni a piena frequenza), 0 = sconosciuto
@@ -316,7 +317,9 @@ namespace AuditionFx
             const double tMax = tMaxForCentre();
             if (period > 0.0 && period <= tMax && unvoicedTime < 0.03)
             {
-                const double T = period;
+                // voce graffiata con cicli alterni (il disegno si ripete ogni 2 periodi): le giunte saltano 2 periodi,
+                // cosi' l'alternanza resta intatta. Saltarne uno solo la spezzava a ogni giunta (il gracchio)
+                const double T = (patternMul == 2 && 2.0 * period <= tMax) ? 2.0 * period : period;
                 // centro cambiato (gamma della voce): un solo passaggio sfumato, niente giunte in serie
                 // (o periodo cambiato di colpo, es. un'ottava): si salta di un numero intero di periodi verso il centro,
                 // nel punto dove il segnale combacia; una sfumatura tra due punti qualsiasi gracchierebbe
@@ -356,6 +359,31 @@ namespace AuditionFx
             if (rTarget > 1.0) len = jmin (len, jmax (0.0015 * sampleRate, 0.9 * T / (rTarget - 1.0)));
             return len;
         }
+        /** Somiglianza normalizzata tra l'ultimo tratto dell'ingresso e quello L campioni prima. */
+        double similarityAt (int L, int win) const
+        {
+            const int stride = jmax (1, (int) std::round (sampleRate / 24000.0));
+            double xy = 0.0, ea = 1.0e-12, eb = 1.0e-12;
+            for (int k = 0; k < win; k += stride)
+            {
+                const float a = mono[(size_t) ((w - 1 - k) & mask)], b = mono[(size_t) ((w - 1 - k - L) & mask)];
+                xy += (double) a * b; ea += (double) a * a; eb += (double) b * b;
+            }
+            return xy / std::sqrt (ea * eb);
+        }
+        /** Cicli alterni: il segnale combacia molto meglio dopo 2 periodi che dopo 1 (voce graffiata, raddoppio del periodo). */
+        void updatePattern()
+        {
+            const int T = (int) std::round (period);
+            if (T < 8 || 4 * T + 8 > mask) { patternMul = 1; return; }
+            const int win = jmin (4 * T, (int) (0.012 * sampleRate));
+            const double s1 = similarityAt (T, win), s2 = similarityAt (2 * T, win);
+            // media su ~25 ms e isteresi larga: niente cambi continui tra 1 e 2 (ogni cambio sposta le soglie)
+            patternDiff += 0.05 * ((s2 - s1) - patternDiff);
+            if (patternMul == 1 && patternDiff > 0.03 && s2 > 0.6) patternMul = 2;
+            else if (patternMul == 2 && patternDiff < -0.01) patternMul = 1;
+        }
+
         /** Soglie della testina: sotto lowEdge si salta indietro di un periodo, sopra highEdge in avanti. */
         double lowEdge (double T) const { return jmax ((double) centre - 0.5 * T, 4.0 + upShift (T)); }
         double highEdge (double T) const { return jmax ((double) centre + 0.75 * T, lowEdge (T) + 1.3 * T); }
@@ -513,6 +541,7 @@ namespace AuditionFx
             rawPrev = lg;
             hist[0] = hist[1]; hist[1] = use; histN = jmin (2, histN + 1);
             period = std::exp2 (use);
+            updatePattern();
             voiced = true;
             unvoicedTime = 0.0;
             control (sampleRate / period, dt);
@@ -554,6 +583,7 @@ namespace AuditionFx
         {
             voiced = false;
             wasVoiced = false;
+            patternMul = 1; patternDiff = 0.0;   // senza voce
             unvoicedTime += dt;
             histN = 0;
             // senza voce la correzione si spegne dolcemente (nessun salto sulle consonanti)
