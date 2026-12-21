@@ -1669,6 +1669,78 @@ namespace AuditionFx
     };
     inline AudioProcessorEditor* RetroColor::createEditor()          { return new RetroColorEditor (*this); }
 
+    //==============================================================================
+    class LowControlEditor : public EditorBase
+    {
+    public:
+        explicit LowControlEditor (LowControl& l) : EditorBase (l, 1000, 340), p (l)
+        {
+            rows = { &knob (*l.compressBelow, "Comprimi sotto"), &knob (*l.threshold, "Soglia"), &knob (*l.lowGain, "Guadagno bassi"),
+                     &knob (*l.enhanceFreq, "Frequenza enhance"), &knob (*l.enhance, "Enhance"), &knob (*l.outGain, "Guadagno di output") };
+            toggles = { &toggle (*l.compOn, "Compressore"), &toggle (*l.enhOn, "Enhance"), &toggle (*l.soloLow, "Solo bassi") };
+            rows[0]->setTooltip ("Incrocio a 24 dB/ottava: sotto questa frequenza c'e' la banda bassa (compressa ed arricchita).");
+            rows[1]->setTooltip ("Soglia del compressore dei bassi (rapporto 4:1, ginocchio duro, attacco 35 ms, rilascio 40 ms).");
+            rows[2]->setTooltip ("Guadagno di compensazione del compressore: agisce solo con il compressore acceso.");
+            rows[3]->setTooltip ("Centro dell'enhancer: frequenze basse = piu' sub e peso, alte = armoniche che si sentono anche su casse piccole.");
+            rows[4]->setTooltip ("Quantita' di armoniche (saturazione morbida) aggiunte alla banda bassa.");
+            displayOverlay = [this] (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf)
+            {
+                const float xc = xOf (p.compressBelow->get()), xe = xOf (p.enhanceFreq->get());
+                auto band = Rectangle<float>::leftTopRightBottom (r.getX(), r.getY(), xc, r.getBottom());
+                g.setGradientFill (ColourGradient (Palette::accent.withAlpha (0.20f), 0, r.getY(), Palette::accent.withAlpha (0.04f), 0, r.getBottom(), false));
+                g.fillRect (band);
+                g.setColour (Palette::accent.withAlpha (0.8f));
+                g.drawVerticalLine ((int) xc, r.getY(), r.getBottom());
+                g.setColour (Colour (0xff9a5cff).withAlpha (0.85f));
+                g.drawVerticalLine ((int) xe, r.getY(), r.getBottom());
+                g.setFont (uiFont (11.0f, Font::bold));
+                g.setColour (Palette::accentLight);
+                g.drawText ("BASSI", band.withHeight (18.0f).translated (0.0f, 22.0f), Justification::centred);
+                g.setColour (Colour (0xff9a5cff));
+                g.drawText ("ENHANCE", Rectangle<float> (xe - 40.0f, r.getY() + 42.0f, 80.0f, 16.0f), Justification::centred);
+            };
+            resized();
+        }
+        void refresh() override
+        {
+            rows[1]->setEnabled (p.compOn->get()); rows[2]->setEnabled (p.compOn->get());
+            rows[3]->setEnabled (p.enhOn->get());  rows[4]->setEnabled (p.enhOn->get());
+        }
+        void resized() override
+        {
+            auto r = splitDisplay (content(), content().getHeight() + 60, DisplayKind::spectrum);
+            placeKnobs (rows, r.removeFromTop (130), 130);
+            r.removeFromTop (6);
+            auto t = r.removeFromTop (30);
+            const int w = jmin (200, t.getWidth() / 3);
+            auto tr = t.withSizeKeepingCentre (w * 3, 30);
+            for (auto* b : toggles) b->setBounds (tr.removeFromLeft (w).reduced (6, 0));
+            r.removeFromTop (6);
+            meter = r.removeFromTop (34).reduced (40, 10).toFloat();
+        }
+        void paintExtra (Graphics& g) override
+        {
+            // riduzione del compressore dei bassi (0..-18 dB)
+            const float gr = jlimit (0.0f, 18.0f, -p.meterA.load());
+            PluginLook::ledBar (g, meter, 0.0f, gr / 18.0f, glow());
+            g.setColour (Palette::textDim);
+            g.setFont (uiFont (12.0f));
+            g.drawText ("riduzione bassi " + String (-gr, 1) + " dB  -  latenza 0 ms", meter.translated (0, meter.getHeight() + 1).withHeight (12), Justification::centred);
+        }
+        void repaintChanged() override
+        {
+            const float v = std::round (p.meterA.load() * 10.0f);
+            if (v != last) { last = v; repaint (meter.expanded (10.0f, 8.0f).withHeight (meter.getHeight() + 30.0f).getSmallestIntegerContainer()); }
+        }
+    private:
+        LowControl& p;
+        std::vector<Slider*> rows;
+        std::vector<Button*> toggles;
+        Rectangle<float> meter;
+        float last = std::numeric_limits<float>::quiet_NaN();
+    };
+    inline AudioProcessorEditor* LowControl::createEditor()          { return new LowControlEditor (*this); }
+
 
     inline AudioProcessorEditor* DynamicBand::createEditor()         { return new DynamicBandEditor (*this); }
     inline AudioProcessorEditor* VoiceDeepener::createEditor()       { return new VoiceDeepenerEditor (*this); }

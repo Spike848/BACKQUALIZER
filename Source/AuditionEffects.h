@@ -30,13 +30,13 @@ namespace AuditionFx
 {
     using namespace juce;
 
-    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener, dynamicBand, pitchCorrector, voiceRestore, autoVocoder, retroColor };
+    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener, dynamicBand, pitchCorrector, voiceRestore, autoVocoder, retroColor, lowControl };
     struct Info { Kind kind; const char* guid; const char* name; bool audition; };
 
-    inline const std::array<Info, 15>& infos()
+    inline const std::array<Info, 16>& infos()
     {
         // i primi 5 hanno indici fissi (usati altrove); i nuovi vanno sempre in fondo
-        static const std::array<Info, 15> list { {
+        static const std::array<Info, 16> list { {
             { Kind::dynamics,     "1eee85a7-3087-439e-906d-dc6204330e25", "Dinamiche", true },
             { Kind::parametricEQ, "8edcd326-33de-4a4d-985b-f1bf48ed1427", "Equalizzatore parametrico", true },
             { Kind::compressor,   "2da3e2bc-5005-481c-bbeb-7689d3169edf", "Compressore a banda singola", true },
@@ -51,7 +51,8 @@ namespace AuditionFx
             { Kind::pitchCorrector, "bq-pitch-corrector", "Correzione intonazione (autotune)", false },
             { Kind::voiceRestore, "bq-voice-restore", "Restauro voce", false },
             { Kind::autoVocoder,  "bq-auto-vocoder", "Vocoder intelligente", false },
-            { Kind::retroColor,   "bq-retro-color", "Colore retro", false } } };
+            { Kind::retroColor,   "bq-retro-color", "Colore retro", false },
+            { Kind::lowControl,   "bq-low-control", "Controllo bassi", false } } };
         return list;
     }
 
@@ -1290,6 +1291,7 @@ namespace AuditionFx
 #include "VoiceRestore.h"
 #include "AutoVocoder.h"
 #include "RetroColor.h"
+#include "LowControl.h"
 namespace AuditionFx
 {
 
@@ -1315,6 +1317,7 @@ namespace AuditionFx
             case Kind::voiceRestore:   return std::make_unique<VoiceRestore> (*info);
             case Kind::autoVocoder:    return std::make_unique<AutoVocoder> (*info);
             case Kind::retroColor:     return std::make_unique<RetroColor> (*info);
+            case Kind::lowControl:     return std::make_unique<LowControl> (*info);
         }
         return nullptr;
     }
