@@ -1129,14 +1129,8 @@ private:
             }
             else { t.silentRun = 0; t.asleep = false; }
 
-            // MONO anche dopo i plugin: L e R escono identici, campione per campione
-            if (t.monoToStereo.load())
-            {
-                b.addFrom (0, 0, b, 1, 0, n);
-                b.applyGain (0, 0, n, 0.5f);
-                b.copyFrom (1, 0, b, 0, 0, n);
-            }
-
+            // MONO riguarda solo l'ingresso (sopra): gli effetti stereo della catena (allargamento, vocoder, riverberi...)
+            // restano stereo come li vuole l'effetto
             applyFader (t, n, audible);
             t.routeThisBlock = true;
     }

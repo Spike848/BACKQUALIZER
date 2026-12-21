@@ -83,7 +83,7 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         monoButton.setColour (TextButton::buttonOnColourId, Palette::fireRed);
         monoButton.setColour (TextButton::textColourOnId, Colours::white);
         monoButton.setToggleState (track.monoToStereo, dontSendNotification);
-        monoButton.setTooltip ("MONO: il segnale in ingresso (es. microfono che entra solo da sinistra)\narriva identico su entrambe le orecchie");
+        monoButton.setTooltip ("MONO: solo l'ingresso diventa mono (es. microfono che entra solo da sinistra: arriva identico su entrambe le orecchie).\nGli effetti dopo restano liberi di lavorare in stereo (allargamento, vocoder, riverberi...).");
         monoButton.onClick = [this] { const bool b = track.monoToStereo; track.monoToStereo = monoButton.getToggleState(); owner.recordValue (track, 4, b, track.monoToStereo); };
         addAndMakeVisible (monoButton);
 

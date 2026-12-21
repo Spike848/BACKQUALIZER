@@ -814,6 +814,28 @@ public:
                 if (block > 10) { rmsL += out.getRMSLevel (0, 0, 256); rmsR += out.getRMSLevel (1, 0, 256); }
             }
             log << "MONO (ingresso solo sinistra): RMS L " << rmsL / 39 << "  R " << rmsR / 39 << "  differenza max L-R " << diff << "\n";
+            // MONO riguarda solo l'ingresso: un effetto stereo dopo (vocoder con larghezza) deve poter uscire stereo
+            juce::String err2;
+            for (auto& inf : AuditionFx::infos())
+                if (inf.kind == AuditionFx::Kind::autoVocoder)
+                    if (auto* vs = engine.addPlugin (*t, AuditionFx::describe (inf), err2))
+                        if (auto* pp = dynamic_cast<AuditionFx::EffectBase*> (vs->instance.get()))
+                            for (auto* q : pp->getParameters())
+                                if (auto* rq = dynamic_cast<juce::RangedAudioParameter*> (q); rq != nullptr && rq->getParameterID() == "mix") rq->setValueNotifyingHost (1.0f);
+            double diff2 = 0;
+            for (int block = 0; block < 200; ++block)
+            {
+                in.clear();
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float ph = (float) (block * 256 + i) * (float) (2.0 * juce::MathConstants<double>::pi * 220.0 / 48000.0);
+                    float v = 0; for (int h = 1; h < 20; ++h) v += std::sin (ph * (float) h) / (float) h;
+                    in.setSample (0, i, 0.1f * v);
+                }
+                engine.audioDeviceIOCallbackWithContext (in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, 256, {});
+                if (block > 100) for (int i = 0; i < 256; ++i) diff2 = juce::jmax (diff2, (double) std::abs (out.getSample (0, i) - out.getSample (1, i)));
+            }
+            log << "MONO + vocoder stereo dopo: differenza max L-R " << diff2 << (diff2 > 1.0e-3 ? "  (stereo conservato: OK)" : "  (ERRORE: schiacciato in mono)") << "\n";
         }
         finishTest();
     }
