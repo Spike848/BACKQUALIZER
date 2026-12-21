@@ -30,7 +30,7 @@ namespace AuditionFx
             sibilance = addFloat ("sibilance", "Sibilanti", 0.0f, 100.0f, 50.0f, "%", 0);
             noise     = addFloat ("noise", "Rumore portante", 0.0f, 100.0f, 25.0f, "%", 0);
             width     = addFloat ("width", "Larghezza", 0.0f, 100.0f, 60.0f, "%", 0);
-            mix       = addFloat ("mix", "Mix", 0.0f, 100.0f, 100.0f, "%", 0);
+            mix       = addFloat ("mix", "Dry/Wet", 0.0f, 100.0f, 50.0f, "%", 0);
             outGain   = addFloat ("output", "Uscita", -24.0f, 12.0f, 0.0f, "dB", 1);
             for (auto& c : chordNotes) c.store (-1);
             for (auto& l : bandLevels) l.store (0.0f);

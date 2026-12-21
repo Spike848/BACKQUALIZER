@@ -898,13 +898,26 @@ namespace AuditionFx
     public:
         explicit AutoVocoderEditor (AutoVocoder& a) : EditorBase (a, 960, 724), p (a)
         {
-            keyBox = &combo (*a.key);      keyBox->setTooltip ("Tonalita' delle armonie. Auto = la capisce da sola da quello che canti (serve qualche secondo di voce).");
-            scaleBox = &combo (*a.scale);  scaleBox->setTooltip ("Scala su cui viene portata la melodia: la portante suona sempre note della scala.");
+            // un solo menu, senza teoria: la tonalita' della canzone (maggiore e relativa minore hanno le stesse note)
+            keyBox = &songKey;
+            addAndMakeVisible (songKey);
+            songKey.addItem ("Auto (la riconosce da sola)", 1);
+            for (int k = 0; k < 12; ++k) songKey.addItem (songKeyName (k), k + 2);
+            songKey.setTooltip ("Scegli la tonalita' della canzone (la trovi su internet cercando titolo + key, oppure lascia Auto). "
+                                "Maggiore e relativa minore hanno le stesse note, quindi vanno bene tutte e due: l'effetto si adatta da solo alla scala.");
+            songKey.onChange = [this]
+            {
+                const int id = songKey.getSelectedId();
+                if (id <= 0) return;
+                setChoice (*p.key, id == 1 ? 0 : id - 1);
+                setChoice (*p.scale, 0);   // Maggiore: le armonie usano le note della scala, uguali per la relativa minore
+            };
+            syncSongKey();
             harmBox = &combo (*a.harmony); harmBox->setTooltip ("Che accordo costruire sopra/sotto la melodia cantata: le note dell'accordo seguono da sole la tua voce.");
             waveBox = &combo (*a.wave);    waveBox->setTooltip ("Timbro del sintetizzatore interno che fa da portante (Supersaw = il classico suono pieno da vocoder).");
-            big = { &knob (*a.retune, "Retune"), &knob (*a.mix, "Mix"), &knob (*a.formant, "Formante") };
+            big = { &knob (*a.retune, "Retune"), &knob (*a.mix, "Dry/Wet"), &knob (*a.formant, "Formante") };
             big[0]->setTooltip ("Quanto in fretta l'accordo segue la melodia: 0 = salto netto (robotico), 15-40 ms = scorrevole, oltre = glide.");
-            big[1]->setTooltip ("Quanto vocoder rispetto alla voce originale (100% = solo vocoder).");
+            big[1]->setTooltip ("Dry/Wet: quanto effetto mescolato alla tua voce. 0% = solo voce, 50% = voce + armonie, 100% = solo vocoder.");
             big[2]->setTooltip ("Sposta le formanti del vocoder: negativo = voce piu' scura e grande, positivo = piu' chiara e piccola.");
             big[0]->getProperties().set ("bq.big", true);
             big[1]->getProperties().set ("bq.big", true);
@@ -936,14 +949,14 @@ namespace AuditionFx
             placeKnobs (row1, r.removeFromTop (110), 106);
             all.removeFromTop (8);
             auto strip = all.removeFromTop (54);
-            const int cw = strip.getWidth() / 4;
+            const int cw = strip.getWidth() / 3;
             auto cell = [&] (ComboBox* c, Rectangle<int>& lab)
             {
                 auto x = strip.removeFromLeft (cw).reduced (8, 0);
                 lab = x.removeFromTop (18);
                 c->setBounds (x.withHeight (32));
             };
-            cell (keyBox, keyLab); cell (scaleBox, scaleLab); cell (harmBox, harmLab); cell (waveBox, waveLab);
+            cell (keyBox, keyLab); cell (harmBox, harmLab); cell (waveBox, waveLab);
             all.removeFromTop (4);
             placeKnobs (row2, all.removeFromTop (100), 100);
             all.removeFromTop (10);
@@ -972,8 +985,7 @@ namespace AuditionFx
             using namespace Palette;
             g.setColour (textDim);
             g.setFont (uiFont (12.0f, Font::bold));
-            g.drawText ("TONALITA'", keyLab.withTrimmedLeft (10), Justification::centredLeft);
-            g.drawText ("SCALA", scaleLab.withTrimmedLeft (10), Justification::centredLeft);
+            g.drawText ("TONALITA' DELLA CANZONE", keyLab.withTrimmedLeft (10), Justification::centredLeft);
             g.drawText ("ARMONIA", harmLab.withTrimmedLeft (10), Justification::centredLeft);
             g.drawText ("PORTANTE", waveLab.withTrimmedLeft (10), Justification::centredLeft);
 
@@ -1078,7 +1090,8 @@ namespace AuditionFx
                 for (int i = 0; i < nc; ++i) s << " " << PitchCorrector::noteName ((float) chord[i]);
             }
             const int ek = p.effectiveKey.load(), es = p.effectiveScale.load();
-            s << "   Tonalita': " << PitchCorrector::noteClass (ek) << " " << AutoVocoder::scaleNames()[es];
+            const bool minorNow = es == 1 || es == 4 || es == 5;
+            s << "   Tonalita': " << songKeyName (minorNow ? (ek + 3) % 12 : ek);
             if (p.key->getIndex() == 0) s << (p.keyDetected.load() ? " (rilevata)" : " (in ascolto...)");
             g.drawText (s, info, Justification::centredLeft);
         }
@@ -1089,6 +1102,26 @@ namespace AuditionFx
             const int m = masks[jlimit (0, 5, sc)];
             return ((m << k) | (m >> (12 - k))) & 0xFFF;
         }
+        static String songKeyName (int k)
+        {
+            static const char* it[12] = { "Do", "Do# / Reb", "Re", "Re# / Mib", "Mi", "Fa", "Fa# / Solb", "Sol", "Sol# / Lab", "La", "La# / Sib", "Si" };
+            static const char* en[12] = { "C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B" };
+            const int r = (k + 9) % 12;   // relativa minore
+            return String (it[k]) + " maggiore  =  " + it[r] + " minore   (" + en[k] + " / " + en[r] + "m)";
+        }
+        static void setChoice (AudioParameterChoice& c, int idx)
+        {
+            if (c.getIndex() == idx) return;
+            c.beginChangeGesture(); c.setValueNotifyingHost (c.convertTo0to1 ((float) idx)); c.endChangeGesture();
+        }
+        void syncSongKey()
+        {
+            const int k = p.key->getIndex(), sc = p.scale->getIndex();
+            const bool minor = sc == 1 || sc == 4 || sc == 5;
+            const int id = k == 0 ? 1 : ((k - 1 + (minor ? 3 : 0)) % 12) + 2;
+            if (songKey.getSelectedId() != id) songKey.setSelectedId (id, dontSendNotification);
+        }
+        void repaintChanged() override { syncSongKey(); }
         void audioChanged() override
         {
             // le barre salgono subito e scendono morbide; il picco resta un attimo e poi cade
@@ -1115,7 +1148,6 @@ namespace AuditionFx
         {
             const auto m = getMouseXYRelative();
             if (keyLab.contains (m))   return keyBox->getTooltip();
-            if (scaleLab.contains (m)) return scaleBox->getTooltip();
             if (harmLab.contains (m))  return harmBox->getTooltip();
             if (waveLab.contains (m))  return waveBox->getTooltip();
             if (kbArea.expanded (4, 12).contains (m))
@@ -1125,9 +1157,10 @@ namespace AuditionFx
         }
     private:
         AutoVocoder& p;
-        ComboBox *keyBox = nullptr, *scaleBox = nullptr, *harmBox = nullptr, *waveBox = nullptr;
+        ComboBox songKey;
+        ComboBox *keyBox = nullptr, *harmBox = nullptr, *waveBox = nullptr;
         std::vector<Slider*> big, row1, row2;
-        Rectangle<int> keyLab, scaleLab, harmLab, waveLab, kbArea, barsArea, info;
+        Rectangle<int> keyLab, harmLab, waveLab, kbArea, barsArea, info;
         std::array<float, AutoVocoder::maxBands> bars {}, peaks {};
         std::array<int, AutoVocoder::maxBands> hold {};
         int lastSig = 0;
