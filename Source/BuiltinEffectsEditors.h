@@ -923,29 +923,27 @@ namespace AuditionFx
             big[1]->getProperties().set ("bq.big", true);
             row1 = { &knob (*a.octave, "Ottava"), &knob (*a.detune, "Detune"), &knob (*a.voices, "Voci per nota"), &knob (*a.width, "Larghezza"), &knob (*a.outGain, "Uscita") };
             presetBox.addItem ("Predefinito", 1);
-            presetBox.addItem ("Headlights (voce intonata + coro vocoder)", 2);
+            presetBox.addItem ("Headlights (coro vocoder a scatto)", 2);
             presetBox.addItem ("Stan SB (accordi pieni e aperti, mono, in primo piano)", 3);
             presetBox.setSelectedId (a.getCurrentProgram() + 1, dontSendNotification);
-            presetBox.setTooltip ("Suoni pronti. Headlights: la voce viene intonata a scatto e sotto parte il coro del vocoder che segue la melodia. "
-                                  "Poi scegli solo la tonalita' della canzone e regola Dry/Wet.");
+            presetBox.setTooltip ("Suoni pronti. Headlights: coro del vocoder a scatto sotto la melodia. Stan SB: accordi pieni e aperti, mono. "
+                                  "Poi scegli solo la tonalita' della canzone e regola Dry/Wet. Per la voce intonata come nei brani, metti l'autotune prima del vocoder.");
             presetBox.onChange = [this] { p.setCurrentProgram (presetBox.getSelectedId() - 1); };
             addAndMakeVisible (presetBox);
-            row2 = { &knob (*a.tuneVoice, "Intona voce"), &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante"),
+            row2 = { &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante"),
                      &knob (*a.lowCut, "Taglio bassi"), &knob (*a.presence, "Presenza") };
             row1[0]->setTooltip ("Sposta tutto l'accordo di ottave (-1 = piu' grave e profondo).");
             row1[1]->setTooltip ("Quanto sono stonate tra loro le voci del Supersaw: piu' alto = suono piu' largo e corale.");
             row1[2]->setTooltip ("Quanti oscillatori per ogni nota dell'accordo (piu' voci = piu' pieno, un po' piu' di CPU).");
             row1[3]->setTooltip ("Apertura stereo delle note dell'accordo (solo tracce stereo).");
             row1[4]->setTooltip ("Volume in uscita (0 dB = invariato).");
-            row2[0]->setTooltip ("Intona anche la tua voce (la parte dry) sulla tonalita' scelta, a scatto come nei brani elettronici. 0% = voce naturale. "
-                                 "Aggiunge circa 9 ms di latenza solo quando e' acceso.");
-            row2[1]->setTooltip ("Numero di bande del vocoder: poche = robotico e scuro, tante = piu' intelligibile.");
-            row2[2]->setTooltip ("Quanto in fretta le bande seguono la voce (attacco).");
-            row2[3]->setTooltip ("Quanto in fretta le bande si spengono: alto = scia piu' lunga e morbida.");
-            row2[4]->setTooltip ("Lascia passare le S e le consonanti della voce vera, per capire meglio le parole.");
-            row2[6]->setTooltip ("Toglie i bassi dall'effetto (non dalla voce): piu' alto = vocoder piu' leggero e in primo piano.");
-            row2[7]->setTooltip ("Spinge (o toglie) la zona 1-4 kHz dell'effetto: piu' alto = vocoder piu' presente e tagliente nel mix.");
-            row2[5]->setTooltip ("Rumore nella portante sulle consonanti (sulle parti non intonate).");
+            row2[0]->setTooltip ("Numero di bande del vocoder: poche = robotico e scuro, tante = piu' intelligibile.");
+            row2[1]->setTooltip ("Quanto in fretta le bande seguono la voce (attacco).");
+            row2[2]->setTooltip ("Quanto in fretta le bande si spengono: alto = scia piu' lunga e morbida.");
+            row2[3]->setTooltip ("Lascia passare le S e le consonanti della voce vera, per capire meglio le parole.");
+            row2[5]->setTooltip ("Toglie i bassi dall'effetto (non dalla voce): piu' alto = vocoder piu' leggero e in primo piano.");
+            row2[6]->setTooltip ("Spinge (o toglie) la zona 1-4 kHz dell'effetto: piu' alto = vocoder piu' presente e tagliente nel mix.");
+            row2[4]->setTooltip ("Rumore nella portante sulle consonanti (sulle parti non intonate).");
             resized();
         }
         void resized() override
@@ -999,8 +997,8 @@ namespace AuditionFx
         static Colour vocA() { return Colour (0xffff3d7f); }   // magenta neon: il colore del vocoder
         static String shortKey (int k)
         {
-            static const char* it[12] = { "Do", "Do#", "Re", "Mib", "Mi", "Fa", "Fa#", "Sol", "Lab", "La", "Sib", "Si" };
-            return it[((k % 12) + 12) % 12];
+            static const char* en[12] = { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" };
+            return en[((k % 12) + 12) % 12];
         }
         void paintWheel (Graphics& g)
         {
@@ -1104,7 +1102,7 @@ namespace AuditionFx
             g.drawText (shortKey (maj), Rectangle<float> (120.0f, 26.0f).withCentre (c.translated (0.0f, -2.0f)).toNearestInt(), Justification::centred);
             g.setColour (accentLight);
             g.setFont (uiFont (11.0f, Font::bold));
-            g.drawText (shortKey ((maj + 9) % 12) + " minore", Rectangle<float> (120.0f, 14.0f).withCentre (c.translated (0.0f, 18.0f)).toNearestInt(), Justification::centred);
+            g.drawText (shortKey ((maj + 9) % 12) + "m", Rectangle<float> (120.0f, 14.0f).withCentre (c.translated (0.0f, 18.0f)).toNearestInt(), Justification::centred);
         }
         void paintExtra (Graphics& g) override
         {
@@ -1233,10 +1231,9 @@ namespace AuditionFx
         }
         static String songKeyName (int k)
         {
-            static const char* it[12] = { "Do", "Do# / Reb", "Re", "Re# / Mib", "Mi", "Fa", "Fa# / Solb", "Sol", "Sol# / Lab", "La", "La# / Sib", "Si" };
-            static const char* en[12] = { "C", "C#/Db", "D", "D#/Eb", "E", "F", "F#/Gb", "G", "G#/Ab", "A", "A#/Bb", "B" };
+            static const char* en[12] = { "C", "C# / Db", "D", "D# / Eb", "E", "F", "F# / Gb", "G", "G# / Ab", "A", "A# / Bb", "B" };
             const int r = (k + 9) % 12;   // relativa minore
-            return String (it[k]) + " maggiore  =  " + it[r] + " minore   (" + en[k] + " / " + en[r] + "m)";
+            return String (en[k]) + " major  =  " + en[r] + " minor";
         }
         static void setChoice (AudioParameterChoice& c, int idx)
         {
