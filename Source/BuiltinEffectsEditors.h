@@ -18,7 +18,7 @@ namespace AuditionFx
         void refresh() override { rows[1]->setEnabled (p.bassMono->get()); }
         void resized() override
         {
-            auto r = splitOrb (content(), content().getHeight());
+            auto r = splitDisplay (content(), content().getHeight(), DisplayKind::scope);
             r.removeFromTop (6);
             placeKnobs (rows, r.removeFromTop (140), 145);
             r.removeFromTop (8);
@@ -58,7 +58,7 @@ namespace AuditionFx
     class MultibandEditor : public EditorBase
     {
     public:
-        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 760, 460), p (m)
+        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 760, 610), p (m)
         {
             xl = &knob (*m.xLow, "Incrocio basse/medie");
             xh = &knob (*m.xHigh, "Incrocio medie/alte");
@@ -76,6 +76,25 @@ namespace AuditionFx
                 col[k].k = { &knob (*b.threshold, "Soglia"), &knob (*b.ratio, "Rapporto"), &knob (*b.attack, "Attacco"),
                              &knob (*b.release, "Rilascio"), &knob (*b.gain, "Guadagno") };
             }
+            displayOverlay = [this] (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf)
+            {
+                const float xs[] = { xOf (p.xLow->get()), xOf (p.xHigh->get()) };
+                const char* names[] = { "BASSE", "MEDIE", "ALTE" };
+                float prev = r.getX();
+                for (int k = 0; k < 3; ++k)
+                {
+                    const float next = k < 2 ? xs[k] : r.getRight();
+                    g.setColour (Palette::textDim.withAlpha (0.7f));
+                    g.setFont (uiFont (11.0f, Font::bold));
+                    g.drawText (names[k], Rectangle<float>::leftTopRightBottom (prev, r.getY() + 22.0f, next, r.getY() + 36.0f), Justification::centred);
+                    prev = next;
+                }
+                for (float x : xs)
+                {
+                    g.setColour (Palette::accent.withAlpha (0.25f)); g.fillRect (x - 3.0f, r.getY(), 6.0f, r.getHeight());
+                    g.setColour (Palette::accentLight); g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+                }
+            };
             resized();
         }
         void resized() override
@@ -83,6 +102,7 @@ namespace AuditionFx
             sections.clear();
             auto r = body().reduced (10);
             r.removeFromBottom (18);
+            showDisplay (r.removeFromTop (150), DisplayKind::spectrum);
             placeKnobs ({ xl, xh, kn, la, out }, r.removeFromTop (108), 140);
             r.removeFromTop (6);
             const int w = r.getWidth() / MultibandCompressor::numBands;
@@ -135,13 +155,26 @@ namespace AuditionFx
     class DeEsserEditor : public EditorBase
     {
     public:
-        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 1000, 414), p (d)
+        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 1060, 414), p (d)
         {
             detectBox = &combo (*d.detect);
             modeBox = &combo (*d.mode);
             rows = { &knob (*d.freq, "Inizio banda"), &knob (*d.freqHi, "Fine banda"),
                      &knob (*d.sens, "Sensibilita'"), &knob (*d.threshold, "Soglia (classica)"),
                      &knob (*d.range, "Riduzione massima") };
+            displayOverlay = [this] (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf)
+            {
+                const float x0 = xOf (p.freq->get()), x1 = xOf (jmax (p.freq->get() * 1.01f, p.freqHi->get()));
+                auto band = Rectangle<float>::leftTopRightBottom (x0, r.getY(), x1, r.getBottom());
+                g.setGradientFill (ColourGradient (Palette::accent.withAlpha (0.20f), 0, r.getY(), Palette::accent.withAlpha (0.04f), 0, r.getBottom(), false));
+                g.fillRect (band);
+                g.setColour (Palette::accent.withAlpha (0.7f));
+                g.drawVerticalLine ((int) x0, r.getY(), r.getBottom());
+                g.drawVerticalLine ((int) x1, r.getY(), r.getBottom());
+                g.setColour (Palette::accentLight);
+                g.setFont (uiFont (11.0f, Font::bold));
+                g.drawText ("SIBILANTI", band.withHeight (18.0f).translated (0.0f, 22.0f).expanded (30.0f, 0.0f), Justification::centred);
+            };
             listenBtn = &toggle (*d.listen, "Ascolta cosa viene tolto (per trovare la banda)");
             detectBox->setTooltip ("Intelligente: interviene quando le \"s\" dominano sul resto della voce,\n"
                                    "qualunque sia il volume (sussurro o urlo): non serve regolare la soglia.\n"
@@ -156,7 +189,7 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = splitOrb (content(), content().getHeight() - 20);
+            auto r = splitDisplay (content(), content().getHeight() + 60, DisplayKind::spectrum);
             auto m = r.removeFromTop (36);
             detectLabel = m.removeFromLeft (100);
             detectBox->setBounds (m.reduced (6, 4));
@@ -210,7 +243,7 @@ namespace AuditionFx
     class NoiseReductionEditor : public EditorBase
     {
     public:
-        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 920, 414), p (n)
+        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 1000, 414), p (n)
         {
             modeBox = &combo (*n.mode);
             levelBox = &combo (*n.intensity);
@@ -230,7 +263,7 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = splitOrb (content(), content().getHeight());
+            auto r = splitDisplay (content(), content().getHeight() + 80, DisplayKind::spectrum);
             auto row = [&r] (Rectangle<int>& label) { auto x = r.removeFromTop (38); label = x.removeFromLeft (100); return x.reduced (6, 4); };
             modeBox->setBounds (row (modeLabel));
             levelBox->setBounds (row (levelLabel));
@@ -322,13 +355,26 @@ namespace AuditionFx
     class DynamicBandEditor : public EditorBase
     {
     public:
-        explicit DynamicBandEditor (DynamicBand& d) : EditorBase (d, 960, 336), p (d)
+        explicit DynamicBandEditor (DynamicBand& d) : EditorBase (d, 1020, 336), p (d)
         {
             rows = { &knob (*d.lowF, "Inizio banda"), &knob (*d.highF, "Fine banda"),
                      &knob (*d.threshold, "Soglia"), &knob (*d.range, "Range"),
                      &knob (*d.ratio, "Rapporto"), &knob (*d.knee, "Ginocchio (knee)"),
                      &knob (*d.attack, "Attacco"), &knob (*d.release, "Rilascio"),
                      &knob (*d.lookahead, "Look-ahead"), &knob (*d.outGain, "Guadagno di output") };
+            displayOverlay = [this] (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf)
+            {
+                const float x0 = xOf (p.lowF->get()), x1 = xOf (jmax (p.lowF->get() * 1.01f, p.highF->get()));
+                auto band = Rectangle<float>::leftTopRightBottom (x0, r.getY(), x1, r.getBottom());
+                g.setGradientFill (ColourGradient (Palette::accent.withAlpha (0.20f), 0, r.getY(), Palette::accent.withAlpha (0.04f), 0, r.getBottom(), false));
+                g.fillRect (band);
+                g.setColour (Palette::accent.withAlpha (0.7f));
+                g.drawVerticalLine ((int) x0, r.getY(), r.getBottom());
+                g.drawVerticalLine ((int) x1, r.getY(), r.getBottom());
+                g.setColour (Palette::accentLight);
+                g.setFont (uiFont (11.0f, Font::bold));
+                g.drawText ("BANDA", band.withHeight (18.0f).translated (0.0f, 22.0f).expanded (30.0f, 0.0f), Justification::centred);
+            };
             rows[0]->setTooltip ("Banda compressa: passa-alto Linkwitz-Riley 24 dB/ottava a questa frequenza.");
             rows[1]->setTooltip ("Banda compressa: passa-basso Linkwitz-Riley 24 dB/ottava a questa frequenza.");
             rows[3]->setTooltip ("Riduzione massima della banda.");
@@ -337,7 +383,7 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = splitOrb (content(), content().getHeight());
+            auto r = splitDisplay (content(), content().getHeight() + 60, DisplayKind::spectrum);
             placeKnobs ({ rows.begin(), rows.begin() + 5 }, r.removeFromTop (118), 118);
             r.removeFromTop (4);
             placeKnobs ({ rows.begin() + 5, rows.end() }, r.removeFromTop (118), 118);
@@ -605,6 +651,7 @@ namespace AuditionFx
             rows = { &knob (*v.mix, "Mix"), &knob (*v.mixLow, "Mix bassi"), &knob (*v.mixMid, "Mix medi"),
                      &knob (*v.mixHigh, "Mix alti"), &knob (*v.xLow, "Incrocio bassi/medi"), &knob (*v.xHigh, "Incrocio medi/alti"),
                      &knob (*v.inGain, "In"), &knob (*v.outGain, "Out") };
+            enableSpectrum();
             rows[0]->getProperties().set ("bq.big", true);
             rows[0]->setTooltip ("Quanto restauro: 0% = voce originale, 100% = tutta restaurata. Se senti artefatti, abbassalo un po'.");
             rows[1]->setTooltip ("Quanto restauro nei bassi (sotto l'incrocio bassi/medi), in proporzione al Mix: qui finiscono i bassi ricostruiti.");
@@ -661,24 +708,7 @@ namespace AuditionFx
                 g.setColour (Palette::textDim);
                 g.drawText (hz >= 1000 ? String ((int) (hz / 1000)) + " k" : String ((int) hz), Rectangle<float> (xOf (hz) - 20, gr.getY() + 4, 40, 14), Justification::centred);
             }
-            Path in, out;
-            in.startNewSubPath (gr.getX(), gr.getBottom());
-            for (int b = 0; b < VoiceRestore::numBands; ++b)
-            {
-                const float x0 = xOf (VoiceRestore::bandHz[b]);
-                in.lineTo (x0, yOf (p.specIn[(size_t) b].load()));
-                if (b == 0) out.startNewSubPath (x0, yOf (p.specOut[(size_t) b].load()));
-                else out.lineTo (x0, yOf (p.specOut[(size_t) b].load()));
-            }
-            in.lineTo (xOf (VoiceRestore::bandHz[VoiceRestore::numBands - 1]), gr.getBottom());
-            in.closeSubPath();
-            g.setGradientFill (ColourGradient (Colour (0x55ffffff), 0, gr.getY(), Colour (0x14ffffff), 0, gr.getBottom(), false));
-            g.fillPath (in);
-            {
-                Graphics::ScopedSaveState s (g);
-                g.reduceClipRegion (gr.reduced (1.0f).toNearestInt());
-                PluginLook::glowCurve (g, out, 2.2f, Palette::accent, glow());
-            }
+            drawSpectrum (g, gr.reduced (1.0f), [&xOf] (float hz) { return xOf (hz); });
             g.setColour (Palette::textDim);
             g.setFont (uiFont (11.0f));
             g.drawText ("grigio = originale, arancio = restaurata", gr.reduced (8, 4), Justification::bottomRight);

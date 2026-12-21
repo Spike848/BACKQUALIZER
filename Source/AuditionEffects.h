@@ -239,9 +239,42 @@ namespace AuditionFx
         std::atomic<int> editorsOpen { 0 };
         std::atomic<float> visIn { 0.0f }, visOut { 0.0f };
 
+        /** Ultimi campioni (ingresso mono, uscita L/R) per analizzatore di spettro e vettorscopio delle finestre. */
+        struct Analysis
+        {
+            static constexpr int N = 8192;
+            float inM[N] {}, outL[N] {}, outR[N] {};
+            std::atomic<uint32> pos { 0 };
+        };
+        std::atomic<Analysis*> analysis { nullptr };
+        std::unique_ptr<Analysis> analysisStore;   // creata alla prima finestra che la chiede, resta fino alla fine dell'effetto
+        Analysis* enableAnalysis()
+        {
+            if (analysisStore == nullptr)
+            {
+                analysisStore = std::make_unique<Analysis>();
+                analysis.store (analysisStore.get(), std::memory_order_release);
+            }
+            return analysisStore.get();
+        }
+
         void processBlock (AudioBuffer<float>& b, MidiBuffer& m) final
         {
             if (editorsOpen.load (std::memory_order_relaxed) <= 0) { processFx (b, m); return; }
+            auto* an = analysis.load (std::memory_order_acquire);
+            const int n = b.getNumSamples(), nc = b.getNumChannels();
+            uint32 base = 0;
+            if (an != nullptr && nc > 0)
+            {
+                base = an->pos.load (std::memory_order_relaxed);
+                const float k = 1.0f / (float) nc;
+                for (int i = 0; i < n; ++i)
+                {
+                    float s = 0.0f;
+                    for (int c = 0; c < nc; ++c) s += b.getSample (c, i);
+                    an->inM[(base + (uint32) i) & (Analysis::N - 1)] = s * k;
+                }
+            }
             auto peak = [&b]
             {
                 float p = 0.0f;
@@ -251,6 +284,16 @@ namespace AuditionFx
             const float pin = peak();
             processFx (b, m);
             const float pout = peak();
+            if (an != nullptr && nc > 0)
+            {
+                for (int i = 0; i < n; ++i)
+                {
+                    const uint32 idx = (base + (uint32) i) & (Analysis::N - 1);
+                    an->outL[idx] = b.getSample (0, i);
+                    an->outR[idx] = b.getSample (nc > 1 ? 1 : 0, i);
+                }
+                an->pos.store (base + (uint32) n, std::memory_order_release);
+            }
             if (pin > visIn.load (std::memory_order_relaxed)) visIn.store (pin, std::memory_order_relaxed);
             if (pout > visOut.load (std::memory_order_relaxed)) visOut.store (pout, std::memory_order_relaxed);
         }

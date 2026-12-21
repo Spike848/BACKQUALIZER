@@ -20,7 +20,7 @@ namespace AuditionFx
             if (forced.isNotEmpty()) { lvIn = lvOut = jlimit (0.0f, 1.0f, forced.getFloatValue()); glowFixed = true; }
             getProperties().set ("bq.glow", lvOut);
             getProperties().set ("bq.phase", 0.0);
-            addChildComponent (orb);
+            addChildComponent (display);
             startTimerHz (30);
         }
         ~EditorBase() override { --fx.editorsOpen; setLookAndFeel (nullptr); }
@@ -29,13 +29,177 @@ namespace AuditionFx
         Rectangle<int> content() const { return body().reduced (10, 8).withTrimmedBottom (footerH - 4); }
 
         /** Sfera animata (a sinistra) e lastra delle manopole (a destra): r viene diviso, restituisce la zona dei comandi. */
-        Rectangle<int> splitOrb (Rectangle<int> r, int orbW)
+        enum class DisplayKind { orb, spectrum, scope };
+        /** Display a sinistra (sfera, spettro o vettorscopio) e lastra delle manopole a destra: restituisce la zona dei comandi. */
+        Rectangle<int> splitDisplay (Rectangle<int> r, int w, DisplayKind k)
         {
-            orbArea = r.removeFromLeft (orbW);
-            orb.setBounds (orbArea);
-            orb.setVisible (true);
+            orbArea = r.removeFromLeft (w);
+            showDisplay (orbArea, k);
             slabArea = r;
             return r.withTrimmedLeft (46).reduced (6, 10);
+        }
+        Rectangle<int> splitOrb (Rectangle<int> r, int w) { return splitDisplay (r, w, DisplayKind::orb); }
+        void showDisplay (Rectangle<int> area, DisplayKind k)
+        {
+            display.kind = k;
+            display.setBounds (area);
+            display.setVisible (true);
+            if (k != DisplayKind::orb) enableSpectrum();
+        }
+        /** Attiva l'analisi dell'audio (spettro fluido calcolato a ogni fotogramma). */
+        void enableSpectrum() { fx.enableAnalysis(); wantSpectrum = true; }
+
+        // ------------------------------------------------------------ analizzatore di spettro
+        struct Spectrum
+        {
+            static constexpr int order = 12, size = 1 << order, pts = 256;
+            dsp::FFT fft { order };
+            std::vector<float> win, buf;
+            float in[pts], out[pts];
+            float lo = 20.0f, hi = 22000.0f;
+            bool live = false;
+            Spectrum()
+            {
+                win.resize (size); buf.resize (size * 2);
+                for (int i = 0; i < size; ++i) win[(size_t) i] = 0.5f - 0.5f * std::cos (MathConstants<float>::twoPi * (float) i / (float) (size - 1));
+                std::fill (std::begin (in), std::end (in), -120.0f);
+                std::fill (std::begin (out), std::end (out), -120.0f);
+            }
+            float hzAt (int j) const { return lo * std::pow (hi / lo, (float) j / (float) (pts - 1)); }
+            /** Pesi gaussiani (in ottave) dei bin FFT per ogni punto del grafico: curva morbida, senza gradini. */
+            void buildWeights (double sr)
+            {
+                weightsSr = sr;
+                const float binHz = (float) sr / (float) size, sigma = 1.0f / 7.0f;   // ~1/3 d'ottava di larghezza
+                wStart.assign (pts, 0); wBins.clear(); wVals.clear();
+                for (int j = 0; j < pts; ++j)
+                {
+                    const float f = hzAt (j);
+                    const float fLo = f * std::exp2 (-3.0f * sigma), fHi = f * std::exp2 (3.0f * sigma);
+                    int k0 = jmax (1, (int) std::floor (fLo / binHz)), k1 = jmin (size / 2 - 1, (int) std::ceil (fHi / binHz));
+                    if (k1 < k0 + 1) { k0 = jmax (1, k0 - 1); k1 = jmin (size / 2 - 1, k0 + 2); }
+                    wStart[(size_t) j] = (int) wBins.size();
+                    float sum = 0.0f;
+                    const auto first = wVals.size();
+                    for (int k = k0; k <= k1; ++k)
+                    {
+                        const float o = std::log2 (jmax (1.0f, (float) k * binHz) / f) / sigma;
+                        // a bassa frequenza i bin sono radi: un peso minimo evita buchi tra un bin e l'altro
+                        const float w = std::exp (-0.5f * o * o) + 1.0e-3f;
+                        wBins.push_back (k); wVals.push_back (w); sum += w;
+                    }
+                    for (auto i = first; i < wVals.size(); ++i) wVals[i] /= sum;
+                }
+                wStart.push_back ((int) wBins.size());
+            }
+            void analyse (const float* a, const float* b, uint32 pos, double sr, float* dst, float dt)
+            {
+                constexpr uint32 N = EffectBase::Analysis::N;
+                if (sr != weightsSr) buildWeights (sr);
+                for (int i = 0; i < size; ++i)
+                {
+                    const uint32 idx = (pos - (uint32) size + (uint32) i) & (N - 1);
+                    buf[(size_t) i] = (b != nullptr ? 0.5f * (a[idx] + b[idx]) : a[idx]) * win[(size_t) i];
+                }
+                std::fill (buf.begin() + size, buf.end(), 0.0f);
+                fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+                const float norm = 4.0f / (float) size;
+                const float up = 1.0f - std::exp (-dt / 0.035f), down = 1.0f - std::exp (-dt / 0.30f);
+                for (int j = 0; j < pts; ++j)
+                {
+                    float pw = 0.0f;
+                    for (int q = wStart[(size_t) j]; q < wStart[(size_t) j + 1]; ++q)
+                    {
+                        const float m = buf[(size_t) wBins[(size_t) q]] * norm;
+                        pw += wVals[(size_t) q] * m * m;
+                    }
+                    // inclinazione di 3 dB/ottava (come gli analizzatori da studio: voce e musica appaiono piatte)
+                    const float db = 10.0f * std::log10 (pw + 1.0e-12f) + 3.0f * std::log2 (hzAt (j) / 1000.0f);
+                    float& v = dst[j];
+                    v += (jmax (-120.0f, db) - v) * (db > v ? up : down);
+                }
+            }
+            double weightsSr = 0.0;
+            std::vector<int> wStart, wBins;
+            std::vector<float> wVals;
+            /** Aggiorna gli spettri; false se tutto e' gia' sceso al silenzio (niente da ridisegnare). */
+            bool update (EffectBase& e, float dt)
+            {
+                auto* an = e.analysis.load (std::memory_order_acquire);
+                if (an == nullptr) return false;
+                const double sr = e.getSampleRate() > 0.0 ? e.getSampleRate() : 48000.0;
+                hi = (float) jmin (22000.0, sr * 0.49);
+                const uint32 pos = an->pos.load (std::memory_order_acquire);
+                const bool moving = pos != lastPos;
+                lastPos = pos;
+                if (! moving && ! live) return false;
+                analyse (an->inM, nullptr, pos, sr, in, dt);
+                analyse (an->outL, an->outR, pos, sr, out, dt);
+                if (! moving)
+                {
+                    // audio fermo: lo spettro scende dolcemente fino a sparire
+                    const float down = 1.0f - std::exp (-dt / 0.30f);
+                    for (int j = 0; j < pts; ++j) { in[j] += (-120.0f - in[j]) * down; out[j] += (-120.0f - out[j]) * down; }
+                }
+                float mx = -120.0f;
+                for (int j = 0; j < pts; ++j) mx = jmax (mx, in[j], out[j]);
+                live = moving || mx > -100.0f;
+                return true;
+            }
+            uint32 lastPos = 0;
+        };
+        Spectrum spectrum;
+        bool wantSpectrum = false;
+
+        /** Disegna lo spettro (ingresso grigio pieno, uscita arancio luminosa) con le funzioni di posizione date. */
+        void drawSpectrum (Graphics& g, Rectangle<float> area, const std::function<float (float)>& xOfHz, float dbTop = 0.0f, float dbBottom = -90.0f, bool showIn = true, bool subtle = false)
+        {
+            using namespace Palette;
+            auto yOf = [&] (float db) { return area.getY() + area.getHeight() * jlimit (0.0f, 1.0f, (dbTop - db) / (dbTop - dbBottom)); };
+            // curve morbide: Bezier quadratiche che passano per i punti medi (niente spigoli)
+            auto smooth = [&] (const float* v, Path& p, bool startAtBottom)
+            {
+                Point<float> prev (xOfHz (spectrum.hzAt (0)), yOf (v[0]));
+                if (startAtBottom) { p.startNewSubPath (prev.x, area.getBottom()); p.lineTo (prev); }
+                else p.startNewSubPath (prev);
+                for (int j = 1; j < Spectrum::pts; ++j)
+                {
+                    const Point<float> cur (xOfHz (spectrum.hzAt (j)), yOf (v[j]));
+                    const auto mid = (prev + cur) * 0.5f;
+                    p.quadraticTo (prev, mid);
+                    prev = cur;
+                }
+                p.lineTo (prev);
+            };
+            Path pin, pout;
+            smooth (spectrum.in, pin, true);
+            pin.lineTo (xOfHz (spectrum.hzAt (Spectrum::pts - 1)), area.getBottom());
+            pin.closeSubPath();
+            smooth (spectrum.out, pout, false);
+            Graphics::ScopedSaveState s (g);
+            g.reduceClipRegion (area.toNearestInt());
+            if (showIn)
+            {
+                g.setGradientFill (ColourGradient (Colour (0x3cffffff), 0, area.getY(), Colour (0x08ffffff), 0, area.getBottom(), false));
+                g.fillPath (pin);
+            }
+            Path fill (pout);
+            fill.lineTo (xOfHz (spectrum.hzAt (Spectrum::pts - 1)), area.getBottom());
+            fill.lineTo (xOfHz (spectrum.hzAt (0)), area.getBottom());
+            fill.closeSubPath();
+            if (subtle)
+            {
+                // sotto la curva di un equalizzatore: presente ma discreto
+                g.setGradientFill (ColourGradient (accentLight.withAlpha (0.16f), 0, area.getY(), accentLight.withAlpha (0.01f), 0, area.getBottom(), false));
+                g.fillPath (fill);
+                g.setColour (accentLight.withAlpha (0.45f));
+                g.strokePath (pout, PathStrokeType (1.1f));
+                return;
+            }
+            g.setGradientFill (ColourGradient (accent.withAlpha (0.26f + 0.2f * lvOut), 0, area.getY(), accent.withAlpha (0.02f), 0, area.getBottom(), false));
+            g.fillPath (fill);
+            g.setColour (accent.withAlpha (0.10f + 0.12f * lvOut)); g.strokePath (pout, PathStrokeType (5.0f, PathStrokeType::curved, PathStrokeType::rounded));
+            g.setColour (accentLight.withAlpha (0.95f)); g.strokePath (pout, PathStrokeType (1.4f, PathStrokeType::curved, PathStrokeType::rounded));
         }
 
         void paint (Graphics& g) override
@@ -324,7 +488,9 @@ namespace AuditionFx
             shownGlow = lvOut + lvIn;
             // sempre: targa animata e sfera
             repaint (getLocalBounds().withHeight (headerH));
-            if (orb.isVisible()) orb.repaint();
+            const bool specLive = wantSpectrum && spectrum.update (fx, dt);
+            if (display.isVisible() && (display.kind == DisplayKind::orb || specLive || display.kind == DisplayKind::scope)) display.repaint();
+            if (specLive && ! audio) audioChanged();
             for (auto* s : sliders)
             {
                 if (! s->isVisible()) continue;
@@ -343,17 +509,90 @@ namespace AuditionFx
             for (auto* c : getChildren()) if (auto* tb = dynamic_cast<TextButton*> (c)) if (PluginLook::isFlashing (*tb)) tb->repaint();
             if (audio) audioChanged();
         }
-        struct Orb : public Component
+        struct Display : public Component
         {
-            explicit Orb (EditorBase& e) : ed (e) { setInterceptsMouseClicks (false, false); setOpaque (true); }
+            explicit Display (EditorBase& e) : ed (e) { setInterceptsMouseClicks (false, false); setOpaque (true); }
             void paint (Graphics& g) override
             {
                 g.fillAll (Colour (0xff18181a));
-                PluginLook::drawOrb (g, getLocalBounds().toFloat(), (float) ed.animPhase, ed.lvOut, ed.lvIn);
+                auto r = getLocalBounds().toFloat();
+                if (kind == DisplayKind::orb) { PluginLook::drawOrb (g, r, (float) ed.animPhase, ed.lvOut, ed.lvIn); return; }
+                r = r.reduced (6.0f, 10.0f);
+                PluginLook::panelBox (g, r);
+                if (kind == DisplayKind::scope) { paintScope (g, r); return; }
+                auto plot = r.reduced (1.0f);
+                const float lo = ed.spectrum.lo, hi = ed.spectrum.hi;
+                auto xOf = [plot, lo, hi] (float hz) { return plot.getX() + plot.getWidth() * std::log (hz / lo) / std::log (hi / lo); };
+                g.setFont (uiFont (10.5f, Font::bold));
+                for (float hz : { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f })
+                {
+                    g.setColour (Palette::grid); g.drawVerticalLine ((int) xOf (hz), plot.getY(), plot.getBottom());
+                    g.setColour (Palette::textDim.withAlpha (0.7f));
+                    g.drawText (hz >= 1000 ? String ((int) (hz / 1000)) + "k" : String ((int) hz), Rectangle<float> (xOf (hz) - 16, plot.getBottom() - 15, 32, 12), Justification::centred);
+                }
+                for (float db = -12.0f; db > -90.0f; db -= 12.0f)
+                {
+                    g.setColour (Palette::grid);
+                    g.drawHorizontalLine ((int) (plot.getY() + plot.getHeight() * (-db) / 90.0f), plot.getX(), plot.getRight());
+                }
+                if (ed.displayOverlay) ed.displayOverlay (g, plot, xOf);
+                ed.drawSpectrum (g, plot, xOf);
+                g.setColour (Palette::textDim.withAlpha (0.8f));
+                g.setFont (uiFont (10.5f));
+                g.drawText ("grigio = ingresso   arancio = uscita", plot.reduced (8.0f, 5.0f), Justification::topLeft);
+            }
+            void paintScope (Graphics& g, Rectangle<float> r)
+            {
+                using namespace Palette;
+                const auto c = r.getCentre();
+                const float rad = jmin (r.getWidth(), r.getHeight()) * 0.44f;
+                g.setColour (grid);
+                g.drawEllipse (Rectangle<float> (rad * 2.0f, rad * 2.0f).withCentre (c), 1.0f);
+                g.drawEllipse (Rectangle<float> (rad, rad).withCentre (c), 1.0f);
+                g.drawLine (c.x - rad, c.y, c.x + rad, c.y);
+                g.drawLine (c.x, c.y - rad, c.x, c.y + rad);
+                g.drawLine (c.x - rad * 0.707f, c.y - rad * 0.707f, c.x + rad * 0.707f, c.y + rad * 0.707f);
+                g.drawLine (c.x + rad * 0.707f, c.y - rad * 0.707f, c.x - rad * 0.707f, c.y + rad * 0.707f);
+                g.setColour (textDim.withAlpha (0.8f)); g.setFont (uiFont (10.5f, Font::bold));
+                g.drawText ("M", Rectangle<float> (c.x - 10, c.y - rad - 2, 20, 12), Justification::centred);
+                g.drawText ("L", Rectangle<float> (c.x - rad * 0.8f - 16, c.y - rad * 0.8f - 4, 14, 12), Justification::centred);
+                g.drawText ("R", Rectangle<float> (c.x + rad * 0.8f + 2, c.y - rad * 0.8f - 4, 14, 12), Justification::centred);
+                auto* an = ed.fx.analysis.load (std::memory_order_acquire);
+                if (an == nullptr) return;
+                // vettorscopio: punti degli ultimi campioni (mono = linea verticale, largo = nuvola che si apre)
+                constexpr uint32 N = EffectBase::Analysis::N;
+                const uint32 pos = an->pos.load (std::memory_order_acquire);
+                const int n = 1536;
+                float pk = 1.0e-4f;
+                for (int i = 0; i < n; ++i) { const uint32 k = (pos - (uint32) n + (uint32) i) & (N - 1); pk = jmax (pk, std::abs (an->outL[k]), std::abs (an->outR[k])); }
+                scale += ((0.9f / pk) - scale) * (pk * scale > 1.0f ? 1.0f : 0.05f);
+                scale = jlimit (1.0f, 60.0f, scale);
+                // nuvola di punti sfumati (alone largo e tenue + nucleo piccolo): morbida, senza linee spezzate
+                Graphics::ScopedSaveState s (g);
+                g.reduceClipRegion (r.toNearestInt());
+                const auto halo = accent.withAlpha (0.035f + 0.03f * ed.lvOut), core = accentLight.withAlpha (0.10f + 0.12f * ed.lvOut);
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    g.setColour (pass == 0 ? halo : core);
+                    const float d = pass == 0 ? 7.0f : 2.2f;
+                    for (int i = 0; i < n; i += (pass == 0 ? 2 : 1))
+                    {
+                        const uint32 k = (pos - (uint32) n + (uint32) i) & (N - 1);
+                        const float l = an->outL[k] * scale, rr = an->outR[k] * scale;
+                        const float x = c.x + (rr - l) * 0.7071f * rad, y = c.y - (l + rr) * 0.7071f * rad;
+                        g.fillEllipse (x - d * 0.5f, y - d * 0.5f, d, d);
+                    }
+                }
             }
             EditorBase& ed;
+            DisplayKind kind = DisplayKind::orb;
+            float scale = 1.0f;
         };
-        Orb orb { *this };
+        Display display { *this };
+    public:
+        /** Disegni extra sullo spettro del display (bande, incroci): riceve la zona e la conversione Hz -> x. */
+        std::function<void (Graphics&, Rectangle<float>, const std::function<float (float)>&)> displayOverlay;
+    private:
         VBlankAttachment vblank { this, [this] { onFrame(); } };
         double lastFrame = 0.0, heldIn = 0.0, heldOut = 0.0;
     public:
@@ -390,7 +629,7 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = splitOrb (content(), content().getHeight());
+            auto r = splitDisplay (content(), content().getHeight(), DisplayKind::spectrum);
             meter = r.removeFromBottom (34).reduced (20, 10).withHeight (12).toFloat();
             const int h = r.getHeight() / 2;
             placeKnobs ({ rows[0], rows[1], rows[2] }, r.removeFromTop (h), 130);
@@ -440,7 +679,7 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = splitOrb (content(), content().getHeight());
+            auto r = splitDisplay (content(), content().getHeight(), DisplayKind::spectrum);
             auto top = r.removeFromTop (30).withSizeKeepingCentre (300, 30);
             peakBtn.setBounds (top.removeFromLeft (130));
             tpBtn.setBounds (top);
@@ -472,7 +711,7 @@ namespace AuditionFx
     class DynamicsEditor : public EditorBase
     {
     public:
-        explicit DynamicsEditor (Dynamics& d) : EditorBase (d, 700, 520), p (d)
+        explicit DynamicsEditor (Dynamics& d) : EditorBase (d, 700, 610), p (d)
         {
             gateT = &toggle (*d.gateOn, "Controllo gate automatico");
             compT = &toggle (*d.compOn, "Compressore");
@@ -493,6 +732,8 @@ namespace AuditionFx
             sections.clear();
             auto r = body().reduced (10);
             r.removeFromBottom (18);
+            showDisplay (r.removeFromTop (140), DisplayKind::spectrum);
+            r.removeFromTop (4);
             const int colW = r.getWidth() / 3;
             auto c1 = r.removeFromLeft (colW).reduced (4);
             auto c2 = r.removeFromLeft (colW).reduced (4);
@@ -576,6 +817,7 @@ namespace AuditionFx
     public:
         explicit EQEditor (ParametricEQ& e) : EditorBase (e, 900, 600), p (e)
         {
+            enableSpectrum();
             master = &knob (*e.masterGain, "Guadagno", false);
             master->setSliderStyle (Slider::LinearVertical);
             master->setTextBoxStyle (Slider::TextBoxBelow, false, 70, 20);
@@ -727,6 +969,8 @@ namespace AuditionFx
                 curveFill.lineTo (gr.getX(), yFor (0.0f, range));
                 curveFill.closeSubPath();
             }
+            // spettro in tempo reale dietro la curva (scala propria: da 0 a -90 dB)
+            drawSpectrum (g, gr.reduced (1.0f), [this] (float hz) { return xFor ((double) hz); }, 0.0f, -90.0f, false, true);
             {
                 Graphics::ScopedSaveState s (g);
                 g.reduceClipRegion (graph.reduced (1));
@@ -966,6 +1210,7 @@ namespace AuditionFx
     public:
         explicit ApoEditor (ApoEQ& e) : EditorBase (e, 820, 600), p (e)
         {
+            enableSpectrum();
             gain = &knob (*e.outGain, "Guadagno di uscita:", false);
             text.setMultiLine (true, false);
             text.setReturnKeyStartsNewLine (true);
@@ -1079,6 +1324,7 @@ namespace AuditionFx
                 g.setColour (Palette::textDim);
                 g.drawText (String (d), Rectangle<float> (gr.getRight() - 28, y - 6, 26, 12), Justification::centredRight);
             }
+            drawSpectrum (g, gr.reduced (1.0f), [gr] (float hz) { return (float) jmap (std::log10 ((double) hz), std::log10 (20.0), std::log10 (20000.0), (double) gr.getX(), (double) gr.getRight()); }, 0.0f, -90.0f, false, true);
             {
                 Graphics::ScopedSaveState s (g);
                 g.reduceClipRegion (graph.reduced (1));

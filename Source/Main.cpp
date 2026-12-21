@@ -513,6 +513,7 @@ public:
     void uiLiveTest (int k, const juce::File& logFile, const juce::File& png)
     {
         shotPlugin = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));
+        shotPlugin->setRateAndBufferSizeDetails (48000.0, 480);
         shotPlugin->prepareToPlay (48000.0, 480);
         auto* ed = shotPlugin->createEditorAndMakeActive();
         shotWin = std::make_unique<juce::DocumentWindow> ("prova", juce::Colours::black, 0);
@@ -525,14 +526,19 @@ public:
         {
             juce::AudioBuffer<float> b (2, 480);
             juce::MidiBuffer m;
+            juce::Random rnd (5);
             double t = 0.0;
             while (! liveStop)
             {
                 for (int i = 0; i < 480; ++i, t += 1.0 / 48000.0)
                 {
                     const double env = std::pow (0.5 + 0.5 * std::sin (juce::MathConstants<double>::twoPi * 1.7 * t), 2.0);
-                    const float v = (float) (0.5 * env * std::sin (juce::MathConstants<double>::twoPi * 220.0 * t));
-                    b.setSample (0, i, v); b.setSample (1, i, v);
+                    // voce finta: armoniche di 180 Hz, un po' di soffio e uno stereo che si apre e si chiude
+                    double v = 0.0;
+                    for (int h = 1; h <= 24; ++h) v += std::sin (juce::MathConstants<double>::twoPi * 180.0 * h * t) / h;
+                    const float n = (rnd.nextFloat() - 0.5f) * 0.08f;
+                    const float s = (float) (0.35 * env * v), w = (float) (0.3 * std::sin (t * 0.9));
+                    b.setSample (0, i, s * (1.0f + w) + n); b.setSample (1, i, s * (1.0f - w) - n);
                 }
                 shotPlugin->processBlock (b, m);
                 std::this_thread::sleep_for (std::chrono::milliseconds (10));

@@ -693,6 +693,60 @@ namespace AuditionFx
                     g.fillRect (p.x - s * 0.5f, p.y - s * 0.5f, s, s);
                 }
             }
+            // fulmini che girano attorno al nucleo: quanti e quanto forti dipende dal suono
+            {
+                auto hash = [] (int a, int b, int k)
+                {
+                    uint32 h = (uint32) a * 374761393u + (uint32) b * 668265263u + (uint32) k * 2246822519u;
+                    h = (h ^ (h >> 13)) * 1274126177u;
+                    return (float) ((h ^ (h >> 16)) & 0xffffu) / 65535.0f;
+                };
+                const int nb = lv < 0.03f ? 0 : 1 + (int) (lv * 6.5f);
+                const int tick = (int) (phase * 24.0f);   // il zig-zag cambia ~24 volte al secondo: sfarfallio da scarica elettrica
+                const float rIn = rb * 1.06f, rOut = ring * 0.96f;
+                for (int i = 0; i < nb; ++i)
+                {
+                    const float dir = i % 2 == 0 ? 1.0f : -1.0f;
+                    const float start = phase * (1.8f + 0.35f * (float) i) * dir + (float) i * 2.4f;
+                    const float span = (0.7f + 1.1f * hash (i, tick, 7)) * (0.6f + 0.6f * lv);
+                    const int segs = 18;
+                    Path bolt;
+                    for (int s = 0; s <= segs; ++s)
+                    {
+                        const float t = (float) s / (float) segs;
+                        const float env = std::sin (t * MathConstants<float>::pi);   // le estremita' toccano il nucleo e l'anello
+                        const float rad = rIn + (rOut - rIn) * (0.5f + 0.5f * std::sin (t * 5.0f + (float) i))
+                                          + (hash (i, tick, s) - 0.5f) * (rOut - rIn) * 0.9f * env;
+                        const auto p = at (rad, start + span * t * dir);
+                        if (s == 0) bolt.startNewSubPath (p); else bolt.lineTo (p);
+                        // ramo che salta verso l'anello
+                        if (s == 6 + (int) (hash (i, tick, 51) * 6.0f) && hash (i, tick, 52) > 0.45f)
+                        {
+                            Path br; br.startNewSubPath (p);
+                            const float a0 = start + span * t * dir;
+                            for (int q = 1; q <= 4; ++q)
+                                br.lineTo (at (rad + (rOut + R * 0.06f - rad) * (float) q / 4.0f, a0 + (hash (i, tick, 60 + q) - 0.5f) * 0.25f));
+                            bolt.addPath (br);
+                        }
+                    }
+                    const float fl = (0.55f + 0.45f * hash (i, tick, 99)) * (0.5f + 0.5f * lv);
+                    g.setColour (accent.withAlpha (0.22f * fl)); g.strokePath (bolt, PathStrokeType (9.0f, PathStrokeType::mitered, PathStrokeType::rounded));
+                    g.setColour (accentLight.withAlpha (0.55f * fl)); g.strokePath (bolt, PathStrokeType (3.2f, PathStrokeType::mitered, PathStrokeType::rounded));
+                    g.setColour (Colour (0xfffff8f0).withAlpha (0.95f * fl)); g.strokePath (bolt, PathStrokeType (1.2f, PathStrokeType::mitered, PathStrokeType::rounded));
+                }
+                // scarica dal nucleo all'anello sui colpi forti
+                if (lv > 0.55f)
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        if (hash (i, tick, 200) > (lv - 0.45f) * 1.6f) continue;
+                        const float a0 = hash (i, tick, 201) * MathConstants<float>::twoPi;
+                        Path z; z.startNewSubPath (at (rb, a0));
+                        for (int q = 1; q <= 7; ++q)
+                            z.lineTo (at (rb + (ring - rb) * (float) q / 7.0f, a0 + (hash (i, tick, 210 + q) - 0.5f) * 0.22f));
+                        g.setColour (accentLight.withAlpha (0.5f)); g.strokePath (z, PathStrokeType (3.5f));
+                        g.setColour (Colours::white.withAlpha (0.95f)); g.strokePath (z, PathStrokeType (1.3f));
+                    }
+            }
             // riflesso
             g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.22f), c.x - rb * 0.35f, c.y - rb * 0.45f, Colours::white.withAlpha (0.0f), c.x - rb * 0.05f, c.y - rb * 0.1f, true));
             g.fillEllipse (Rectangle<float> (rb * 0.7f, rb * 0.45f).withCentre ({ c.x - rb * 0.32f, c.y - rb * 0.45f }));
