@@ -1029,6 +1029,7 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void showProjectMenu (juce::Point<int> screenPos);
     SparkOverlay sparkLayer;   // scintille ai clic e animazione d'apertura (sopra tutto, non prende i clic)
 
     // usati dalle TrackRow

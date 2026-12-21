@@ -447,8 +447,14 @@ void TrackRow::paint (Graphics& g)
     // etichette piccole delle colonne
     g.setFont (FontOptions (11.0f));
     g.setColour (Palette::textDim);
-    if (! track.isMaster) g.drawText ("IN", inCaption, Justification::centredLeft, false);
-    g.drawText ("OUT", outCaption, Justification::centredLeft, false);
+    // ingresso e uscita: icone (microfono, altoparlante); il nome completo e' nel tooltip dei menu
+    auto capIcon = [&g] (Rectangle<int> c, const char* name)
+    {
+        if (c.isEmpty()) return;
+        Ui::drawIcon (g, name, c.toFloat().withWidth (16.0f).withSizeKeepingCentre (14.0f, 14.0f).translated (2.0f, 0.0f), Palette::textDim);
+    };
+    if (! track.isMaster) capIcon (inCaption, "mic");
+    capIcon (outCaption, "audio");
     g.drawText ("PAN", panCaption, Justification::centredLeft, false);
 }
 
@@ -1161,6 +1167,24 @@ void MainComponent::resized()
 }
 
 //==============================================================================
+void MainComponent::showProjectMenu (Point<int> screenPos)
+{
+    // menu del progetto dalla barra del titolo (gli stessi comandi dei pulsanti dei file)
+    PopupMenu m;
+    m.addItem (1, "Nuovo progetto", newButton.isEnabled());
+    m.addItem (2, "Apri progetto...", openButton.isEnabled());
+    m.addSeparator();
+    m.addItem (3, "Salva", saveButton.isEnabled());
+    m.addItem (4, "Salva come...", saveAsButton.isEnabled());
+    m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (Rectangle<int> (screenPos.x, screenPos.y, 1, 1)), [this] (int r)
+    {
+        if (r == 1) newButton.triggerClick();
+        if (r == 2) openButton.triggerClick();
+        if (r == 3) saveButton.triggerClick();
+        if (r == 4) saveAsButton.triggerClick();
+    });
+}
+
 bool MainComponent::isLocked() const { return locked; }
 
 void MainComponent::setLocked (bool shouldLock)

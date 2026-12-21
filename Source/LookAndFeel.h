@@ -102,6 +102,13 @@ namespace Ui
             p.addCentredArc (P (0.5f, 0.5f).x, P (0.5f, 0.5f).y, s * 0.2f, s * 0.2f, 0.0f, 0.75f, 2.4f, true);
             p.addCentredArc (P (0.5f, 0.5f).x, P (0.5f, 0.5f).y, s * 0.36f, s * 0.36f, 0.0f, 0.75f, 2.4f, true);
         }
+        else if (name == "mic")     // microfono: capsula, archetto e asta
+        {
+            p.addRoundedRectangle (Rectangle<float> (P (0.36f, 0.08f), P (0.64f, 0.58f)), s * 0.14f);
+            p.startNewSubPath (P (0.22f, 0.44f));
+            p.cubicTo (P (0.22f, 0.82f), P (0.78f, 0.82f), P (0.78f, 0.44f));
+            line (0.5f, 0.72f, 0.5f, 0.92f); line (0.34f, 0.92f, 0.66f, 0.92f);
+        }
         else if (name == "plug")    // modulo plugin
         {
             p.addRectangle (Rectangle<float> (P (0.14f, 0.34f), P (0.86f, 0.86f)));
@@ -274,6 +281,121 @@ public:
         thumb = thumb.reduced (vertical ? 3.0f : 1.0f, vertical ? 1.0f : 3.0f);
         g.setColour (over || down ? Palette::fireOrange.withAlpha (0.8f) : Palette::outline.brighter (0.6f));
         g.fillRoundedRectangle (thumb, juce::jmin (thumb.getWidth(), thumb.getHeight()) * 0.5f);
+    }
+
+    //==============================================================================
+    // barra del titolo della finestra principale (disegnata da noi): logo, nome, progetto con menu, pulsanti a destra
+    struct TitleBarButton : juce::Button
+    {
+        explicit TitleBarButton (int t) : juce::Button (t == 4 ? "Chiudi" : t == 2 ? "Massimizza" : "Riduci a icona"), type (t) {}
+        int type;   // 1 = riduci, 2 = massimizza, 4 = chiudi (come DocumentWindow::TitleBarButtons)
+        void paintButton (juce::Graphics& g, bool over, bool down) override
+        {
+            auto r = getLocalBounds().toFloat().reduced (3.0f, 4.0f);
+            if (type == 4)
+            {
+                juce::ColourGradient cg (Palette::fireOrange.brighter (over ? 0.25f : 0.0f), r.getX(), r.getY(), Palette::fireRed.brighter (over ? 0.15f : 0.0f), r.getRight(), r.getBottom(), false);
+                g.setGradientFill (cg);
+                g.fillRoundedRectangle (r, 7.0f);
+                g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (down ? 0.05f : 0.28f), 0.0f, r.getY(), juce::Colours::white.withAlpha (0.0f), 0.0f, r.getCentreY(), false));
+                g.fillRoundedRectangle (r.withHeight (r.getHeight() * 0.5f), 7.0f);
+            }
+            else if (over || down)
+            {
+                g.setColour (juce::Colours::white.withAlpha (down ? 0.14f : 0.08f));
+                g.fillRoundedRectangle (r, 7.0f);
+            }
+            const auto c = r.getCentre();
+            g.setColour (juce::Colours::white.withAlpha (type == 4 || over ? 1.0f : 0.8f));
+            if (type == 1) g.fillRect (juce::Rectangle<float> (12.0f, 1.4f).withCentre (c));
+            else if (type == 2)
+            {
+                auto* tlw = dynamic_cast<juce::ResizableWindow*> (getTopLevelComponent());
+                if (tlw != nullptr && (tlw->isFullScreen() || tlw->isKioskMode()))
+                {
+                    g.drawRect (juce::Rectangle<float> (9.0f, 9.0f).withCentre (c.translated (-1.5f, 1.5f)), 1.3f);
+                    g.drawLine (c.x - 3.0f + 1.5f, c.y - 6.0f + 1.5f, c.x + 6.0f - 1.5f + 1.5f, c.y - 6.0f + 1.5f, 1.3f);
+                    g.drawLine (c.x + 4.5f + 1.5f, c.y - 6.0f + 1.5f, c.x + 4.5f + 1.5f, c.y + 3.0f - 1.5f + 1.5f, 1.3f);
+                }
+                else g.drawRect (juce::Rectangle<float> (11.0f, 11.0f).withCentre (c), 1.3f);
+            }
+            else
+            {
+                g.drawLine (c.x - 5.5f, c.y - 5.5f, c.x + 5.5f, c.y + 5.5f, 1.6f);
+                g.drawLine (c.x + 5.5f, c.y - 5.5f, c.x - 5.5f, c.y + 5.5f, 1.6f);
+            }
+        }
+    };
+    juce::Button* createDocumentWindowButton (int buttonType) override
+    {
+        auto* b = new TitleBarButton (buttonType);
+        b->setTooltip (b->getName());
+        return b;
+    }
+    void positionDocumentWindowButtons (juce::DocumentWindow&, int titleBarX, int titleBarY, int titleBarW, int titleBarH,
+                                        juce::Button* minimiseButton, juce::Button* maximiseButton, juce::Button* closeButton, bool) override
+    {
+        int x = titleBarX + titleBarW - 4;
+        for (auto* b : { closeButton, maximiseButton, minimiseButton })
+            if (b != nullptr) { x -= 46; b->setBounds (x, titleBarY, 46, titleBarH); x -= 2; }
+    }
+    void drawDocumentWindowTitleBar (juce::DocumentWindow& w, juce::Graphics& g, int width, int height,
+                                     int, int, const juce::Image* icon, bool) override
+    {
+        const auto b = juce::Rectangle<float> (0.0f, 0.0f, (float) width, (float) height);
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff15121f), 0.0f, 0.0f, juce::Colour (0xff0d0b14), 0.0f, (float) height, false));
+        g.fillRect (b);
+        g.setGradientFill (juce::ColourGradient (Palette::violet.withAlpha (0.28f), (float) width * 0.8f, 0.0f, Palette::violet.withAlpha (0.0f), (float) width * 0.45f, (float) height * 2.0f, true));
+        g.fillRect (b);
+        g.setColour (juce::Colours::white.withAlpha (0.06f));
+        g.fillRect (b.withTop ((float) height - 1.0f));
+
+        float x = 12.0f;
+        static const juce::Image titleLogo = juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+        juce::ignoreUnused (icon);
+        if (titleLogo.isValid())
+        {
+            g.setOpacity (1.0f);   // JUCE abbassa l'opacita' quando la finestra non e' attiva
+            g.drawImage (titleLogo, juce::Rectangle<float> (x, ((float) height - 22.0f) * 0.5f, 22.0f, 22.0f), juce::RectanglePlacement::centred);
+            x += 30.0f;
+        }
+        // nome finestra: "BACKQUALIZER  -  progetto *"
+        const auto full = w.getName();
+        const auto app = full.upToFirstOccurrenceOf ("  -  ", false, false);
+        const auto proj = full.fromFirstOccurrenceOf ("  -  ", false, false);
+        const juce::Font bold (juce::FontOptions (14.0f, juce::Font::bold)), reg (juce::FontOptions (14.0f));
+        g.setFont (bold);
+        g.setColour (Palette::text);
+        const float aw = juce::GlyphArrangement::getStringWidth (bold, app);
+        g.drawText (app, juce::Rectangle<float> (x, 0.0f, aw + 2.0f, (float) height), juce::Justification::centredLeft, false);
+        x += aw + 8.0f;
+        w.getProperties().remove ("bq.menuX0");
+        if (proj.isNotEmpty())
+        {
+            g.setColour (Palette::fireOrange);
+            g.fillEllipse (juce::Rectangle<float> (4.0f, 4.0f).withCentre ({ x + 2.0f, (float) height * 0.5f }));
+            x += 12.0f;
+            const float x0 = x - 4.0f;
+            g.setFont (reg);
+            g.setColour (Palette::text.withAlpha (0.92f));
+            const float pw = juce::jmin ((float) width * 0.4f, juce::GlyphArrangement::getStringWidth (reg, proj) + 2.0f);
+            g.drawText (proj, juce::Rectangle<float> (x, 0.0f, pw, (float) height), juce::Justification::centredLeft, true);
+            x += pw + 6.0f;
+            juce::Path chev;   // freccia: clic = menu del progetto
+            chev.startNewSubPath (x, (float) height * 0.5f - 2.0f);
+            chev.lineTo (x + 4.0f, (float) height * 0.5f + 2.0f);
+            chev.lineTo (x + 8.0f, (float) height * 0.5f - 2.0f);
+            g.setColour (Palette::fireOrange);
+            g.strokePath (chev, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            w.getProperties().set ("bq.menuX0", (double) x0);
+            w.getProperties().set ("bq.menuX1", (double) (x + 14.0f));
+        }
+    }
+    void drawResizableWindowBorder (juce::Graphics& g, int w, int h, const juce::BorderSize<int>&, juce::ResizableWindow& win) override
+    {
+        if (win.isFullScreen()) return;
+        g.setGradientFill (juce::ColourGradient (Palette::fireOrange.withAlpha (0.35f), 0.0f, 0.0f, Palette::violet.withAlpha (0.5f), (float) w, (float) h, false));
+        g.drawRect (0, 0, w, h, 1);
     }
 
     /** Riempimento "lucido": sfumatura verticale, riflesso in alto, bordo sottile. */

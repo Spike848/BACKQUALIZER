@@ -203,6 +203,37 @@ public:
             quit();
             return;
         }
+        if (args[0] == "--test-window" && args.size() >= 2)
+        {
+            // finestra principale vera (progetto dimostrativo, niente audio): barra del titolo, massimizza e ripristina
+            MainComponent::previewMode = true;
+            mainWindow = std::make_unique<MainWindow> (true);
+            const juce::File dir (args[1].unquoted());
+            juce::Timer::callAfterDelay (1500, [this, dir]
+            {
+                juce::String log;
+                if (auto* peer = mainWindow->getPeer()) captureWindowToPng (peer->getNativeHandle(), dir.getChildFile ("finestra.png"));
+                log << "normale: " << mainWindow->getBounds().toString() << "\n";
+                log << "pulsante massimizza: " << (mainWindow->getMaximiseButton() != nullptr ? "si" : "no") << "\n";
+                mainWindow->maximiseButtonPressed();   // come il pulsante (attivo solo con la finestra in primo piano)
+                juce::Timer::callAfterDelay (1200, [this, dir, log]() mutable
+                {
+                    const auto* d = juce::Desktop::getInstance().getDisplays().getDisplayForRect (mainWindow->getBounds());
+                    log << "massimizzata: " << mainWindow->getBounds().toString() << "  area utile schermo: " << (d != nullptr ? d->userArea.toString() : juce::String ("?"))
+                        << "  fullscreen=" << (int) mainWindow->isFullScreen() << "\n";
+                    if (auto* peer = mainWindow->getPeer()) captureWindowToPng (peer->getNativeHandle(), dir.getChildFile ("massimizzata.png"));
+                    mainWindow->maximiseButtonPressed();
+                    juce::Timer::callAfterDelay (1000, [this, dir, log]() mutable
+                    {
+                        log << "ripristinata: " << mainWindow->getBounds().toString() << "\n";
+                        dir.getChildFile ("finestra.txt").replaceWithText (log);
+                        mainWindow = nullptr;
+                        quit();
+                    });
+                });
+            });
+            return;
+        }
         if (args[0] == "--test-chain-preset" && args.size() >= 4)
         {
             chainPreset (juce::File (args[1].unquoted()), args[2].unquoted(), juce::File (args[3].unquoted()));
@@ -951,7 +982,8 @@ public:
         explicit MainWindow (bool startVisible = true)
             : DocumentWindow ("BACKQUALIZER", Palette::background, DocumentWindow::allButtons)
         {
-            setUsingNativeTitleBar (true);
+            setUsingNativeTitleBar (false);   // barra del titolo disegnata da noi (StudioLookAndFeel)
+            setTitleBarHeight (38);
             // il contenuto ha una dimensione minima di progetto: sotto quella si rimpicciolisce tutto in proporzione
             auto* mc = new MainComponent();
             auto* sc = new ScaledContent (mc, 760, 520, ScaledContent::Mode::fill);
@@ -966,6 +998,7 @@ public:
                      juce::jmax (260, juce::jmin (860, area.getHeight() - 60)));
             setResizable (true, false);
             setResizeLimits (480, 260, 10000, 10000);
+            setTitleBarButtonsRequired (DocumentWindow::allButtons, false);   // dopo setResizable: altrimenti "massimizza" resta disattivato
             centreWithSize (getWidth(), getHeight());
             if (startVisible) setVisible (true);
             applyIcon();
@@ -1005,6 +1038,18 @@ public:
             applyIcon();
             setMinimised (false);
             toFront (true);
+        }
+
+        // clic sul nome del progetto nella barra del titolo: menu del progetto
+        void mouseUp (const juce::MouseEvent& e) override
+        {
+            DocumentWindow::mouseUp (e);
+            const auto p = e.getEventRelativeTo (this).position;
+            if (e.mouseWasClicked() && p.y < (float) getTitleBarHeight() && getProperties().contains ("bq.menuX0")
+                && p.x >= (float) (double) getProperties()["bq.menuX0"] && p.x <= (float) (double) getProperties()["bq.menuX1"])
+                if (auto* sc = dynamic_cast<ScaledContent*> (getContentComponent()))
+                    if (auto* mc = dynamic_cast<MainComponent*> (sc->getContent()))
+                        mc->showProjectMenu (e.getScreenPosition());
         }
 
         std::function<void()> onHiddenToTray;
