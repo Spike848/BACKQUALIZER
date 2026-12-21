@@ -1130,9 +1130,9 @@ public:
             const float hz = freqAt ((float) i);
             const float fastT = bandDb (hz, 1.0f / 6.0f), slowT = bandDb (hz, 1.0f);
             auto& s = spec[(size_t) i];
-            s += (fastT - s) * (fastT > s ? 0.55f : 0.16f);      // sale svelto, scende morbido
+            s += (fastT - s) * (fastT > s ? 0.33f : 0.083f);     // sale svelto, scende morbido (tarato per 60 fotogrammi/s)
             auto& w = slow[(size_t) i];
-            w += (slowT - w) * (w < -105.0f ? 1.0f : 0.07f);       // media lenta (curva arancio)
+            w += (slowT - w) * (w < -105.0f ? 1.0f : 0.036f);      // media lenta (curva arancio)
         }
         repaint();
     }

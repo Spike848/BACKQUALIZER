@@ -4134,7 +4134,8 @@ void MainComponent::updateAnalysis()
     if (analysisSource == nullptr || ! trackExists (analysisSource)) analysisSource = first;
     Track* t = analysisSource;
     AudioEngine::analysisTap.uid.store (t != nullptr ? t->uid : -1, std::memory_order_relaxed);
-    if (! spectrum.isVisible() || (++analysisTick & 1) != 0) return;   // 30 aggiornamenti al secondo bastano all'occhio
+    if (! spectrum.isVisible()) return;   // 60 aggiornamenti al secondo: animazione fluida come i plug-in
+    ++analysisTick;
     spectrum.sourceName = t != nullptr ? t->name : String ("nessuna traccia");
     std::array<float, SpectrumView::fftSize> buf;
     double sr = engine.getSampleRate();

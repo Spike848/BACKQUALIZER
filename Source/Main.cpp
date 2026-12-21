@@ -600,7 +600,24 @@ public:
         std::unique_ptr<juce::AudioPluginInstance> p;
         const double sr = juce::SystemStats::getEnvironmentVariable ("BQ_SR", "48000").getDoubleValue();
         const int bs = juce::SystemStats::getEnvironmentVariable ("BQ_BLOCK", "512").getIntValue();
-        if (spec.startsWith ("interno:"))
+        juce::MemoryBlock sessionState;
+        if (spec.startsWith ("sessione:"))
+        {
+            // plugin preso da una sessione salvata (BQ_SESSION, sola lettura): descrizione e stato esatti, anche nelle shell Waves
+            auto root = juce::XmlDocument::parse (juce::File (juce::SystemStats::getEnvironmentVariable ("BQ_SESSION", "")));
+            if (root != nullptr)
+                for (auto* t : root->getChildWithTagNameIterator ("TRACK"))
+                    for (auto* sl : t->getChildWithTagNameIterator ("SLOT"))
+                        if (auto* d = sl->getChildByName ("PLUGIN"); d != nullptr && d->getStringAttribute ("name") == spec.substring (9) && p == nullptr)
+                        {
+                            juce::PluginDescription desc;
+                            juce::String err;
+                            if (desc.loadFromXml (*d)) p = fm.createPluginInstance (desc, sr, bs, err);
+                            sessionState.fromBase64Encoding (sl->getStringAttribute ("state"));
+                        }
+            if (p != nullptr && sessionState.getSize() > 0) p->setStateInformation (sessionState.getData(), (int) sessionState.getSize());
+        }
+        else if (spec.startsWith ("interno:"))
         {
             for (auto& inf : AuditionFx::infos())
                 if (juce::String (inf.guid) == spec.substring (8)) p = AuditionFx::create (AuditionFx::describe (inf));
@@ -636,6 +653,13 @@ public:
             for (auto* q : params)
                 if (auto* rq = dynamic_cast<juce::RangedAudioParameter*> (q); rq != nullptr && rq->getParameterID() == kv.upToFirstOccurrenceOf ("=", false, false))
                     rq->setValueNotifyingHost (rq->convertTo0to1 (kv.fromFirstOccurrenceOf ("=", false, false).getFloatValue()));
+        if (auto pl = juce::SystemStats::getEnvironmentVariable ("BQ_PARAMLOG", ""); pl.isNotEmpty())
+        {
+            juce::String s;
+            for (int i = 0; i < params.size(); ++i)
+                s << i << "\t" << params[i]->getName (64) << "\t" << params[i]->getValue() << "\t" << params[i]->getCurrentValueAsText() << "\n";
+            juce::File (pl).replaceWithText (s);
+        }
         if (auto lp = juce::SystemStats::getEnvironmentVariable ("BQ_PCLOG", ""); lp.isNotEmpty())
             _wfopen_s (&AuditionFx::PitchCorrector::debugLog, lp.toWideCharPointer(), L"w");
         juce::MemoryBlock data; in.loadFileAsData (data);
