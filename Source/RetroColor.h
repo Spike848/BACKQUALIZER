@@ -23,6 +23,104 @@ namespace AuditionFx
         }
         constexpr float twoPi = 6.283185307179586f;
 
+        /** [A] Mensola sugli acuti del Digitale (guadagno in continua ~1, -3,78 dB a Nyquist), coefficienti misurati a
+            48 kHz (errore -77,7 dB). A frequenze diverse poli e zeri sono riportati con la trasformazione "matched"
+            z' = z^(48000/fs) e il guadagno in continua resta quello misurato [B]. Da chiamare fuori dal thread audio. */
+        inline Biquad digitalShelf (double sr)
+        {
+            static const double b[3] = { 0.794843, 0.028277, 0.000654 }, a[3] = { 1.0, -0.183271, 0.009002 };
+            if (std::abs (sr - 48000.0) < 0.5) return { b[0], b[1], b[2], a[1], a[2] };
+            const double k = 48000.0 / sr;
+            // radici di c0 z^2 + c1 z + c2 (qui coppie coniugate), riportate a fs: 1 + o1 z^-1 + o2 z^-2
+            auto mapPair = [k] (double c0, double c1, double c2, double& o1, double& o2)
+            {
+                const std::complex<double> disc = std::sqrt (std::complex<double> (c1 * c1 - 4.0 * c0 * c2, 0.0));
+                const std::complex<double> r1 = std::pow ((-c1 + disc) / (2.0 * c0), k), r2 = std::pow ((-c1 - disc) / (2.0 * c0), k);
+                o1 = -(r1 + r2).real(); o2 = (r1 * r2).real();
+            };
+            double z1, z2, p1, p2;
+            mapPair (b[0], b[1], b[2], z1, z2);
+            mapPair (a[0], a[1], a[2], p1, p2);
+            const double dc48 = (b[0] + b[1] + b[2]) / (a[0] + a[1] + a[2]);
+            const double g = dc48 * (1.0 + p1 + p2) / (1.0 + z1 + z2);
+            return { g, g * z1, g * z2, p1, p2 };
+        }
+
+        /** [A] Due sezioni identiche di 1 ordine (bilineari) in serie a f, come un unico biquad: -6,02 dB a f. */
+        inline Biquad onePoleSquared (double sr, double f, bool high)
+        {
+            const Biquad s = Biquad::pass1 (sr, f, high);   // (b0 + b1 z^-1) / (1 + a1 z^-1)
+            return { s.b0 * s.b0, 2.0 * s.b0 * s.b1, s.b1 * s.b1, 2.0 * s.a1, s.a1 * s.a1 };
+        }
+
+        /** Riporta un kernel FIR misurato a 48 kHz alla frequenza fs: interpolazione sinc a banda limitata
+            (min (24 kHz, fs/2)) con finestra di Hann larga +-6 campioni a 48 kHz, guadagno in continua conservato.
+            pre = anticipo in campioni (il kernel ottenuto e' ritardato di pre: chi lo usa accorcia il ritardo di pre).
+            A 48 kHz copia esatta con pre = 0 [A]; altrove [B]. Da chiamare in prepareToPlay. Restituisce le prese. */
+        template <size_t N, size_t M>
+        inline int resampleKernel (const float (&k48)[N], double sr, float (&out)[M], int& pre)
+        {
+            for (auto& v : out) v = 0.0f;
+            if (std::abs (sr - 48000.0) < 0.5 || N > M)
+            {
+                pre = 0;
+                for (size_t i = 0; i < jmin (N, M); ++i) out[i] = k48[i];
+                return (int) jmin (N, M);
+            }
+            const double pi = MathConstants<double>::pi, r = sr / 48000.0, B = jmin (24000.0, 0.5 * sr), W = 6.0;
+            pre = (int) std::ceil (W * r);
+            const int len = jmin ((int) M, pre + (int) std::ceil (((double) N - 1.0 + W) * r) + 1);
+            double sumIn = 0.0, sumOut = 0.0;
+            for (size_t k = 0; k < N; ++k) sumIn += k48[k];
+            for (int m = 0; m < len; ++m)
+            {
+                double acc = 0.0;
+                for (size_t k = 0; k < N; ++k)
+                {
+                    const double u = (double) (m - pre) / r - (double) k;   // distanza in campioni a 48 kHz
+                    if (std::abs (u) >= W) continue;
+                    const double xs = 2.0 * B / 48000.0 * u;
+                    const double s = std::abs (xs) < 1.0e-9 ? 1.0 : std::sin (pi * xs) / (pi * xs);
+                    acc += (double) k48[k] * s * (0.5 + 0.5 * std::cos (pi * u / W));
+                }
+                out[m] = (float) (acc * 2.0 * B / sr);
+                sumOut += out[m];
+            }
+            if (std::abs (sumOut) > 1.0e-9)
+                for (int m = 0; m < len; ++m) out[m] = (float) (out[m] * sumIn / sumOut);
+            return len;
+        }
+
+        /** Storia corta per un FIR (scrittura doppia: lettura contigua senza modulo). */
+        struct FirHist
+        {
+            static constexpr int kMax = 128;
+            float h[2 * kMax] {};
+            int pos = 0;
+            void clear() noexcept { for (auto& v : h) v = 0.0f; pos = 0; }
+            bool finite() const noexcept { return std::isfinite (h[pos]); }
+            inline void push (float v) noexcept { pos = (pos + 1) & (kMax - 1); h[pos] = h[pos + kMax] = v; }
+            /** Inserisce v e restituisce sum k[j] * (campione di j passi fa). */
+            inline float process (float v, const float* k, int len) noexcept
+            {
+                push (v);
+                const float* p = h + pos + kMax;
+                float acc = 0.0f;
+                for (int j = 0; j < len; ++j) acc += k[j] * p[-j];
+                return acc;
+            }
+        };
+
+        /** [C] Limitatore del loop dell'eco: identita' fino a |u| = 1, poi curva morbida verso 2 (derivata continua).
+            Serve solo a tenere limitata l'auto-oscillazione oltre il 100 % di ripetizioni (sotto 0 dBFS e' trasparente). */
+        inline float loopLimit (float u) noexcept
+        {
+            const float a = std::abs (u);
+            if (a <= 1.0f) return u;
+            const float e = a - 1.0f;
+            return std::copysign (1.0f + e / (1.0f + e), u);
+        }
+
         /** Generatore pseudo-casuale deterministico (xorshift64*), seme passato per splitmix64. */
         struct Rng
         {
@@ -213,8 +311,12 @@ namespace AuditionFx
                         post[0].c = RetroDsp::lowPass1m (sr, lim (9000.0)); nPost = 1; break;
                     case 5:   // [B] passa-alto ripido ~50 Hz ("trasformatore")
                         pre[0].c = Biquad::pass2 (sr, 57.0, 0.7071, true); pre[1].c = pre[0].c; nPre = 2; break;
-                    case 6:   // [B] "head bump": +4..+6 dB sotto 200 Hz rispetto ai medi
-                        pre[0].c = Biquad::lowShelf2 (sr, 250.0, 3.8); pre[1].c = Biquad::peak (sr, 60.0, 1.0, 2.2); nPre = 2; break;
+                    case 6:   // [A] piccolo segnale (zona 25-40 Hz, misurato a 25 %): passa-alto risonante 24,4 Hz Q 1,28
+                    {         // + mensola bassa 133 Hz Q 0,62 +3,49 dB (a 1 kHz lo stesso guadagno del filtro precedente)
+                        const double al = std::sin (MathConstants<double>::twoPi * 133.0 / sr) / (2.0 * 0.62);
+                        pre[0].c = Biquad::pass2 (sr, 24.4, 1.28, true); pre[1].c = Biquad::shelfAlpha (sr, 133.0, 3.49, al, true);
+                        nPre = 2; break;
+                    }
                     default: break;
                 }
                 for (auto& f : pre) f.reset();
@@ -399,6 +501,8 @@ namespace AuditionFx
             {
                 wobRing[c].prepare ((int) (0.32 * s) + 16);   // ritardo massimo con Flux al 100%: circa 270 ms
                 echoRing[c].prepare ((int) (8.1 * s) + 64);
+                echoLoop[c].prepare ((int) (8.1 * s) + 64);
+                echoSH[c].clear(); echoOH[c].clear();
                 latRing[c].prepare (kLatency + 32);
             }
             haasRing.prepare ((int) (0.03 * s) + 16);
@@ -431,14 +535,27 @@ namespace AuditionFx
             distCore.prepare (s);
             echoDist.type = 6;
             echoDist.prepare (s);
+            echoDistZ.type = 6;
+            echoDistZ.prepare (s);
+            {
+                // [A] kernel dell'eco misurati a 48 kHz: uscita (prese a T-1 .. T+11, errore -196 dB) e singolo passaggio
+                // nel ricircolo (prese a T-1 .. T+10, errore -151 dB, quasi passa-tutto, guadagno in continua ~1)
+                static const float ek[13] = { 0.0004f, 0.03277f, -0.34253f, 0.76298f, 0.38156f, 0.1216f, 0.03328f, 0.00843f,
+                                              0.00204f, 0.00048f, 0.00011f, 0.00004f, 0.00001f };
+                static const float lk[12] = { 0.00025f / 0.6f, 0.02102f / 0.6f, -0.22131f / 0.6f, 0.50462f / 0.6f, 0.20951f / 0.6f,
+                                              0.06338f / 0.6f, 0.01692f / 0.6f, 0.00423f / 0.6f, 0.00101f / 0.6f, 0.00024f / 0.6f,
+                                              0.00005f / 0.6f, 0.00001f / 0.6f };
+                echoEKn = RetroDsp::resampleKernel (ek, s, echoEK, echoEKpre);
+                echoLKn = RetroDsp::resampleKernel (lk, s, echoLK, echoLKpre);
+            }
             for (auto* f : { &hissLp, &lowLp, &lowHp, &ntA, &ntB, &nLo, &nHi, &dLo, &dHi, &digHp1, &digHp2, &smOne, &smA, &smB,
-                             &digAA, &sLo, &sHi, &eLo, &eHi, &eqLo, &eqHi0, &eqHi1, &toneA, &toneB })
+                             &digShelf, &sLo, &sHi, &eLo, &eHi, &eLoZ, &eHiZ, &eqLo, &eqHi0, &eqHi1, &toneA, &toneB })
                 f->reset();
             hissLp.c = RetroDsp::lowPass1m (s, jmin (12000.0, 0.45 * s));   // [B] fruscio: bianco con passa-basso dolce
             lowLp.c  = RetroDsp::lowPass1m (s, 300.0);                      // [B] componente grave del fruscio
             lowHp.c  = Biquad::pass1 (s, 25.0, true);
-            digHp1.c = Biquad::pass1 (s, 20.0, true); digHp2.c = digHp1.c;   // [A] 2 poli a ~20 Hz all'ingresso del Digitale
-            digAA.c  = RetroDsp::lowPass1m (s, jmin (16000.0, 0.45 * s));   // [B] filtro anti-alias dolce sempre presente
+            digHp1.c = Biquad::pass1 (s, 20.0, true); digHp2.c = digHp1.c;   // [A] 2 poli bilineari a 20,0 Hz (verificati: -6,02 dB a 20 Hz)
+            digShelf.c = RetroDsp::digitalShelf (s);                         // [A] mensola sugli acuti misurata (sostituisce l'anti-alias)
             // valori in cache: forzano il ricalcolo dei filtri al primo blocco
             cNoiseTone = cSmFc = cDecay = cEqT = 1.0e9f; cEqMode = cLoMode = cHiMode = -1;
             cNoiseLo = cNoiseHi = cDistLo = cDistHi = cSpaceLo = cSpaceHi = cEchoLo = cEchoHi = cEqLo = cEqHi = -1.0f;
@@ -456,13 +573,15 @@ namespace AuditionFx
             held[0] = held[1] = 0.0f;
             gDrop[0] = gDrop[1] = 1.0f; dropLeft[0] = dropLeft[1] = 0; dropNext[0] = dropNext[1] = 0; dropWasOn = false;
             prevWobD = 0.0f;
+            lossFadeLen = jmax (1, (int) std::round (640.0 * s / 48000.0));   // [A] 640 campioni a 48 kHz
+            lossFadeInv = 1.0f / (float) lossFadeLen; lossFadeN = 0;
 
             updateBlock();
-            for (auto* sm : { &inG, &outG, &noiseLevel, &wobMix, &distMixS, &digMixS, &digGain, &spaceDry, &spaceWet, &echoDry, &echoWet })
+            for (auto* sm : { &inG, &outG, &noiseLevel, &wobMix, &distMixS, &digMixS, &digGain, &digXfS, &spaceDry, &spaceWet, &echoDry, &echoWet })
                 sm->jump();
             Dw = DwT; Df = DfT; dStd = dStdT;
             echoD = echoDT;
-            distCore.reset(); echoDist.reset();
+            distCore.reset(); echoDist.reset(); echoDistZ.reset();
             setLatencySamples (kLatency);
             prepared = true;
         }
@@ -526,7 +645,7 @@ namespace AuditionFx
                     if (spaceOn) { a[0] = x[0]; a[1] = x[1]; doSpace (x); acc (4, a, x); }
                     if (lossOn) { a[0] = x[0]; a[1] = x[1]; doLoss (x); acc (5, a, x); }
                     if (echoOn) { a[0] = x[0]; a[1] = x[1]; doEcho (x); acc (6, a, x); }
-                    else { echoRing[0].push (x[0]); echoRing[1].push (x[1]); haasRing.push (0.0f); }
+                    else echoIdle (x);
 
                     // ---- EQ master (il compressore ascolta il segnale prima dell'EQ, come nell'originale [A])
                     const float preP2 = 0.5f * (x[0] * x[0] + x[1] * x[1]);
@@ -687,8 +806,8 @@ namespace AuditionFx
         bool digOn = false, rateOn = false, qOn = false, driveOn = false;
         double shPh = 0.0, shInc = 1.0;
         float held[2] {}, qS = 0.0f, sputT = 0.0f, driveG = 1.0f, smoothV = 0.0f, cSmFc = 1.0e9f;
-        StereoBiquad digHp1, digHp2, smOne, smA, smB, digAA;
-        RetroDsp::Smooth digMixS, digGain;
+        StereoBiquad digHp1, digHp2, smOne, smA, smB, digShelf;
+        RetroDsp::Smooth digMixS, digGain, digXfS;   // digXfS: dissolvenza dry -> elaborato [A]
 
         // ---- spazio
         bool spaceOn = false, sLoOn = false, sHiOn = false;
@@ -708,16 +827,21 @@ namespace AuditionFx
         float gDrop[2] { 1.0f, 1.0f }, dropDepth[2] { 1.0f, 1.0f };
         int dropLeft[2] {}, dropNext[2] {};
         bool dropWasOn = false;
+        int lossFadeN = 0, lossFadeLen = 640; float lossFadeInv = 1.0f / 640.0f;   // dissolvenza d'avvio [A]
 
         // ---- eco
         bool echoOn = false, eLoOn = false, eHiOn = false, echoDistOn = false;
-        Ring echoRing[2], haasRing;
-        RetroDsp::DistortCore echoDist;
+        Ring echoRing[2], echoLoop[2], haasRing;   // echoRing: ingresso (dopo il ping-pong); echoLoop: ricircolo gia' filtrato da LK
+        RetroDsp::DistortCore echoDist, echoDistZ;   // primo passaggio / ricircolo
         RetroDsp::Rng echoRng; RetroDsp::SmoothRand echoRand;
-        StereoBiquad eLo, eHi;
+        StereoBiquad eLo, eHi, eLoZ, eHiZ;           // filtri Lo/Hi: primo passaggio / ricircolo (stessi coefficienti)
         RetroDsp::Smooth echoDry, echoWet;
+        RetroDsp::FirHist echoSH[2], echoOH[2];      // storie per i kernel LK (ricircolo) ed EK (uscita)
+        float echoEK[RetroDsp::FirHist::kMax] {}, echoLK[RetroDsp::FirHist::kMax] {};
+        int echoEKn = 0, echoLKn = 0, echoEKpre = 0, echoLKpre = 0;
         double echoD = 0.0, echoDT = 0.0;
-        float echoFb = 0.0f, ppIn = 0.0f, ppX = 0.0f, haasD = 0.0f, echoMS = 1.0f, echoDuckV = 0.0f, echoFluxV = 0.0f;
+        float echoFb = 0.0f, echoCr = 1.0f, ppPos = 0.0f, ppNeg = 0.0f, haasD = 0.0f, echoMS = 1.0f, echoDuckV = 0.0f, echoFluxV = 0.0f;
+        bool ppCross = false;
         float cEchoLo = -1.0f, cEchoHi = -1.0f;
 
         //==========================================================================================================
@@ -728,6 +852,17 @@ namespace AuditionFx
             if (hz == cache) return;
             cache = hz;
             f.c = Biquad::pass2 (sampleRate, jmin ((double) hz, 0.45 * sampleRate), q, high);
+        }
+
+        /** [A] Filtro Lo/Hi dell'eco: due sezioni identiche di 1 ordine a fc (-6,02 dB a fc), escluso agli estremi
+            (20 Hz / 20 kHz). Stessi coefficienti per il primo passaggio (f) e per il ricircolo (fz). */
+        void setCutEcho (StereoBiquad& f, StereoBiquad& fz, float hz, bool high, float& cache, bool& on)
+        {
+            on = high ? hz > 20.5f : hz < 19900.0f;
+            if (hz == cache) return;
+            cache = hz;
+            f.c = RetroDsp::onePoleSquared (sampleRate, jmin ((double) hz, 0.45 * sampleRate), high);
+            fz.c = f.c;
         }
 
         /** Legge i parametri (una volta per blocco), applica Magnitude e aggiorna i filtri che sono cambiati. */
@@ -818,9 +953,15 @@ namespace AuditionFx
             {
                 const float v = digitalRateBits->get() * 0.01f;
                 const float rateA = aDig * jmin (1.0f, 2.0f * (1.0f - v)), bitsA = aDig * jmin (1.0f, 2.0f * v);
-                // [A] frequenza effettiva del sample&hold: Fs' ~ 29270 * exp(-3,05 * amt)
-                const float fsr = jmin ((float) sr, 29270.0f * std::exp (-3.05f * rateA));
-                rateOn = rateA > 0.0f && fsr < (float) sr * 0.999f;
+                // [A] sotto rateA = 0,0985 il modulo e' lineare (nessuna riduzione di frequenza); oltre, Fs' misurata dalle
+                // immagini di alias di un tono a 1 kHz (Hz assoluti, interpolata in log). Algoritmo del sample&hold invariato [B].
+                static const float fa[13] = { 0.0985f, 0.10f, 0.12f, 0.15f, 0.25f, 0.30f, 0.40f, 0.50f, 0.60f, 0.70f, 0.80f, 0.90f, 1.00f };
+                static const float fv[13] = { 48000.0f, 47074.25f, 39194.13f, 31221.75f, 16272.67f, 12997.13f, 8881.38f, 6400.33f,
+                                              4741.13f, 3553.5f, 2661.88f, 1967.25f, 1411.33f };
+                float lfv[13];
+                for (int k = 0; k < 13; ++k) lfv[k] = std::log (fv[k]);
+                const float fsr = jmin ((float) sr, std::exp (RetroDsp::table (fa, lfv, rateA)));
+                rateOn = rateA > 0.0985f && fsr < (float) sr * 0.999f;
                 shInc = (double) fsr / sr;
                 // [B] bit effettivi (quantizzatore senza livello zero), sotto il 30 % trascurabile
                 static const float bx[8] = { 0.0f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.75f, 1.0f };
@@ -840,10 +981,23 @@ namespace AuditionFx
                     smOne.c = RetroDsp::lowPass1m (sr, fc);
                     smA.c = Biquad::pass2 (sr, fc, 0.5412, false); smB.c = Biquad::pass2 (sr, fc, 1.3066, false);
                 }
-                // [B] guadagno del modulo: -1 dB di base + perdita della riduzione di frequenza e dei bit
-                static const float rx[4] = { 0.0f, 0.02f, 0.5f, 1.0f }, ry[4] = { 0.0f, -0.4f, -2.3f, -5.7f };
-                static const float qx[5] = { 0.0f, 0.1f, 0.5f, 0.75f, 1.0f }, qy[5] = { 0.0f, -0.7f, -3.7f, -9.8f, -19.2f };
-                digGain.target = Decibels::decibelsToGain (-1.0f + RetroDsp::table (rx, ry, rateA) + RetroDsp::table (qx, qy, bitsA));
+                // [A] guadagno G(a) misurato fino al 30 % (a = quantita' del modulo, indipendente dalla ripartizione Frequenza/Bit)
+                static const float gx[5] = { 0.0f, 0.06f, 0.09f, 0.15f, 0.30f }, gy[5] = { 0.89125f, 0.87242f, 0.86252f, 0.84155f, 0.79636f };
+                float G = RetroDsp::table (gx, gy, aDig);
+                if (aDig > 0.30f)
+                {
+                    // [C] oltre il 30 % (non misurato): G(0,3) seguito dall'andamento relativo della vecchia legge in dB [B]
+                    static const float rx[4] = { 0.0f, 0.02f, 0.5f, 1.0f }, ry[4] = { 0.0f, -0.4f, -2.3f, -5.7f };
+                    static const float qx[5] = { 0.0f, 0.1f, 0.5f, 0.75f, 1.0f }, qy[5] = { 0.0f, -0.7f, -3.7f, -9.8f, -19.2f };
+                    auto oldDb = [] (float ra, float ba) { return RetroDsp::table (rx, ry, ra) + RetroDsp::table (qx, qy, ba); };
+                    const float rf = jmin (1.0f, 2.0f * (1.0f - v)), bf = jmin (1.0f, 2.0f * v);
+                    G *= Decibels::decibelsToGain (oldDb (rateA, bitsA) - oldDb (0.30f * rf, 0.30f * bf));
+                }
+                digGain.target = G;
+                // [A] dissolvenza dry -> elaborato alle quantita' basse: y = (1 - w) x + w G P(x), w = 1 - (1 - w_r)(1 - w_b),
+                // w_r = 1 - exp(-rateA / 0,0019), w_b = (bitsA - 0,0058) / 0,0339 limitato a [0, 1]
+                const float wr = 1.0f - std::exp (-rateA / 0.0019f), wb = jlimit (0.0f, 1.0f, (bitsA - 0.0058f) / 0.0339f);
+                digXfS.target = 1.0f - (1.0f - wr) * (1.0f - wb);
                 digMixS.target = digitalMix->get() * 0.01f;
             }
 
@@ -868,12 +1022,11 @@ namespace AuditionFx
             {
                 const float v = lossWearFlutter->get() * 0.01f;
                 const float wa = aLoss * jmin (1.0f, 2.0f * (1.0f - v)), fa = aLoss * jmin (1.0f, 2.0f * v);
-                // [B] usura: solo attenuazione lenta casuale, minimo -1,4 / -5,9 / -30 dB a 15 / 50 / 100 %
-                static const float wx[4] = { 0.0f, 0.15f, 0.5f, 1.0f }, wy[4] = { 0.0f, 1.4f, 5.9f, 30.0f };
-                wearD = RetroDsp::table (wx, wy, wa);
-                // [A] flutter: g = m + D cos(2 pi f t), D = 0,673 amt^1,2
-                flutD = fa > 0.0f ? 0.673f * std::pow (fa, 1.2f) : 0.0f;
-                flutM = 1.0f - (fa > 0.0f ? 0.285f * std::pow (fa, 1.6f) : 0.0f);
+                // [A] usura lineare nel guadagno: g = 1 - 0,98 wa r(t), r in [0, 1] (stesso istante: -1,38 dB a 15 %, -5,84 a 50 %)
+                wearD = 0.98f * wa;
+                // [A] flutter: g = m + D cos(2 pi f t), D = 0,4899 fa + 0,1986 fa^2, m = 1 - 0,0857 fa - 0,1983 fa^2
+                flutD = 0.4899f * fa + 0.1986f * fa * fa;
+                flutM = 1.0f - 0.0857f * fa - 0.1983f * fa * fa;
                 lflInc = lossFlutterRate->get() / sr;
                 lossFluxV = lossFlux->get() * 0.01f;
                 lossStereoOn = lossStereo->get();
@@ -896,28 +1049,35 @@ namespace AuditionFx
                     ms = beats[jlimit (0, 12, sync - 1)] * 60000.0 / bpm;
                 }
                 echoDT = jlimit (1.0, (double) echoRing[0].size() - 16.0, ms * 0.001 * sr);
-                echoFb = echoFeedback->get() * 0.01f;   // [A] lineare fino al 120 %
-                // [B] ping-pong: negativo = prima eco sullo stesso canale poi alternanza, positivo = prima eco sull'altro
-                const float p = echoPingPong->get() * 0.01f;
-                ppX = jmin (1.0f, std::abs (p) * 4.0f);
-                ppIn = p > 0.0f ? jmin (1.0f, p * 4.0f) : 0.0f;
-                // [A] larghezza: 0 % mono, > 100 % aggiunge un ritardo Haas al canale destro (200 % -> +20 ms)
+                echoFb = echoFeedback->get() * 0.01f;   // [A] fb = 1,2 v: lineare fino al 120 % (eco 3 / eco 2 = fb)
+                // [A] la seconda eco ha un guadagno in piu' (fb + c) / fb, senza dipendenza dalla frequenza: applicato al ricircolo
+                static const float cfx[6] = { 0.0f, 0.06f, 0.12f, 0.204f, 0.36f, 1.2f }, cfy[6] = { 0.0f, 0.0103f, 0.035f, 0.0695f, 0.1189f, 0.1189f };
+                echoCr = echoFb > 1.0e-6f ? 1.0f + RetroDsp::table (cfx, cfy, echoFb) / echoFb : 1.0f;
+                // [A] ping-pong p = -1..1: ingresso L' = (1-p+) L + p- R, R' = (1-p-) R + p+ L; ricircolo
+                // completamente incrociato L <-> R per qualunque p diverso da 0 (verificato a +-10, -20, -38, +-100 %)
+                const float p = jlimit (-1.0f, 1.0f, echoPingPong->get() * 0.01f);
+                ppPos = jmax (0.0f, p); ppNeg = jmax (0.0f, -p);
+                ppCross = std::abs (p) > 1.0e-6f;
+                // [A] larghezza: < 100 % M/S con S * w; > 100 % ritarda il canale SINISTRO del wet di (w - 1) * 20 ms
                 const float w = echoWidth->get() * 0.01f;
                 haasD = w > 1.0f ? (w - 1.0f) * 0.02f * (float) sr : 0.0f;
                 echoMS = jmin (1.0f, w);
                 echoDuckV = echoDuck->get() * 0.01f;
-                echoFluxV = 0.015f * echoFlux->get() * 0.01f;   // [C] deriva del tempo +-1,5 % a Flux 100 %
+                // [B] deriva casuale del tempo (Flux): deviazione standard ~2,1 % del tempo a Flux 10 % (260 campioni su
+                // 250 ms, picchi circa +-600), lineare nel Flux; misurata solo a T = 250 ms
+                echoFluxV = 0.208f * echoFlux->get() * 0.01f;
                 const float ed = echoDistort->get() * 0.01f;
                 echoDistOn = ed > 0.0f;
                 echoDist.setAmount (ed, 0.29f);
-                setCut (eLo, echoLo->get(), true, 0.55, cEchoLo, eLoOn);    // [B] 2 ordine, Q ~0,55, dentro il loop
-                setCut (eHi, echoHi->get(), false, 0.55, cEchoHi, eHiOn);
-                // [B] legge dry/wet misurata (dB)
-                static const float ex[11] = { 0.0f, 0.05f, 0.1f, 0.15f, 0.25f, 0.4f, 0.5f, 0.6f, 0.75f, 0.9f, 1.0f };
-                static const float edy[11] = { 0.0f, -0.4f, -0.6f, -0.8f, -1.3f, -2.3f, -3.3f, -4.7f, -8.9f, -22.8f, -120.0f };
-                static const float ewy[11] = { -120.0f, -38.6f, -21.8f, -14.5f, -7.9f, -3.7f, -2.3f, -1.3f, -0.3f, 0.4f, 0.8f };
-                echoDry.target = aEcho >= 1.0f ? 0.0f : Decibels::decibelsToGain (RetroDsp::table (ex, edy, aEcho), -110.0f);
-                echoWet.target = aEcho <= 0.0f ? 0.0f : Decibels::decibelsToGain (RetroDsp::table (ex, ewy, aEcho), -110.0f);
+                echoDistZ.setAmount (ed, 0.29f);
+                setCutEcho (eLo, eLoZ, echoLo->get(), true, cEchoLo, eLoOn);
+                setCutEcho (eHi, eHiZ, echoHi->get(), false, cEchoHi, eHiOn);
+                // [A] legge wet misurata (somme delle risposte all'impulso); il dry e' la stessa legge specchiata: D(a) = W(1 - a)
+                static const float ex[15] = { 0.0f, 0.02f, 0.05f, 0.10f, 0.15f, 0.20f, 0.30f, 0.40f, 0.50f, 0.60f, 0.70f, 0.80f, 0.90f, 0.95f, 1.0f };
+                static const float ew[15] = { 0.0f, 0.000457f, 0.010823f, 0.074989f, 0.173298f, 0.2766f, 0.458437f, 0.599452f,
+                                              0.707906f, 0.792737f, 0.860493f, 0.915687f, 0.961408f, 0.9815f, 1.0f };
+                echoDry.target = RetroDsp::table (ex, ew, 1.0f - aEcho);
+                echoWet.target = RetroDsp::table (ex, ew, aEcho);
             }
 
             // ------------------------------------------------------------------ EQ master e compressore
@@ -1065,13 +1225,15 @@ namespace AuditionFx
             }
         }
 
-        /** [A/B] HP 20 Hz -> Drive -> sample&hold (accumulatore di fase) -> zona morta (Sputter) -> quantizzatore
-            senza zero -> Smooth (passa-basso a Fs'/2) -> anti-alias dolce -> guadagno. */
+        /** [A/B] HP 20 Hz (2 poli) -> Drive -> sample&hold (accumulatore di fase, solo oltre rateA 0,0985) -> zona morta
+            (Sputter) -> quantizzatore senza zero -> Smooth (passa-basso a Fs'/2) -> mensola acuti misurata -> guadagno G(a)
+            -> dissolvenza dal dry (w) [A] -> Mix. */
         inline void doDigital (float (&x)[2]) noexcept
         {
             bool take = true;
             if (rateOn) { shPh += shInc; take = shPh >= 1.0; if (take) shPh -= 1.0; }
             const float mx = digMixS.next (kG), gain = digGain.next (kG);
+            const float wx = mx * digXfS.next (kG);   // [A] dissolvenza dry -> elaborato (per il Mix)
             for (int c = 0; c < 2; ++c)
             {
                 float v = digHp2.process (digHp1.process (x[c], c), c);
@@ -1089,8 +1251,8 @@ namespace AuditionFx
                     const float four = smB.process (smA.process (v, c), c);
                     v = one + smoothV * (four - one);
                 }
-                v = digAA.process (v, c) * gain;
-                x[c] += mx * (v - x[c]);
+                v = digShelf.process (v, c) * gain;
+                x[c] += wx * (v - x[c]);
             }
         }
 
@@ -1150,15 +1312,15 @@ namespace AuditionFx
                     if (lossStereoOn) v = 0.9f * sh + 0.3f * wearRandC[c].next (lossRng, inc);
                     if (lossFluxV > 0.0f) v += lossFluxV * 1.5f * wearFastC[c].next (lossRng, 1.2 / sampleRate);
                     const float u = jlimit (0.0f, 1.0f, 0.5f + 0.55f * v);
-                    gw[c] = (float) fromDb (-wearD * u * u * u);
+                    gw[c] = 1.0f - wearD * u * u * u;   // [A] lineare nel guadagno
                 }
             }
             float fl = 1.0f;
-            if (flutD > 0.0f)
-            {
-                lflPh += lflInc; if (lflPh >= 1.0) lflPh -= 1.0;
-                fl = flutM + flutD * std::cos ((float) (lflPh * MathConstants<double>::twoPi));   // sempre mono
-            }
+            if (flutD > 0.0f)   // [A] fase 0 al primo campione dopo il reset, sempre mono
+                fl = flutM + flutD * std::cos ((float) (lflPh * MathConstants<double>::twoPi));
+            lflPh += lflInc; if (lflPh >= 1.0) lflPh -= 1.0;
+            // [A] avvio: l'uscita del modulo sale linearmente da 0 a 1 in 640 campioni (a 48 kHz) dopo il reset
+            if (lossFadeN < lossFadeLen) { fl *= jmin (1.0f, ((float) lossFadeN + 1.5f) * lossFadeInv); ++lossFadeN; }
             const bool dropOn = dropLambda > 0.0f;
             if (dropOn && ! dropWasOn) { dropNext[0] = nextDropInterval(); dropNext[1] = nextDropInterval(); dropLeft[0] = dropLeft[1] = 0; }
             dropWasOn = dropOn;
@@ -1183,34 +1345,45 @@ namespace AuditionFx
             }
         }
 
-        /** Eco: ritardo con filtri e saturazione nel loop, ping-pong, larghezza (Haas oltre il 100 %), duck. */
+        /** [A a 48 kHz] Eco, come misurato: r1 = Filtri(in[n - T]) (primo passaggio); ricircolo z = Filtri(fb * LK * (r1 + z)
+            ritardato), incrociato L/R se ping-pong diverso da 0; uscita = EK * (r1 + (1 + c/fb) z). Tutto e' calcolato con un
+            campione di anticipo (letture a T-1 e T-2) cosi' le prese a T-1 dei kernel restano causali; a frequenze diverse da
+            48 kHz i kernel ricampionati hanno un anticipo (echoEKpre / echoLKpre) tolto dalle letture.
+            Poi larghezza (ritardo sul canale sinistro oltre il 100 %), duck [C] e legge wet/dry. */
         inline void doEcho (float (&x)[2]) noexcept
         {
             echoD += (echoDT - echoD) * kEchoT;
             double d = echoD;
             if (echoFluxV > 0.0f)
-                d *= 1.0 + (double) (echoFluxV * jlimit (-2.0f, 2.0f, echoRand.next (echoRng, 0.5 / sampleRate) * RetroDsp::SmoothRand::invStd));
-            if (echoDistOn) echoDist.tick (1.0f);
-            float f[2];
+                d *= 1.0 + (double) (echoFluxV * jlimit (-2.5f, 2.5f, echoRand.next (echoRng, 0.5 / sampleRate) * RetroDsp::SmoothRand::invStd));
+            if (echoDistOn) { echoDist.tick (1.0f); echoDistZ.tick (1.0f); }
+            // [A] ingresso del ping-pong
+            echoRing[0].push ((1.0f - ppPos) * x[0] + ppNeg * x[1]);
+            echoRing[1].push ((1.0f - ppNeg) * x[1] + ppPos * x[0]);
+            const double dIn = jmax (1.0, d - 1.0 - (double) echoEKpre);     // in[n - (T - 1)]
+            const double dLoop = jmax (1.0, d - 2.0 - (double) echoLKpre);   // ricircolo: l'ultimo scritto e' del campione prima
+            const float q[2] = { echoLoop[0].read (dLoop), echoLoop[1].read (dLoop) };
+            float o[2];
             for (int c = 0; c < 2; ++c)
             {
-                float v = echoRing[c].read (d);
-                if (echoDistOn) v = echoDist.process (v, c);
-                if (eLoOn) v = eLo.process (v, c);
-                if (eHiOn) v = eHi.process (v, c);
-                f[c] = v;
+                // primo passaggio
+                float r1 = echoRing[c].read (dIn);
+                if (echoDistOn) r1 = echoDist.process (r1, c);   // [C] distorsione nelle ripetizioni (non misurata)
+                if (eLoOn) r1 = eLo.process (r1, c);
+                if (eHiOn) r1 = eHi.process (r1, c);
+                // ricircolo [A]: completamente incrociato se ping-pong diverso da 0
+                float z = ppCross ? q[1 - c] : q[c];
+                if (echoDistOn) z = echoDistZ.process (z, c);
+                z *= echoFb;
+                if (eLoOn) z = eLoZ.process (z, c);
+                if (eHiOn) z = eHiZ.process (z, c);
+                z = RetroDsp::loopLimit (z);   // [C] solo oltre 0 dBFS (auto-oscillazione sopra il 100 %)
+                echoLoop[c].push (echoSH[c].process (r1 + z, echoLK, echoLKn));
+                o[c] = echoOH[c].process (r1 + echoCr * z, echoEK, echoEKn);
             }
-            for (int c = 0; c < 2; ++c)
-            {
-                const int o = 1 - c;
-                const float in = x[c] + ppIn * (x[o] - x[c]);
-                const float fb = echoFb * (f[c] + ppX * (f[o] - f[c]));
-                // [A] oltre il 100 % auto-oscilla ma resta limitato: saturazione morbida nel loop
-                echoRing[c].push (2.0f * RetroDsp::softSat (0.5f * (in + fb)));
-            }
-            float wl = f[0], wr = f[1];
-            haasRing.push (wr);
-            if (haasD > 0.5f) wr = haasRing.read ((double) haasD);
+            float wl = o[0], wr = o[1];
+            haasRing.push (wl);
+            if (haasD > 0.5f) wl = haasRing.read ((double) haasD);   // [A] oltre il 100 % ritardato il canale sinistro
             if (echoMS < 1.0f)
             {
                 const float m = 0.5f * (wl + wr), s = 0.5f * (wl - wr) * echoMS;
@@ -1224,11 +1397,23 @@ namespace AuditionFx
             x[1] = x[1] * dry + g * wr;
         }
 
+        /** Eco spenta: l'ingresso continua a riempire la linea (riaccendendo si sentono gli ultimi secondi), ricircolo vuoto. */
+        inline void echoIdle (const float (&x)[2]) noexcept
+        {
+            for (int c = 0; c < 2; ++c)
+            {
+                echoRing[c].push (x[c]);
+                echoLoop[c].push (0.0f);
+                echoSH[c].push (0.0f); echoOH[c].push (0.0f);
+            }
+            haasRing.push (0.0f);
+        }
+
         /** Protezione (una volta per blocco): stati non finiti azzerati. */
         void sanitize()
         {
             for (auto* f : { &hissLp, &lowLp, &lowHp, &ntA, &ntB, &nLo, &nHi, &dLo, &dHi, &digHp1, &digHp2, &smOne, &smA, &smB,
-                             &digAA, &sLo, &sHi, &eLo, &eHi, &eqLo, &eqHi0, &eqHi1, &toneA, &toneB })
+                             &digShelf, &sLo, &sHi, &eLo, &eHi, &eLoZ, &eHiZ, &eqLo, &eqHi0, &eqHi1, &toneA, &toneB })
                 f->sanitize();
             for (auto& f : distCore.pre) f.sanitize();
             for (auto& f : distCore.post) f.sanitize();
@@ -1236,12 +1421,19 @@ namespace AuditionFx
             for (auto& f : echoDist.pre) f.sanitize();
             for (auto& f : echoDist.post) f.sanitize();
             echoDist.dc.sanitize();
+            for (auto& f : echoDistZ.pre) f.sanitize();
+            for (auto& f : echoDistZ.post) f.sanitize();
+            echoDistZ.dc.sanitize();
             if (! std::isfinite (cg) || ! std::isfinite (cEnv)) { cg = 0.0f; cEnv = 0.0f; }
             bool bad = false;
             for (auto& v : fdnDamp) if (! std::isfinite (v)) bad = true;
             if (bad) { for (auto& v : fdnDamp) v = 0.0f; for (auto& r : fdn) r.clear(); }
             for (int c = 0; c < 2; ++c)
-                if (! std::isfinite (echoRing[c].at (0))) { echoRing[0].clear(); echoRing[1].clear(); break; }
+                if (! std::isfinite (echoRing[c].at (0)) || ! std::isfinite (echoLoop[c].at (0)) || ! echoSH[c].finite() || ! echoOH[c].finite())
+                {
+                    for (int k = 0; k < 2; ++k) { echoRing[k].clear(); echoLoop[k].clear(); echoSH[k].clear(); echoOH[k].clear(); }
+                    break;
+                }
             if (! std::isfinite (held[0]) || ! std::isfinite (held[1])) held[0] = held[1] = 0.0f;
             if (! std::isfinite (envF) || ! std::isfinite (envD) || ! std::isfinite (envE)) envF = envD = envE = 0.0f;
             for (auto& ap : diff) if (! std::isfinite (ap.r.at (0))) { for (auto& a2 : diff) a2.r.clear(); break; }
