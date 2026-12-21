@@ -33,6 +33,8 @@ namespace AuditionFx
             mix       = addFloat ("mix", "Dry/Wet", 0.0f, 100.0f, 50.0f, "%", 0);
             outGain   = addFloat ("output", "Uscita", -24.0f, 12.0f, 0.0f, "dB", 1);
             tuneVoice = addFloat ("tune", "Intona la voce", 0.0f, 100.0f, 0.0f, "%", 0);
+            lowCut    = addFloat ("lowcut", "Taglio bassi", 20.0f, 500.0f, 20.0f, "Hz", 0, 120.0f);
+            presence  = addFloat ("presence", "Presenza", -12.0f, 12.0f, 0.0f, "dB", 1);
             // autotune interno per la voce secca (stessa tonalita' del vocoder, correzione a scatto)
             for (auto& inf : infos()) if (inf.kind == Kind::pitchCorrector) tuner = std::make_unique<PitchCorrector> (inf);
             latency.watch (tuneVoice);
@@ -46,7 +48,7 @@ namespace AuditionFx
         static StringArray harmonyNames()
         {
             return { "Unisono", "Ottava sotto", "Power (quinta + ottava sotto)", "Terza sopra", "Triade",
-                     "Accordo pieno (settima)", "Coro (triade aperta)" };
+                     "Accordo pieno (settima)", "Coro (triade aperta)", "Ampio (Stan SB)" };
         }
         /** Note della scala (indici di scaleNames, bit 0 = tonica), dalle maschere di PitchCorrector. */
         static int relMask (int s)
@@ -90,12 +92,12 @@ namespace AuditionFx
         std::atomic<int> activeBands { 28 };
 
         // ------------------------------------------------------------------ preset
-        int getNumPrograms() override { return 2; }
+        int getNumPrograms() override { return 3; }
         int getCurrentProgram() override { return program; }
-        const String getProgramName (int i) override { return i == 1 ? "Headlights" : "Predefinito"; }
+        const String getProgramName (int i) override { return i == 1 ? "Headlights" : i == 2 ? "Stan SB" : "Predefinito"; }
         void setCurrentProgram (int i) override
         {
-            program = jlimit (0, 1, i);
+            program = jlimit (0, 2, i);
             auto setF = [] (AudioParameterFloat* p, float v) { p->beginChangeGesture(); p->setValueNotifyingHost (p->convertTo0to1 (v)); p->endChangeGesture(); };
             auto setC = [] (AudioParameterChoice* p, int v) { p->beginChangeGesture(); p->setValueNotifyingHost (p->convertTo0to1 ((float) v)); p->endChangeGesture(); };
             // la tonalita' non si tocca: si sceglie dal menu
@@ -106,6 +108,17 @@ namespace AuditionFx
                 setF (octave, 0.0f); setF (retune, 0.0f); setF (detune, 28.0f); setF (voices, 5.0f); setF (bands, 32.0f);
                 setF (formant, 0.0f); setF (attack, 2.0f); setF (release, 45.0f); setF (sibilance, 60.0f); setF (noise, 20.0f);
                 setF (width, 80.0f); setF (mix, 55.0f); setF (outGain, 0.0f); setF (tuneVoice, 100.0f);
+                setF (lowCut, 20.0f); setF (presence, 0.0f);
+            }
+            else if (program == 2)
+            {
+                // Stan SB: accordi pieni e aperti sotto la melodia con basso profondo, saw singola e mono (centrata),
+                // inviluppi morbidi; la voce resta naturale, il vocoder le sta sopra
+                setC (scale, 0); setC (harmony, 7); setC (wave, 0);
+                setF (octave, 0.0f); setF (retune, 10.0f); setF (detune, 10.0f); setF (voices, 1.0f); setF (bands, 32.0f);
+                setF (formant, 0.0f); setF (attack, 4.0f); setF (release, 80.0f); setF (sibilance, 30.0f); setF (noise, 10.0f);
+                setF (width, 0.0f); setF (mix, 65.0f); setF (outGain, 0.0f); setF (tuneVoice, 0.0f);
+                setF (lowCut, 250.0f); setF (presence, 7.0f);
             }
             else
             {
@@ -113,6 +126,7 @@ namespace AuditionFx
                 setF (octave, 0.0f); setF (retune, 15.0f); setF (detune, 30.0f); setF (voices, 3.0f); setF (bands, 28.0f);
                 setF (formant, 0.0f); setF (attack, 3.0f); setF (release, 60.0f); setF (sibilance, 50.0f); setF (noise, 25.0f);
                 setF (width, 60.0f); setF (mix, 50.0f); setF (outGain, 0.0f); setF (tuneVoice, 0.0f);
+                setF (lowCut, 20.0f); setF (presence, 0.0f);
             }
         }
 
@@ -202,6 +216,17 @@ namespace AuditionFx
             const int L = latency.get();
             if (L != (tv > 0.0f ? tunerLat : 0)) latency.requestUpdate();
             const bool useT = tuner != nullptr && tv > 0.0f && tunerLat > 0 && L == tunerLat;
+            // timbro dell'effetto: taglio bassi (24 dB/ottava) e presenza (campana larga a 2,2 kHz)
+            if (lowCut->get() != curLc || presence->get() != curPr)
+            {
+                curLc = lowCut->get(); curPr = presence->get();
+                for (int c = 0; c < 2; ++c)
+                {
+                    eqA[c].setHighPass (sampleRate, curLc, 0.5412); eqB[c].setHighPass (sampleRate, curLc, 1.3066);
+                    eqS[c].setPeak (sampleRate, 2200.0, 0.6, curPr);
+                }
+            }
+            const bool lcOn = curLc > 21.0f, prOn = std::abs (curPr) > 0.05f;
             const double rt = retune->get();
             const double glideK = rt <= 0.0 ? 1.0 : 1.0 - std::exp (-(double) chunk / (rt * 0.001 * sampleRate));
             const float invCap = 1.0f / 8.0f;   // guadagno massimo di una banda della portante: +18 dB
@@ -281,8 +306,9 @@ namespace AuditionFx
                     cl *= normS; cr *= normS;
                     // rumore: poco sulle parti intonate, di piu' sulle consonanti (intelligibilita')
                     const float nz = nAmt * (0.12f + 0.88f * (1.0f - vSm));
-                    cl += nz * rnd();
-                    if (np == 2) cr += nz * rnd();
+                    const float n0 = nz * rnd();
+                    cl += n0;
+                    if (np == 2) cr += wid > 0.01f ? nz * rnd() : n0;   // larghezza 0: tutto al centro, anche il rumore
 
                     // --- banco di filtri ---
                     float wl = 0.0f, wr = 0.0f;
@@ -316,7 +342,10 @@ namespace AuditionFx
                     for (int c = 0; c < np; ++c)
                     {
                         const float h = hpB[(size_t) c].process (hpA[(size_t) c].process (x[c]));
-                        float wet = (c == 0 ? wl : wr) * agc + h * uv;
+                        float wet = (c == 0 ? wl : wr) * agc;
+                        if (lcOn) wet = eqB[c].process (eqA[c].process (wet));
+                        if (prOn) wet = eqS[c].process (wet);
+                        wet += h * uv;
                         float dry = x[c];
                         if (L > 0)
                         {
@@ -346,10 +375,11 @@ namespace AuditionFx
         AudioParameterChoice *key = nullptr, *scale = nullptr, *harmony = nullptr, *wave = nullptr;
         AudioParameterFloat *octave = nullptr, *retune = nullptr, *detune = nullptr, *voices = nullptr, *bands = nullptr,
                             *formant = nullptr, *attack = nullptr, *release = nullptr, *sibilance = nullptr, *noise = nullptr,
-                            *width = nullptr, *mix = nullptr, *outGain = nullptr, *tuneVoice = nullptr;
+                            *width = nullptr, *mix = nullptr, *outGain = nullptr, *tuneVoice = nullptr, *lowCut = nullptr, *presence = nullptr;
         std::unique_ptr<PitchCorrector> tuner;
     private:
         int program = 0, tunerLat = 0, rMask = 0, rW = 0;
+        float curLc = -1.0f, curPr = -100.0f;
         AudioBuffer<float> tbuf;
         std::array<std::vector<float>, 2> wRing, xRing;
         MidiBuffer noMidi;
@@ -379,6 +409,20 @@ namespace AuditionFx
             {
                 const double w0 = MathConstants<double>::twoPi * f / sr, al = std::sin (w0) / (2.0 * q), cw = std::cos (w0);
                 set (al, 0.0, -al, 1.0 + al, -2.0 * cw, 1.0 - al);
+            }
+            /** Campana (RBJ), guadagno in dB. */
+            void setPeak (double sr, double f, double q, double db)
+            {
+                const double A = std::pow (10.0, db / 40.0), w0 = MathConstants<double>::twoPi * f / sr, al = std::sin (w0) / (2.0 * q), cw = std::cos (w0);
+                set (1 + al * A, -2 * cw, 1 - al * A, 1 + al / A, -2 * cw, 1 - al / A);
+            }
+            /** Mensola alta (RBJ, pendenza 1), guadagno in dB. */
+            void setHighShelf (double sr, double f, double db)
+            {
+                const double A = std::pow (10.0, db / 40.0), w0 = MathConstants<double>::twoPi * f / sr, cw = std::cos (w0);
+                const double al = std::sin (w0) / 2.0 * std::sqrt (2.0), sA = 2.0 * std::sqrt (A) * al;
+                set (A * ((A + 1) + (A - 1) * cw + sA), -2 * A * ((A - 1) + (A + 1) * cw), A * ((A + 1) + (A - 1) * cw - sA),
+                     (A + 1) - (A - 1) * cw + sA, 2 * ((A - 1) - (A + 1) * cw), (A + 1) - (A - 1) * cw - sA);
             }
             void reset() { z1 = z2 = 0.0f; }
             inline float process (float x)
@@ -674,6 +718,10 @@ namespace AuditionFx
                           out[c++] = st (mel, -2); out[c++] = root; out[c++] = st (mel, 2) - 12; out[c++] = root - 12; } break;
                 case 6: { const int root = st (mel, -4);
                           out[c++] = root; out[c++] = st (mel, -2) - 12; out[c++] = mel - 12; out[c++] = root - 12; } break;
+                // Ampio (misurato sugli stem di Stan SB): melodia in cima, accordo aperto su quasi tre ottave
+                // (quinta sotto, terza un'ottava e mezza sotto, fondamentale) e un basso profondo due ottave sotto la fondamentale
+                case 7: { const int root = st (mel, -4);
+                          out[c++] = root; out[c++] = st (mel, -2) - 12; out[c++] = root - 12; out[c++] = root - 24; } break;
                 default: break;
             }
             for (int i = 0; i < c; ++i) out[i] = jlimit (12, 115, out[i]);
@@ -723,6 +771,7 @@ namespace AuditionFx
         static constexpr int chunk = 16;
         static constexpr int ringMask = 1023;
         bool prepared = false;
+        Biquad eqA[2], eqB[2], eqS[2];   // timbro dell'effetto (taglio bassi + presenza)
         double sampleRate = 48000.0, fsD = 8000.0;
         uint32 rng = 0x9e3779b9u;
 

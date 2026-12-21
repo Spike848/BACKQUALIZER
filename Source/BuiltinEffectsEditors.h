@@ -924,12 +924,14 @@ namespace AuditionFx
             row1 = { &knob (*a.octave, "Ottava"), &knob (*a.detune, "Detune"), &knob (*a.voices, "Voci per nota"), &knob (*a.width, "Larghezza"), &knob (*a.outGain, "Uscita") };
             presetBox.addItem ("Predefinito", 1);
             presetBox.addItem ("Headlights (voce intonata + coro vocoder)", 2);
+            presetBox.addItem ("Stan SB (accordi pieni e aperti, mono, in primo piano)", 3);
             presetBox.setSelectedId (a.getCurrentProgram() + 1, dontSendNotification);
             presetBox.setTooltip ("Suoni pronti. Headlights: la voce viene intonata a scatto e sotto parte il coro del vocoder che segue la melodia. "
                                   "Poi scegli solo la tonalita' della canzone e regola Dry/Wet.");
             presetBox.onChange = [this] { p.setCurrentProgram (presetBox.getSelectedId() - 1); };
             addAndMakeVisible (presetBox);
-            row2 = { &knob (*a.tuneVoice, "Intona voce"), &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante") };
+            row2 = { &knob (*a.tuneVoice, "Intona voce"), &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante"),
+                     &knob (*a.lowCut, "Taglio bassi"), &knob (*a.presence, "Presenza") };
             row1[0]->setTooltip ("Sposta tutto l'accordo di ottave (-1 = piu' grave e profondo).");
             row1[1]->setTooltip ("Quanto sono stonate tra loro le voci del Supersaw: piu' alto = suono piu' largo e corale.");
             row1[2]->setTooltip ("Quanti oscillatori per ogni nota dell'accordo (piu' voci = piu' pieno, un po' piu' di CPU).");
@@ -941,6 +943,8 @@ namespace AuditionFx
             row2[2]->setTooltip ("Quanto in fretta le bande seguono la voce (attacco).");
             row2[3]->setTooltip ("Quanto in fretta le bande si spengono: alto = scia piu' lunga e morbida.");
             row2[4]->setTooltip ("Lascia passare le S e le consonanti della voce vera, per capire meglio le parole.");
+            row2[6]->setTooltip ("Toglie i bassi dall'effetto (non dalla voce): piu' alto = vocoder piu' leggero e in primo piano.");
+            row2[7]->setTooltip ("Spinge (o toglie) la zona 1-4 kHz dell'effetto: piu' alto = vocoder piu' presente e tagliente nel mix.");
             row2[5]->setTooltip ("Rumore nella portante sulle consonanti (sulle parti non intonate).");
             resized();
         }
@@ -970,7 +974,7 @@ namespace AuditionFx
             };
             cell (&presetBox, presetLab); cell (keyBox, keyLab); cell (harmBox, harmLab); cell (waveBox, waveLab);
             all.removeFromTop (4);
-            placeKnobs (row2, all.removeFromTop (100).reduced (40, 0), 100);
+            placeKnobs (row2, all.removeFromTop (100).reduced (10, 0), 100);
             all.removeFromTop (10);
             auto bottom = all.removeFromTop (150);
             kbArea = bottom.removeFromLeft (bottom.getWidth() * 56 / 100).reduced (6, 0);
