@@ -468,6 +468,18 @@ namespace AuditionFx
             if (lastFrame > 0.0) { ++dbgFrames; dbgMaxGap = jmax (dbgMaxGap, now - lastFrame); }
             lastFrame = now;
             animPhase += dt;
+            if (introStart < 0.0) introStart = now;
+            const float it = (float) (now - introStart);
+            const bool intro = it < 1.7f;
+            if (intro) repaint();   // apertura: dissolvenza, lampo di luce, manopole che fanno il giro completo
+            if (display.isVisible() && ! orbWaveDone && it > 0.22f)
+            {
+                orbWaveDone = true;
+                const auto c = display.getBounds().toFloat().getCentre();
+                const float rr = jmin (display.getWidth(), display.getHeight()) * 0.5f;
+                shock (c, rr * 0.15f, rr * 1.15f, 0.8f, Palette::accentLight);
+                burst (c, 40, 260.0f, Palette::accentLight, rr * 0.3f);
+            }
             if (! glowFixed)
             {
                 // picco con mantenimento (i blocchi audio possono arrivare piu' radi dei fotogrammi), poi salita veloce e discesa morbida
@@ -493,6 +505,7 @@ namespace AuditionFx
             const bool specLive = wantSpectrum && spectrum.update (fx, dt);
             if (display.isVisible() && (display.kind == DisplayKind::orb || specLive || display.kind == DisplayKind::scope)) display.repaint();
             if (specLive && ! audio) audioChanged();
+            int si = 0;
             for (auto* s : sliders)
             {
                 if (! s->isVisible()) continue;
@@ -501,16 +514,180 @@ namespace AuditionFx
                 const float target = (float) s->valueToProportionOfLength (s->getValue());
                 float cur = pr.contains ("bq.pos") ? (float) (double) pr["bq.pos"] : target;
                 bool moving = false;
-                if (s->isMouseButtonDown()) cur = target;
+                const bool rotary = s->isRotary();
+                if (intro && rotary)
+                {
+                    // all'apertura: giro completo fino in fondo e ritorno al valore, una dopo l'altra
+                    const float u = (it - 0.15f - 0.045f * (float) si) / 0.8f;
+                    if (u < 0.0f) cur = 0.0f;
+                    else if (u < 0.45f) { const float e = u / 0.45f; cur = 1.0f - (1.0f - e) * (1.0f - e) * (1.0f - e); }
+                    else if (u < 1.0f) { const float e = (u - 0.45f) / 0.55f; cur = 1.0f + (target - 1.0f) * (e * e * (3.0f - 2.0f * e)); }
+                    else cur = target;
+                    if (u >= 0.45f && ! pr.contains ("bq.introPeak")) { pr.set ("bq.introPeak", true); burst (tipOf (*s, 1.0f), 7, 160.0f, Palette::accentLight); }
+                    moving = true;
+                }
+                else if (s->isMouseButtonDown()) cur = target;
                 else if (std::abs (target - cur) > 0.0005f) { cur += (target - cur) * (1.0f - std::exp (-dt / 0.07f)); moving = true; }
                 else cur = target;
                 pr.set ("bq.pos", cur);
-                if (moving || audio) s->repaint();
+                // scintille quando il valore cambia, onda d'urto quando si afferra
+                const float lastT = pr.contains ("bq.lastT") ? (float) (double) pr["bq.lastT"] : target;
+                if (! intro && std::abs (target - lastT) > 0.0015f)
+                {
+                    const int n = jlimit (1, 5, (int) (std::abs (target - lastT) * 240.0f));
+                    burst (tipOf (*s, target), n, 150.0f, PluginLook::ledColour (target, 1.0f), 0.0f, centreOf (*s));
+                }
+                pr.set ("bq.lastT", target);
+                const bool down = s->isMouseButtonDown();
+                if (down && ! (bool) pr["bq.wasDown"])
+                {
+                    const auto c = centreOf (*s);
+                    const float r = rotary ? radiusOf (*s) : 12.0f;
+                    shock (c, r * 0.75f, r * 1.6f, 0.5f, Palette::accent);
+                    if (rotary) burst (tipOf (*s, target), 12, 220.0f, Palette::accentLight, 0.0f, c);
+                }
+                pr.set ("bq.wasDown", down);
+                if (moving || audio || down) s->repaint();
+                ++si;
             }
-            for (auto* t : toggles) if (PluginLook::isFlashing (*t) || (audio && t->getToggleState())) t->repaint();
-            for (auto* c : getChildren()) if (auto* tb = dynamic_cast<TextButton*> (c)) if (PluginLook::isFlashing (*tb)) tb->repaint();
+            for (auto* t : toggles)
+            {
+                auto& pr = t->getProperties();
+                const bool st = t->getToggleState();
+                if (pr.contains ("bq.st2") && (bool) pr["bq.st2"] != st && ! intro)
+                {
+                    const auto c = t->getBounds().toFloat().getCentre();
+                    if (st) { shock (c, 12.0f, 90.0f, 0.55f, Palette::accentLight); burst (c, 22, 240.0f, Palette::accentLight, 10.0f); }
+                    else shock (c, 10.0f, 50.0f, 0.35f, Palette::textDim);
+                }
+                pr.set ("bq.st2", st);
+                if (PluginLook::isFlashing (*t) || (audio && st)) t->repaint();
+            }
+            for (auto* c : getChildren())
+                if (auto* tb = dynamic_cast<TextButton*> (c))
+                {
+                    auto& pr = tb->getProperties();
+                    if (tb->isDown() && ! (bool) pr["bq.wasDown"]) { const auto cc = tb->getBounds().toFloat().getCentre(); shock (cc, 14.0f, 80.0f, 0.45f, Palette::accentLight); burst (cc, 14, 200.0f, Palette::accentLight, 8.0f); }
+                    pr.set ("bq.wasDown", tb->isDown());
+                    if (PluginLook::isFlashing (*tb)) tb->repaint();
+                }
+            updateParticles (dt);
             if (audio) audioChanged();
         }
+        // ------------------------------------------------------------ scintille e onde d'urto (sopra a tutto)
+        struct Spark { Point<float> p, v; float life, max, size; Colour c; };
+        struct Wave { Point<float> c; float r0, r1, life, max; Colour col; };
+        std::vector<Spark> sparks;
+        std::vector<Wave> waves;
+        Random rng;
+        Rectangle<float> lastFxArea;
+        double introStart = -1.0;
+        bool orbWaveDone = false;
+
+        float introT() const
+        {
+            if (introStart < 0.0) return getPeer() != nullptr ? 0.0f : 99.0f;   // fuori schermo (prove): apertura gia' finita
+            return (float) (Time::getMillisecondCounterHiRes() * 0.001 - introStart);
+        }
+        Point<float> centreOf (Slider& s) const { return s.getBounds().toFloat().getCentre(); }
+        float radiusOf (Slider& s) const
+        {
+            const auto b = s.getBounds().toFloat();
+            return jmin (jmin (b.getWidth(), b.getHeight()) * 0.9f, s.getProperties().contains ("bq.big") ? 156.0f : 104.0f) * 0.5f;
+        }
+        /** Punta dell'anello (manopole) o posizione del cursore (barre) per la proporzione pos. */
+        Point<float> tipOf (Slider& s, float pos) const
+        {
+            const auto b = s.getBounds().toFloat();
+            if (! s.isRotary())
+                return s.isVertical() ? Point<float> (b.getCentreX(), b.getBottom() - pos * b.getHeight()) : Point<float> (b.getX() + pos * b.getWidth(), b.getCentreY());
+            const auto rp = s.getRotaryParameters();
+            const float a = rp.startAngleRadians + pos * (rp.endAngleRadians - rp.startAngleRadians), rr = radiusOf (s) * 0.78f;
+            const auto c = b.getCentre();
+            return { c.x + rr * std::sin (a), c.y - rr * std::cos (a) };
+        }
+        void burst (Point<float> at, int n, float speed, Colour c, float spawnR = 0.0f, Point<float> from = {})
+        {
+            const bool directed = from != Point<float>();
+            const auto dir0 = directed ? (at - from) / jmax (1.0f, at.getDistanceFrom (from)) : Point<float>();
+            for (int i = 0; i < n && sparks.size() < 500; ++i)
+            {
+                const float a = rng.nextFloat() * MathConstants<float>::twoPi;
+                Point<float> d (std::cos (a), std::sin (a));
+                if (directed) d = (dir0 * 1.4f + d * 0.8f) / 1.6f;
+                const float sp = speed * (0.35f + 0.65f * rng.nextFloat());
+                const float life = 0.35f + 0.45f * rng.nextFloat();
+                sparks.push_back ({ at + d * spawnR, d * sp, life, life, 1.2f + 1.6f * rng.nextFloat(), c.interpolatedWith (Palette::fireYellow, 0.5f * rng.nextFloat()) });
+            }
+        }
+        void shock (Point<float> c, float r0, float r1, float life, Colour col) { if (waves.size() < 40) waves.push_back ({ c, r0, r1, life, life, col }); }
+        void updateParticles (float dt)
+        {
+            Rectangle<float> area;
+            auto add = [&area] (Rectangle<float> r) { area = area.isEmpty() ? r : area.getUnion (r); };
+            for (auto& s : sparks)
+            {
+                s.p += s.v * dt;
+                s.v *= std::pow (0.08f, dt);
+                s.v.y += 90.0f * dt;
+                s.life -= dt;
+                add (Rectangle<float> (s.size * 6.0f, s.size * 6.0f).withCentre (s.p).getUnion (Rectangle<float> (4.0f, 4.0f).withCentre (s.p - s.v * 0.04f)));
+            }
+            for (auto& w : waves) { w.life -= dt; add (Rectangle<float> (w.r1 * 2.0f + 12.0f, w.r1 * 2.0f + 12.0f).withCentre (w.c)); }
+            sparks.erase (std::remove_if (sparks.begin(), sparks.end(), [] (const Spark& s) { return s.life <= 0.0f; }), sparks.end());
+            waves.erase (std::remove_if (waves.begin(), waves.end(), [] (const Wave& w) { return w.life <= 0.0f; }), waves.end());
+            const auto dirty = lastFxArea.isEmpty() ? area : area.isEmpty() ? lastFxArea : area.getUnion (lastFxArea);
+            if (! dirty.isEmpty()) repaint (dirty.expanded (4.0f).getSmallestIntegerContainer());
+            lastFxArea = area;
+        }
+    public:
+        void paintOverChildren (Graphics& g) override
+        {
+            using namespace Palette;
+            const float t = introT();
+            if (t < 1.2f)
+            {
+                // lampo di luce che attraversa la finestra in diagonale
+                if (t > 0.12f && t < 1.0f)
+                {
+                    const float w = (float) getWidth(), h = (float) getHeight();
+                    const float x = -w * 0.4f + (t - 0.12f) / 0.88f * w * 1.8f;
+                    ColourGradient sweep (Colours::white.withAlpha (0.0f), x - 140.0f, 0.0f, Colours::white.withAlpha (0.0f), x + 140.0f, h * 0.3f, false);
+                    sweep.addColour (0.5, accentLight.withAlpha (0.16f));
+                    g.setGradientFill (sweep);
+                    g.fillAll();
+                }
+                if (t < 0.45f)
+                {
+                    const float e = t / 0.45f;
+                    g.setColour (Colours::black.withAlpha (1.0f - e * e * (3.0f - 2.0f * e)));
+                    g.fillAll();
+                }
+            }
+            for (auto& w : waves)
+            {
+                const float k = 1.0f - w.life / w.max, e = 1.0f - (1.0f - k) * (1.0f - k);
+                const float r = w.r0 + (w.r1 - w.r0) * e;
+                g.setColour (w.col.withAlpha (0.18f * (1.0f - k)));
+                g.drawEllipse (Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (w.c), 9.0f * (1.0f - k) + 1.0f);
+                g.setColour (w.col.withAlpha (0.75f * (1.0f - k)));
+                g.drawEllipse (Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (w.c), 2.2f * (1.0f - k) + 0.6f);
+            }
+            for (auto& s : sparks)
+            {
+                const float a = jlimit (0.0f, 1.0f, s.life / s.max);
+                // scintilla: scia arancio, alone caldo e nucleo bianco-giallo
+                const auto tail = s.p - s.v * 0.045f;
+                g.setGradientFill (ColourGradient (s.c.withAlpha (0.9f * a), s.p.x, s.p.y, accentDeep.withAlpha (0.0f), tail.x, tail.y, false));
+                g.drawLine ({ s.p, tail }, s.size * 0.8f);
+                ColourGradient glowG (Colour (0xffffe2a8).withAlpha (0.55f * a), s.p.x, s.p.y, accent.withAlpha (0.0f), s.p.x + s.size * 2.6f, s.p.y, true);
+                g.setGradientFill (glowG);
+                g.fillEllipse (Rectangle<float> (s.size * 5.2f, s.size * 5.2f).withCentre (s.p));
+                g.setColour (Colour (0xfffff6dc).withAlpha (a));
+                g.fillEllipse (Rectangle<float> (s.size * 0.9f, s.size * 0.9f).withCentre (s.p));
+            }
+        }
+    private:
         struct Display : public Component
         {
             explicit Display (EditorBase& e) : ed (e) { setInterceptsMouseClicks (false, false); setOpaque (true); }
@@ -518,7 +695,19 @@ namespace AuditionFx
             {
                 g.fillAll (Colour (0xff18181a));
                 auto r = getLocalBounds().toFloat();
-                if (kind == DisplayKind::orb) { PluginLook::drawOrb (g, r, (float) ed.animPhase, ed.lvOut, ed.lvIn); return; }
+                const float it = ed.introT();
+                if (kind == DisplayKind::orb)
+                {
+                    // all'apertura la sfera nasce dal centro con un piccolo rimbalzo
+                    float s = 1.0f;
+                    if (it < 1.0f)
+                    {
+                        const float u = jlimit (0.0f, 1.0f, (it - 0.1f) / 0.7f), c1 = 1.70158f, c3 = c1 + 1.0f;
+                        s = jmax (0.001f, 1.0f + c3 * std::pow (u - 1.0f, 3.0f) + c1 * std::pow (u - 1.0f, 2.0f));
+                    }
+                    PluginLook::drawOrb (g, r.withSizeKeepingCentre (r.getWidth() * s, r.getHeight() * s), (float) ed.animPhase, jmax (ed.lvOut, it < 1.2f ? 0.8f * (1.0f - it / 1.2f) : 0.0f), ed.lvIn);
+                    return;
+                }
                 r = r.reduced (6.0f, 10.0f);
                 PluginLook::panelBox (g, r);
                 if (kind == DisplayKind::scope) { paintScope (g, r); return; }
@@ -544,6 +733,15 @@ namespace AuditionFx
                 g.setColour (Palette::textDim.withAlpha (0.8f));
                 g.setFont (uiFont (10.5f));
                 if (! ed.displayOverlayTop) g.drawText ("grigio = ingresso   arancio = uscita", plot.reduced (8.0f, 5.0f), Justification::topLeft);
+                if (it < 1.1f && it > 0.1f)
+                {
+                    // linea di scansione all'apertura
+                    const float u = (it - 0.1f) / 1.0f, x = plot.getX() + plot.getWidth() * (1.0f - (1.0f - u) * (1.0f - u));
+                    g.setGradientFill (ColourGradient (Palette::accent.withAlpha (0.0f), x - 60.0f, 0, Palette::accent.withAlpha (0.35f * (1.0f - u)), x, 0, false));
+                    g.fillRect (Rectangle<float>::leftTopRightBottom (jmax (plot.getX(), x - 60.0f), plot.getY(), x, plot.getBottom()));
+                    g.setColour (Colours::white.withAlpha (0.9f * (1.0f - u)));
+                    g.drawVerticalLine ((int) x, plot.getY(), plot.getBottom());
+                }
             }
             void paintScope (Graphics& g, Rectangle<float> r)
             {

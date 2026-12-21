@@ -162,6 +162,12 @@ public:
             uiLiveTest (args[1].getIntValue(), juce::File (args[2].unquoted()), args.size() > 3 ? juce::File (args[3].unquoted()) : juce::File());
             return;
         }
+        if (args[0] == "--test-plugin-params" && args.size() >= 3)
+        {
+            // elenco dei parametri di un plugin esterno (nome, valori di esempio come testo)
+            pluginParams (args[1].unquoted(), juce::File (args[2].unquoted()));
+            return;
+        }
         if (args[0] == "--test-plugin-window" && args.size() >= 3)
         {
             // finestra di un plugin esterno (VST3/VST2) fotografata in un PNG: per studiare le interfacce
@@ -510,6 +516,33 @@ public:
             quit();
         });
     }
+    void pluginParams (const juce::String& path, const juce::File& out)
+    {
+        juce::AudioPluginFormatManager fm;
+        juce::addDefaultFormatsToManager (fm);
+        juce::OwnedArray<juce::PluginDescription> found;
+        for (auto* f : fm.getFormats())
+            if (f->fileMightContainThisPluginType (path))
+                f->findAllTypesForFile (found, path);
+        juce::String err, s;
+        std::unique_ptr<juce::AudioPluginInstance> p;
+        if (! found.isEmpty()) p = fm.createPluginInstance (*found[0], 48000.0, 256, err);
+        if (p == nullptr) { out.replaceWithText ("non caricato: " + err); quit(); return; }
+        auto& params = p->getParameters();
+        s << "parametri: " << params.size() << "\n";
+        for (int i = 0; i < params.size(); ++i)
+        {
+            auto* q = params[i];
+            const float cur = q->getValue();
+            s << "[" << i << "] " << q->getName (80) << " | passi " << q->getNumSteps() << " | attuale " << juce::String (cur, 4) << " = " << q->getCurrentValueAsText()
+              << " | def " << juce::String (q->getDefaultValue(), 4) << " |";
+            for (float v : { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f }) s << " " << q->getText (v, 40);
+            s << "\n";
+        }
+        out.replaceWithText (s);
+        p = nullptr;
+        quit();
+    }
     void uiLiveTest (int k, const juce::File& logFile, const juce::File& png)
     {
         shotPlugin = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));
@@ -545,6 +578,28 @@ public:
             }
         });
         juce::Timer::callAfterDelay (1500, [] { AuditionFx::EditorBase::dbgFrames = 0; AuditionFx::EditorBase::dbgMaxGap = 0.0; });
+        // foto in momenti precisi (BQ_SHOTS="300,800" in ms) e interazione simulata (BQ_POKE=1: gira una manopola, preme un pulsante)
+        for (auto& ms : juce::StringArray::fromTokens (juce::SystemStats::getEnvironmentVariable ("BQ_SHOTS", ""), ",", ""))
+            juce::Timer::callAfterDelay (ms.getIntValue(), [this, png, ms]
+            {
+                if (shotWin != nullptr && png != juce::File())
+                    if (auto* peer = shotWin->getContentComponent()->getPeer())
+                        captureWindowToPng (peer->getNativeHandle(), png.getSiblingFile (png.getFileNameWithoutExtension() + "-" + ms + ".png"));
+            });
+        if (juce::SystemStats::getEnvironmentVariable ("BQ_POKE", "0") == "1")
+            for (int f = 0; f < 40; ++f)
+                juce::Timer::callAfterDelay (2500 + f * 16, [this, f]
+                {
+                    if (shotWin == nullptr) return;
+                    auto* ed = shotWin->getContentComponent();
+                    int n = 0;
+                    for (auto* c : ed->getChildren())
+                        if (auto* s = dynamic_cast<juce::Slider*> (c); s != nullptr && s->isVisible() && s->isRotary() && n++ == 0)
+                            s->setValue (s->proportionOfLengthToValue (0.2 + 0.6 * f / 40.0), juce::sendNotificationSync);
+                    if (f == 30)
+                        for (auto* c : ed->getChildren())
+                            if (auto* t = dynamic_cast<juce::ToggleButton*> (c); t != nullptr && t->isVisible()) { t->setToggleState (! t->getToggleState(), juce::sendNotificationSync); break; }
+                });
         juce::Timer::callAfterDelay (6500, [this, logFile, png]
         {
             const int frames = AuditionFx::EditorBase::dbgFrames;

@@ -44,7 +44,7 @@ namespace AuditionFx
         void repaintChanged() override
         {
             const float v = std::round (p.meterA.load() * 50.0f);
-            if (v != last) { last = v; repaint (grMeterArea (meter)); }
+            if (v != last) { last = v; repaint (meter.expanded (10.0f, 8.0f).withHeight (meter.getHeight() + 30.0f).getSmallestIntegerContainer()); }
         }
     private:
         StereoWider& p;

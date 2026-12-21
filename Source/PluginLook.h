@@ -210,7 +210,7 @@ namespace AuditionFx
             // alone che pulsa con l'audio
             if (on && (glow > 0.02f || hot))
             {
-                const float a = jmin (0.55f, 0.08f + 0.45f * glow + (hot ? 0.10f : 0.0f));
+                const float a = jmin (0.65f, 0.08f + 0.45f * glow + (hot ? 0.10f : 0.0f) + (s.isMouseButtonDown() ? 0.22f : 0.0f));
                 ColourGradient halo (accent.withAlpha (a), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.0f, c.y, true);
                 halo.addColour (0.55, accent.withAlpha (a * 0.6f));
                 g.setGradientFill (halo);
