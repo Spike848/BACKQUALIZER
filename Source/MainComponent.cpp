@@ -409,38 +409,39 @@ void TrackRow::refreshPresets()
 
 void TrackRow::paint (Graphics& g)
 {
-    auto r = getLocalBounds().toFloat().reduced (2.0f, 1.0f);
+    // pannello di vetro arrotondato; il bordo brilla: arancio se selezionata, viola per il master
+    auto r = getLocalBounds().toFloat().reduced (4.0f, 3.0f);
     const bool hover = isMouseOver (true);
     const bool selected = owner.isSelected (&track);
-    const auto tc = track.isMaster ? Palette::fireYellow : track.colour;
-    // pannello lucido con angoli arrotondati
-    const auto base = track.isMaster ? Palette::panelLight : Palette::panel;
-    g.setGradientFill (ColourGradient (base.brighter (0.12f), r.getX(), r.getY(), base.darker (0.25f), r.getX(), r.getBottom(), false));
-    g.fillRoundedRectangle (r, 8.0f);
-    // luce del colore della traccia che scende dall'alto
-    g.setGradientFill (ColourGradient (tc.withAlpha (hover || selected ? 0.22f : 0.13f), r.getX(), r.getY(), tc.withAlpha (0.0f), r.getX(), r.getY() + 90.0f, false));
-    g.fillRoundedRectangle (r, 8.0f);
-    // bordo: selezionato = fuoco luminoso, al passaggio piu' chiaro
-    if (selected)
+    const auto tc = track.isMaster ? Palette::violet : track.colour;
+    const float rad = 12.0f;
+    g.setGradientFill (ColourGradient (Colour (0xe01b1826), 0.0f, r.getY(), Colour (0xe00d0b13), 0.0f, r.getBottom(), false));
+    g.fillRoundedRectangle (r, rad);
+    // luce del colore della traccia dall'alto
+    g.setGradientFill (ColourGradient (tc.withAlpha (selected ? 0.20f : (hover ? 0.14f : 0.08f)), 0.0f, r.getY(), tc.withAlpha (0.0f), 0.0f, r.getY() + 140.0f, false));
+    g.fillRoundedRectangle (r, rad);
+
+    const auto glow = selected ? Palette::fireOrange : (track.isMaster ? Palette::violet : Colour());
+    if (! glow.isTransparent())
     {
-        for (int i = 0; i < 3; ++i)
+        // alone esterno (nel margine) e interno
+        for (int i = 3; i >= 1; --i)
         {
-            g.setColour (Palette::fireYellow.withAlpha (0.55f - 0.17f * (float) i));
-            g.drawRoundedRectangle (r.reduced (0.5f + (float) i), 8.0f - (float) i, i == 0 ? 1.6f : 1.0f);
+            g.setColour (glow.withAlpha (0.16f / (float) i));
+            g.drawRoundedRectangle (r.expanded ((float) i), rad + (float) i, 1.5f);
         }
+        ColourGradient bg (glow.brighter (0.4f), 0.0f, r.getY(), glow.darker (0.2f).withAlpha (0.8f), 0.0f, r.getBottom(), false);
+        g.setGradientFill (bg);
+        g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.6f);
+        g.setGradientFill (ColourGradient (glow.withAlpha (0.18f), r.getX(), 0.0f, glow.withAlpha (0.0f), r.getX() + 14.0f, 0.0f, false));
+        g.fillRoundedRectangle (r, rad);
+        g.setGradientFill (ColourGradient (glow.withAlpha (0.18f), r.getRight(), 0.0f, glow.withAlpha (0.0f), r.getRight() - 14.0f, 0.0f, false));
+        g.fillRoundedRectangle (r, rad);
     }
     else
     {
-        g.setColour (hover ? tc.withAlpha (0.7f) : (track.isMaster ? Palette::outline.brighter (0.6f) : Palette::outline.brighter (0.2f)));
-        g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f);
-    }
-    // striscia del colore della traccia con riflesso
-    {
-        auto strip = r.removeFromTop (4.0f).reduced (6.0f, 0.0f).translated (0.0f, 1.0f);
-        g.setGradientFill (ColourGradient (tc.brighter (0.5f), strip.getX(), 0.0f, tc, strip.getRight(), 0.0f, false));
-        g.fillRoundedRectangle (strip, 2.0f);
-        g.setColour (tc.withAlpha (0.35f));
-        g.fillRoundedRectangle (strip.expanded (2.0f, 1.5f), 3.0f);
+        g.setGradientFill (ColourGradient (Colours::white.withAlpha (hover ? 0.22f : 0.12f), 0.0f, r.getY(), Palette::violet.withAlpha (hover ? 0.35f : 0.18f), 0.0f, r.getBottom(), false));
+        g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
     }
 
     // etichette piccole delle colonne
@@ -897,44 +898,126 @@ bool MainComponent::saveSessionOnExit()
 }
 
 //==============================================================================
+void MainComponent::renderBackdrop (float px)
+{
+    // sfondo: blu notte con onde di seta arancio e viola (come le superfici degli effetti), calcolato una volta sola
+    backdropScale = px;
+    const int W = jmax (1, roundToInt ((float) getWidth() * px)), H = jmax (1, roundToInt ((float) getHeight() * px));
+    backdrop = Image (Image::RGB, W, H, true);
+    Graphics g (backdrop);
+    g.addTransform (AffineTransform::scale (px));
+    const float w = (float) getWidth(), h = (float) getHeight();
+    g.setGradientFill (ColourGradient (Colour (0xff0e0c17), 0.0f, 0.0f, Colour (0xff07060b), 0.0f, h, false));
+    g.fillAll();
+    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.22f), w * 0.85f, 0.0f, Palette::violet.withAlpha (0.0f), w * 0.4f, h * 0.5f, true));
+    g.fillAll();
+    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.10f), w * 0.15f, h, Palette::fireOrange.withAlpha (0.0f), w * 0.55f, h * 0.4f, true));
+    g.fillAll();
+
+    // onde di seta: curve morbide (campionate fitte, nessuno spigolo) fatte di tanti fili paralleli, con alone
+    struct Wave { float y0, y1, amp, freq, phase, spread; Colour a, b; float alpha; };
+    const Wave waves[] = {
+        { 0.92f, 0.30f, 0.07f, 0.9f, 0.10f, 0.110f, Palette::fireOrange, Palette::violet, 1.00f },
+        { 1.02f, 0.52f, 0.06f, 0.8f, 0.35f, 0.035f, Palette::fireRed,    Palette::violet, 0.55f },
+        { 0.70f, 0.08f, 0.08f, 0.7f, 0.60f, 0.080f, Palette::violet,     Palette::fireOrange, 0.55f },
+        { 1.10f, 0.78f, 0.05f, 1.1f, 0.85f, 0.030f, Palette::violet,     Palette::violet.brighter (0.4f), 0.50f },
+    };
+    auto smooth = [] (float t) { return t * t * (3.0f - 2.0f * t); };
+    for (auto& wv : waves)
+    {
+        auto curve = [&] (float off)
+        {
+            Path p;
+            for (int i = 0; i <= 160; ++i)
+            {
+                const float t = (float) i / 160.0f;
+                const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase))
+                                + off * (0.6f + 0.4f * std::sin (MathConstants<float>::twoPi * (t * 0.8f + wv.phase)));
+                const Point<float> pt (-0.05f * w + t * 1.1f * w, y * h);
+                if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+            }
+            return p;
+        };
+        auto grad = [&] (float al)
+        {
+            ColourGradient cg (wv.a.withAlpha (0.0f), 0.0f, 0.0f, wv.b.withAlpha (0.0f), w, 0.0f, false);
+            cg.addColour (0.18, wv.a.withAlpha (al));
+            cg.addColour (0.55, wv.a.interpolatedWith (wv.b, 0.5f).withAlpha (al));
+            cg.addColour (0.85, wv.b.withAlpha (al));
+            return cg;
+        };
+        // velo sotto la curva
+        {
+            Path fillP (curve (0.0f));
+            fillP.lineTo (1.05f * w, h * 1.1f);
+            fillP.lineTo (-0.05f * w, h * 1.1f);
+            fillP.closeSubPath();
+            g.setGradientFill (ColourGradient (wv.a.withAlpha (0.045f * wv.alpha), 0.0f, wv.y1 * h, wv.b.withAlpha (0.0f), 0.0f, h, false));
+            g.fillPath (fillP);
+        }
+        const auto main = curve (0.0f);
+        for (int k = 3; k >= 1; --k)   // alone
+        {
+            g.setGradientFill (grad (wv.alpha * 0.09f / (float) k));
+            g.strokePath (main, PathStrokeType (6.0f + 10.0f * (float) k, PathStrokeType::curved, PathStrokeType::rounded));
+        }
+        {
+            // nastro tra il filo principale e quello piu' lontano: superficie di seta sfumata
+            Path ribbon (curve (0.0f));
+            Path far = curve (wv.spread);
+            for (int i = 160; i >= 0; --i)
+            {
+                const float t = (float) i / 160.0f;
+                const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase))
+                                + wv.spread * (0.6f + 0.4f * std::sin (MathConstants<float>::twoPi * (t * 0.8f + wv.phase)));
+                ribbon.lineTo (-0.05f * w + t * 1.1f * w, y * h);
+            }
+            ribbon.closeSubPath();
+            g.setGradientFill (grad (wv.alpha * 0.07f));
+            g.fillPath (ribbon);
+        }
+        for (int k = 0; k < 14; ++k)   // fili di seta
+        {
+            g.setGradientFill (grad (wv.alpha * (k == 0 ? 1.0f : 0.26f / std::sqrt ((float) k))));
+            g.strokePath (curve (wv.spread * (float) k / 13.0f), PathStrokeType (k == 0 ? 1.8f : 0.9f));
+        }
+    }
+    // vignettatura ai bordi
+    g.setGradientFill (ColourGradient (Colours::transparentBlack, w * 0.5f, h * 0.45f, Colours::black.withAlpha (0.55f), 0.0f, h * 1.1f, true));
+    g.fillAll();
+}
+
 void MainComponent::paint (Graphics& g)
 {
-    g.fillAll (Palette::background);
-    {
-        // fondo caldo: bagliore arancio dall'alto e rosso in basso a sinistra, appena accennati
-        const auto b = getLocalBounds().toFloat();
-        g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.09f), b.getCentreX(), (float) toolbarHeight,
-                                           Palette::fireOrange.withAlpha (0.0f), b.getCentreX(), b.getHeight() * 0.9f, true));
-        g.fillRect (b);
-        g.setGradientFill (ColourGradient (Palette::fireRed.withAlpha (0.06f), 0.0f, b.getBottom(),
-                                           Palette::fireRed.withAlpha (0.0f), b.getWidth() * 0.45f, b.getBottom(), true));
-        g.fillRect (b);
-    }
+    const float px = g.getInternalContext().getPhysicalPixelScaleFactor();
+    if (! backdrop.isValid() || backdropScale != px
+        || backdrop.getWidth() != jmax (1, roundToInt ((float) getWidth() * px)) || backdrop.getHeight() != jmax (1, roundToInt ((float) getHeight() * px)))
+        renderBackdrop (px);
+    if (px == 1.0f) g.drawImageAt (backdrop, 0, 0);
+    else g.drawImageTransformed (backdrop, AffineTransform::scale (1.0f / px));
 
-    // filigrana del logo nell'area tracce (gia' ridimensionata in resized: qui solo una copia)
-    // pixel fisici reali (zoom, DPI del monitor): se cambiano si rifa' l'immagine alla nuova risoluzione
-    if (const float px = g.getInternalContext().getPhysicalPixelScaleFactor(); px != watermarkScale)
-        updateWatermark (px);
-    if (watermarkScaled.isValid())
     {
-        g.setOpacity (0.18f);   // appena accennata: il fondo resta nero
-        g.drawImage (watermarkScaled, watermarkDest);
-        g.setOpacity (1.0f);
+        // area libera a destra delle tracce: riquadro di vetro con bordo viola
+        const auto vb = viewport.getBounds();
+        const int x0 = vb.getX() + trackList.getWidth() - viewport.getViewPositionX() + 6;
+        if (x0 < vb.getRight() - 60 && ! engine.getTracks().empty())
+        {
+            auto fr = Rectangle<int> (x0, vb.getY() + 2, vb.getRight() - x0 - 2, vb.getHeight() - 4).toFloat();
+            g.setColour (Colour (0x40100e18));
+            g.fillRoundedRectangle (fr, 12.0f);
+            g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.45f), fr.getRight(), fr.getY(), Palette::fireOrange.withAlpha (0.25f), fr.getX(), fr.getBottom(), false));
+            g.drawRoundedRectangle (fr.reduced (0.5f), 12.0f, 1.0f);
+        }
     }
-
     auto top = getLocalBounds().removeFromTop (toolbarHeight);
-    g.setGradientFill (ColourGradient (Colour (0xff1a161d), 0.0f, 0.0f, Colour (0xff0c0b0e), 0.0f, (float) top.getBottom(), false));
-    g.fillRect (top);
+    if (! toolbarGroup.isEmpty())
     {
-        // linea di fuoco sotto la barra, con alone
-        auto line = top.toFloat().withTop ((float) top.getBottom() - 2.0f);
-        ColourGradient fg (Palette::fireRed.withAlpha (0.0f), line.getX(), 0.0f, Palette::fireRed.withAlpha (0.0f), line.getRight(), 0.0f, false);
-        fg.addColour (0.2, Palette::fireRed); fg.addColour (0.5, Palette::fireYellow); fg.addColour (0.8, Palette::fireOrange);
-        g.setGradientFill (fg);
-        g.fillRect (line);
-        g.setOpacity (0.25f);
-        g.fillRect (line.translated (0.0f, 2.0f).withHeight (3.0f));
-        g.setOpacity (1.0f);
+        // pulsanti principali raccolti in un riquadro di vetro scuro
+        auto tg = toolbarGroup.toFloat();
+        g.setColour (Colour (0xb0100e18));
+        g.fillRoundedRectangle (tg, 10.0f);
+        g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.10f), 0.0f, tg.getY(), Colours::white.withAlpha (0.02f), 0.0f, tg.getBottom(), false));
+        g.drawRoundedRectangle (tg.reduced (0.5f), 10.0f, 1.0f);
     }
 
     if (logo.isValid())
@@ -964,13 +1047,13 @@ void MainComponent::paint (Graphics& g)
         g.setFont (FontOptions (13.0f, Font::bold));
         g.drawText ("! Nessuna scheda audio attiva: l'audio e' fermo.", b.withTrimmedLeft (10.0f).withTrimmedRight (150.0f), Justification::centredLeft, true);
     }
-    g.setGradientFill (ColourGradient (Colour (0xff141117), 0.0f, (float) statusBarArea.getY(), Colour (0xff09080a), 0.0f, (float) statusBarArea.getBottom(), false));
-    g.fillRect (statusBarArea);
     {
-        ColourGradient fg (Palette::fireOrange.withAlpha (0.0f), 0.0f, 0.0f, Palette::fireOrange.withAlpha (0.0f), (float) getWidth(), 0.0f, false);
-        fg.addColour (0.5, Palette::fireOrange.withAlpha (0.6f));
-        g.setGradientFill (fg);
-        g.fillRect (Rectangle<float> (0.0f, (float) statusBarArea.getY(), (float) getWidth(), 1.0f));
+        // barra di stato: riquadro di vetro con bordo che sfuma dall'arancio al viola
+        auto sb = statusBarArea.toFloat().reduced (6.0f, 2.0f);
+        g.setColour (Colour (0xc00f0d16));
+        g.fillRoundedRectangle (sb, 8.0f);
+        g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.7f), sb.getX(), 0.0f, Palette::violet.withAlpha (0.5f), sb.getRight(), 0.0f, false));
+        g.drawRoundedRectangle (sb.reduced (0.5f), 8.0f, 1.0f);
     }
 
     if (engine.getTracks().empty())
@@ -998,9 +1081,11 @@ void MainComponent::resized()
     auto place = [&] (TextButton& b) { b.setBounds (top.removeFromLeft (widthOf (b))); top.removeFromLeft (2); };
     auto separator = [&] { top.removeFromLeft (6); toolbarSeparators.push_back (top.getX()); top.removeFromLeft (8); };
     // finestra stretta: i pulsanti dei file mostrano solo l'icona (il nome resta nel tooltip)
-    const bool compact = getWidth() < 1260;
+    const bool compact = true;   // icone sole: il nome e' nel tooltip
     const std::pair<TextButton*, const char*> fileButtons[] = { { &newButton, "Nuovo" }, { &openButton, "Apri" }, { &saveButton, "Salva" }, { &saveAsButton, "Salva come" } };
     for (auto& [b, text] : fileButtons) b->setButtonText (compact ? String() : String (text));
+    top.removeFromLeft (8);
+    const int groupX = top.getX();
     for (auto& fb : fileButtons) place (*fb.first);
     {
         static const char* const names[] = { "Audio", "Plugin", "Preset", "Test L/R" };
@@ -1011,6 +1096,7 @@ void MainComponent::resized()
     place (addTrackButton);
     separator();
     place (audioButton); place (pluginsButton); place (presetButton);
+    toolbarGroup = Rectangle<int> (groupX - 8, 4, presetButton.getRight() + 8 - (groupX - 8), toolbarHeight - 8);
     zoomButton.setBounds (top.removeFromRight (widthOf (zoomButton)));
     top.removeFromRight (2);
     lockButton.setBounds (top.removeFromRight (widthOf (lockButton)));
@@ -1018,7 +1104,7 @@ void MainComponent::resized()
     testButton.setBounds (top.removeFromRight (widthOf (testButton)));
 
     // barra di stato in basso: dispositivo a sinistra, CPU / latenza / L-R a destra
-    statusBarArea = r.removeFromBottom (22);
+    statusBarArea = r.removeFromBottom (28);
     noDeviceArea = {};
     if (showNoDeviceBanner)
     {
@@ -1027,7 +1113,7 @@ void MainComponent::resized()
     }
     configureAudioButton.setVisible (showNoDeviceBanner);
     {
-        auto sb = statusBarArea.reduced (8, 2);
+        auto sb = statusBarArea.reduced (16, 5);
         cpuLabel.setBounds (sb.removeFromRight (jmin (420, sb.getWidth() / 2)));
         const int pw = jmin (sb.getWidth() / 2, (int) GlyphArrangement::getStringWidth (Font (FontOptions (12.0f, Font::bold)), projectLabel.getText()) + 16);
         projectLabel.setBounds (sb.removeFromLeft (pw));

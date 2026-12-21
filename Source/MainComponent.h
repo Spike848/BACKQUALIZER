@@ -36,14 +36,13 @@ public:
         if (key != lastKey) { lastKey = key; repaint(); }
     }
 
-    LevelMeter() { setOpaque (true); }
+    LevelMeter() { setOpaque (false); }
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (Palette::panel);
         auto area = getLocalBounds().toFloat();
-        g.setColour (juce::Colour (0xff050304));
-        g.fillRect (area);
+        g.setColour (juce::Colour (0xe6060509));
+        g.fillRoundedRectangle (area, 3.0f);
 
         auto clip = area.removeFromTop (4.0f);
         g.setColour (clipHold > 0 ? Palette::danger : juce::Colour (0xff2a0c0c));
@@ -57,7 +56,7 @@ public:
 
 private:
     // meter a segmenti LED, come le barre del logo: giallo in basso, arancio, rosso in alto
-    static constexpr float segH = 3.0f, gap = 1.0f;
+    static constexpr float segH = 1.0f, gap = 0.0f;   // un "segmento" per pixel: barra continua
     static int numSegsFor (float barHeight) { return juce::jmax (1, (int) ((barHeight + gap) / (segH + gap))); }
     static int litFor (float level, int numSegs)
     {
@@ -70,25 +69,16 @@ private:
         const int numSegs = numSegsFor (r.getHeight());
         const int lit = litFor (level, numSegs);
 
-        for (int i = 0; i < numSegs; ++i)
+        const float litH = (float) lit;
+        if (litH > 0.0f)
         {
-            const float t = (float) i / (float) juce::jmax (1, numSegs - 1);
-            auto c = t < 0.5f ? Palette::fireYellow.interpolatedWith (Palette::fireOrange, t * 2.0f)
-                              : Palette::fireOrange.interpolatedWith (Palette::fireRed, (t - 0.5f) * 2.0f);
-            auto seg = juce::Rectangle<float> (r.getX(), r.getBottom() - (float) (i + 1) * (segH + gap) + gap, r.getWidth(), segH);
-            if (i < lit)
-            {
-                // segmento acceso: colore pieno con nucleo piu' chiaro (effetto LED)
-                g.setColour (c);
-                g.fillRoundedRectangle (seg, 1.0f);
-                g.setColour (c.brighter (0.6f).withAlpha (i == lit - 1 ? 0.9f : 0.35f));
-                g.fillRect (seg.reduced (seg.getWidth() * 0.25f, 1.0f));
-            }
-            else
-            {
-                g.setColour (c.withAlpha (0.09f));
-                g.fillRoundedRectangle (seg, 1.0f);
-            }
+            auto bar = r.withTop (r.getBottom() - litH);
+            juce::ColourGradient cg (Palette::fireYellow, 0.0f, r.getBottom(), Palette::fireRed, 0.0f, r.getY(), false);
+            cg.addColour (0.6, Palette::fireOrange);
+            g.setGradientFill (cg);
+            g.fillRect (bar);
+            g.setColour (juce::Colour (0xfffff0c8));
+            g.fillRect (bar.withHeight (1.0f));
         }
     }
 
@@ -130,7 +120,7 @@ public:
         if (! keyValid || ! (key == lastKey)) { lastKey = key; keyValid = true; repaint(); }
     }
 
-    DbMeter() { setOpaque (true); }
+    DbMeter() { setOpaque (false); }
 
     /** Verticale: picco in alto, due barre che salgono e scala a destra (per le colonne del mixer). */
     void setVertical (bool v) { vertical = v; resized(); repaint(); }
@@ -189,7 +179,6 @@ public:
     void paint (juce::Graphics& g) override
     {
         if (vertical) { paintVertical (g); return; }
-        g.fillAll (Palette::panel);
         auto r = getLocalBounds().toFloat();
         auto text = r.removeFromRight (46.0f);
         r.removeFromRight (4.0f);
@@ -205,8 +194,7 @@ public:
         g.drawText (holdDb <= -60.0f ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centredRight);
 
         auto bars = r.removeFromTop (barsHeight());
-        g.setColour (juce::Colour (0xff050304));
-        g.fillRect (bars);
+        paintTrough (g, bars, false);
         auto barL = bars.removeFromTop (bars.getHeight() * 0.5f).reduced (0.0f, 0.5f), barR = bars.reduced (0.0f, 0.5f);
         const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
         drawBar (g, barL, levelL);
@@ -257,27 +245,35 @@ private:
     static int litCountV (float level, juce::Rectangle<float> r)
     {
         const float litY = yFor (juce::Decibels::gainToDecibels (level, -60.0f), r);
-        int k = 0;
-        for (float y = r.getBottom(); y > r.getY() && y > litY; y -= 4.0f) ++k;
-        return k;
+        return juce::roundToInt ((r.getBottom() - juce::jmax (r.getY(), litY)) * 2.0f);   // mezzo pixel: barra fluida
     }
     static int rmsY (float rms, juce::Rectangle<float> r) { return juce::roundToInt (yFor (juce::Decibels::gainToDecibels (rms, -60.0f), r)); }
 
+    /** Fondo delle barre: vasca scura arrotondata con un velo caldo. */
+    static void paintTrough (juce::Graphics& g, juce::Rectangle<float> r, bool vert)
+    {
+        g.setColour (juce::Colour (0xe6060509));
+        g.fillRoundedRectangle (r.expanded (1.0f), 3.0f);
+        g.setGradientFill (juce::ColourGradient (Palette::fireOrange.withAlpha (0.07f), vert ? 0.0f : r.getX(), vert ? r.getBottom() : 0.0f,
+                                                 Palette::violet.withAlpha (0.05f), vert ? 0.0f : r.getRight(), vert ? r.getY() : 0.0f, false));
+        g.fillRoundedRectangle (r, 2.0f);
+        g.setColour (juce::Colours::white.withAlpha (0.06f));
+        g.drawRoundedRectangle (r.expanded (1.0f), 3.0f, 1.0f);
+    }
+
     void paintVertical (juce::Graphics& g)
     {
-        g.fillAll (Palette::panel);
         auto r = getLocalBounds().toFloat();
         auto text = r.removeFromTop (16.0f);
         const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
         const bool clipping = holdDb >= 0.0f;
-        if (clipping) { g.setColour (Palette::danger); g.fillRect (text); }
+        if (clipping) { g.setColour (Palette::danger); g.fillRoundedRectangle (text.reduced (2.0f, 0.0f), 4.0f); }
         g.setColour (clipping ? juce::Colours::white : Palette::fireYellow);
         g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
         g.drawText (holdDb <= -60.0f ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centred);
 
         auto bars = vBars();
-        g.setColour (juce::Colour (0xff050304));
-        g.fillRect (bars);
+        paintTrough (g, bars, true);
         auto barL = bars.removeFromLeft (bars.getWidth() * 0.5f).reduced (0.5f, 0.0f), barR = bars.reduced (0.5f, 0.0f);
         drawBarV (g, barL, levelL);
         drawBarV (g, barR, levelR);
@@ -313,29 +309,18 @@ private:
     /** Come drawBar, dal basso verso l'alto. */
     void drawBarV (juce::Graphics& g, juce::Rectangle<float> rf, float level)
     {
-        const auto r = rf.toNearestInt();
-        const size_t count = (size_t) (r.getHeight() / 4 + 1);
-        if (segColours.size() != count)
-        {
-            segColours.clear();
-            for (size_t k = 0; k < count; ++k)
-            {
-                const float t = juce::jmin (1.0f, (float) (k * 4) / juce::jmax (1.0f, (float) r.getHeight()));
-                auto c = t < 0.75f ? Palette::fireYellow.interpolatedWith (Palette::fireOrange, t / 0.75f)
-                                   : Palette::fireOrange.interpolatedWith (Palette::fireRed, (t - 0.75f) / 0.25f);
-                segColours.push_back ({ c, c.withAlpha (0.08f).overlaidWith (juce::Colours::transparentBlack) });
-            }
-        }
-        const float litY = yFor (juce::Decibels::gainToDecibels (level, -60.0f), rf);
-        const juce::Colour bg (0xff050304);
-        int k = 0;
-        for (int y = r.getBottom(); y > r.getY(); y -= 4, ++k)
-        {
-            const auto& c = segColours[juce::jmin ((size_t) k, count - 1)];
-            g.setColour ((float) y > litY ? c.lit : bg.overlaidWith (c.unlit));
-            const int h = juce::jmin (3, y - r.getY());
-            g.fillRect (r.getX(), y - h, r.getWidth(), h);
-        }
+        // barra continua (niente trattini): sfumatura giallo -> arancio -> rosso, bordo superiore luminoso
+        const float litY = juce::jmax (rf.getY(), yFor (juce::Decibels::gainToDecibels (level, -60.0f), rf));
+        if (litY >= rf.getBottom() - 0.25f) return;
+        auto lit = rf.withTop (litY);
+        juce::ColourGradient cg (Palette::fireYellow, 0.0f, rf.getBottom(), Palette::fireRed, 0.0f, rf.getY(), false);
+        cg.addColour (0.7, Palette::fireOrange);
+        g.setGradientFill (cg);
+        g.fillRect (lit);
+        g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.28f), lit.getX(), 0.0f, juce::Colours::white.withAlpha (0.0f), lit.getCentreX(), 0.0f, false));
+        g.fillRect (lit);
+        g.setColour (juce::Colour (0xfffff0c8));
+        g.fillRect (lit.withHeight (1.5f));
     }
 
     float barsHeight() const { return juce::jmax (12.0f, (float) getHeight() - 13.0f); }   // il resto e' la scala
@@ -351,9 +336,7 @@ private:
     static int litCount (float level, juce::Rectangle<float> r)
     {
         const float litX = xFor (juce::Decibels::gainToDecibels (level, -60.0f), r);
-        int k = 0;
-        for (float x = r.getX(); x < r.getRight() && x < litX; x += 4.0f) ++k;
-        return k;
+        return juce::roundToInt ((juce::jmin (r.getRight(), litX) - r.getX()) * 2.0f);
     }
 
     static int rmsX (float rms, juce::Rectangle<float> r) { return juce::roundToInt (xFor (juce::Decibels::gainToDecibels (rms, -60.0f), r)); }
@@ -370,28 +353,17 @@ private:
         Coordinate intere e colori precalcolati: riempimenti pieni, senza bordi sfumati da calcolare. */
     void drawBar (juce::Graphics& g, juce::Rectangle<float> rf, float level)
     {
-        const auto r = rf.toNearestInt();
-        if (segColours.size() != (size_t) (r.getWidth() / 4 + 1))
-        {
-            segColours.clear();
-            for (int x = 0; x < r.getWidth(); x += 4)
-            {
-                const float t = (float) x / juce::jmax (1.0f, (float) r.getWidth());
-                auto c = t < 0.75f ? Palette::fireYellow.interpolatedWith (Palette::fireOrange, t / 0.75f)
-                                   : Palette::fireOrange.interpolatedWith (Palette::fireRed, (t - 0.75f) / 0.25f);
-                segColours.push_back ({ c, c.withAlpha (0.08f).overlaidWith (juce::Colours::transparentBlack) });
-            }
-            while (segColours.size() < (size_t) (r.getWidth() / 4 + 1)) segColours.push_back (segColours.empty() ? SegColour {} : segColours.back());
-        }
-        const float litX = xFor (juce::Decibels::gainToDecibels (level, -60.0f), rf);
-        const juce::Colour bg (0xff050304);
-        int k = 0;
-        for (int x = r.getX(); x < r.getRight(); x += 4, ++k)
-        {
-            const auto& c = segColours[(size_t) k];
-            g.setColour ((float) x < litX ? c.lit : bg.overlaidWith (c.unlit));
-            g.fillRect (x, r.getY(), juce::jmin (3, r.getRight() - x), r.getHeight());
-        }
+        const float litX = juce::jmin (rf.getRight(), xFor (juce::Decibels::gainToDecibels (level, -60.0f), rf));
+        if (litX <= rf.getX() + 0.25f) return;
+        auto lit = rf.withRight (litX);
+        juce::ColourGradient cg (Palette::fireYellow, rf.getX(), 0.0f, Palette::fireRed, rf.getRight(), 0.0f, false);
+        cg.addColour (0.7, Palette::fireOrange);
+        g.setGradientFill (cg);
+        g.fillRect (lit);
+        g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.28f), 0.0f, lit.getY(), juce::Colours::white.withAlpha (0.0f), 0.0f, lit.getCentreY(), false));
+        g.fillRect (lit);
+        g.setColour (juce::Colour (0xfffff0c8));
+        g.fillRect (lit.withLeft (litX - 1.5f));
     }
     struct SegColour { juce::Colour lit, unlit; };
     std::vector<SegColour> segColours;
@@ -1245,6 +1217,10 @@ private:
     bool showNoDeviceBanner = false;
     juce::TextButton addRowButton { "Aggiungi traccia" };
     juce::Image logo, watermark, watermarkScaled;   // filigrana gia' alla dimensione di disegno
+    juce::Image backdrop;                  // sfondo con le onde, disegnato una volta per dimensione
+    float backdropScale = 0.0f;
+    juce::Rectangle<int> toolbarGroup;     // riquadro dei pulsanti principali della barra in alto
+    void renderBackdrop (float px);
     juce::Rectangle<float> watermarkDest;
     float watermarkScale = 0.0f;
     juce::Path titlePath;                          // titolo "BACKQUALIZER" come tracciato, creato una volta
@@ -1314,14 +1290,17 @@ private:
             addAndMakeVisible (button);
             text.setFont (juce::FontOptions (13.0f));
             text.setColour (juce::Label::textColourId, Palette::text);
+            setOpaque (false);
             Ui::style (button, "primary");
             button.setColour (juce::TextButton::textColourOffId, juce::Colours::black);
         }
         void paint (juce::Graphics& g) override
         {
-            g.fillAll (Palette::panelLight);
-            g.setColour (Palette::text);
-            g.drawRect (getLocalBounds(), 1);
+            auto r = getLocalBounds().toFloat().reduced (0.5f);
+            g.setColour (juce::Colour (0xf0181522));
+            g.fillRoundedRectangle (r, 10.0f);
+            g.setGradientFill (juce::ColourGradient (Palette::fireOrange, r.getX(), 0.0f, Palette::violet, r.getRight(), 0.0f, false));
+            g.drawRoundedRectangle (r, 10.0f, 1.2f);
         }
         void resized() override
         {

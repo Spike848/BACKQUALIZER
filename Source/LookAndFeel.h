@@ -7,10 +7,11 @@ namespace Palette
 {
     // contrasti pensati per la leggibilita' (testo secondario >= 7:1 sul fondo)
     // stile "terminale": nero, testo bianco, bordi sottili grigi, angoli vivi
-    const juce::Colour background   { 0xff09080a };
-    const juce::Colour panel        { 0xff121014 };
-    const juce::Colour panelLight   { 0xff1d1a20 };
-    const juce::Colour outline      { 0xff2e2a31 };
+    const juce::Colour background   { 0xff0a0910 };
+    const juce::Colour panel        { 0xff15131d };
+    const juce::Colour panelLight   { 0xff201d2b };
+    const juce::Colour outline      { 0xff2f2a3e };
+    const juce::Colour violet       { 0xff9a5cff };   // viola delle onde e del master
     const juce::Colour text         { 0xffffffff };
     const juce::Colour textDim      { 0xffa0a0a0 };
     const juce::Colour focus        { 0xffffd34d };   // anello di focus da tastiera
