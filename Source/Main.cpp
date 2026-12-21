@@ -203,6 +203,11 @@ public:
             quit();
             return;
         }
+        if (args[0] == "--test-chain-preset" && args.size() >= 4)
+        {
+            chainPreset (juce::File (args[1].unquoted()), args[2].unquoted(), juce::File (args[3].unquoted()));
+            return;
+        }
         if (args[0] == "--test-plugin-params" && args.size() >= 3)
         {
             // elenco dei parametri di un plugin esterno (nome, valori di esempio come testo)
@@ -619,6 +624,74 @@ public:
         out.replaceWithData (dst.data(), dst.size() * sizeof (float));
         juce::File (out.getFullPathName() + ".lat").replaceWithText (juce::String (p->getLatencySamples()));
         return true;
+    }
+
+    /** --test-chain-preset: legge la catena di una traccia da una sessione (solo lettura) e scrive i parametri dei plugin
+        esterni accesi; con BQ_CHAIN_OUT scrive anche il .bmfx con i cloni a bassa latenza al posto di ERA5 e Pro-MB. */
+    void chainPreset (const juce::File& session, const juce::String& trackName, const juce::File& log)
+    {
+        juce::String s;
+        auto root = juce::XmlDocument::parse (session);
+        juce::XmlElement* track = nullptr;
+        if (root != nullptr)
+            for (auto* t : root->getChildWithTagNameIterator ("TRACK"))
+                if (t->getStringAttribute ("name") == trackName) track = t;
+        if (track == nullptr) { log.replaceWithText ("traccia non trovata"); quit(); return; }
+        juce::AudioPluginFormatManager fm;
+        juce::addDefaultFormatsToManager (fm);
+        auto outChain = std::make_unique<juce::XmlElement> ("BMLIVE_FXCHAIN");
+        outChain->setAttribute ("version", 1);
+        const auto setsEnv = juce::SystemStats::getEnvironmentVariable ("BQ_CHAIN_SETS", "");   // "nome|guid|id=v,id=v;..."
+        for (auto* sl : track->getChildWithTagNameIterator ("SLOT"))
+        {
+            if (sl->getBoolAttribute ("bypass")) continue;
+            auto* d = sl->getChildByName ("PLUGIN");
+            juce::PluginDescription desc;
+            if (d == nullptr || ! desc.loadFromXml (*d)) continue;
+            s << "== " << desc.name << " (" << desc.pluginFormatName << ")\n";
+            // sostituzione con un effetto integrato?
+            juce::String repl;
+            for (auto& e : juce::StringArray::fromTokens (setsEnv, ";", ""))
+                if (e.upToFirstOccurrenceOf ("|", false, false) == desc.name) repl = e.fromFirstOccurrenceOf ("|", false, false);
+            if (desc.pluginFormatName != "Audition")
+            {
+                juce::MemoryBlock st; st.fromBase64Encoding (sl->getStringAttribute ("state"));
+                juce::String err;
+                auto p = fm.createPluginInstance (desc, 48000.0, 256, err);
+                if (p != nullptr)
+                {
+                    p->setStateInformation (st.getData(), (int) st.getSize());
+                    auto& params = p->getParameters();
+                    for (int i = 0; i < params.size(); ++i)
+                        s << "  [" << i << "] " << params[i]->getName (80) << " = " << params[i]->getCurrentValueAsText() << " (" << juce::String (params[i]->getValue(), 5) << ")\n";
+                }
+                else s << "  non caricato: " << err << "\n";
+            }
+            if (repl.isNotEmpty())
+            {
+                const auto guid = repl.upToFirstOccurrenceOf ("|", false, false);
+                if (auto* info = AuditionFx::findByGuid (guid))
+                {
+                    auto fx = AuditionFx::create (AuditionFx::describe (*info));
+                    for (auto& kv : juce::StringArray::fromTokens (repl.fromFirstOccurrenceOf ("|", false, false), ",", ""))
+                        for (auto* q : fx->getParameters())
+                            if (auto* rq = dynamic_cast<juce::RangedAudioParameter*> (q); rq != nullptr && rq->getParameterID() == kv.upToFirstOccurrenceOf ("=", false, false))
+                                rq->setValueNotifyingHost (rq->convertTo0to1 (kv.fromFirstOccurrenceOf ("=", false, false).getFloatValue()));
+                    juce::MemoryBlock mb; fx->getStateInformation (mb);
+                    auto* e = outChain->createNewChildElement ("SLOT");
+                    e->setAttribute ("bypass", 0);
+                    e->addChildElement (AuditionFx::describe (*info).createXml().release());
+                    e->setAttribute ("state", mb.toBase64Encoding());
+                    s << "  -> sostituito con " << info->name << "\n";
+                    continue;
+                }
+            }
+            outChain->addChildElement (new juce::XmlElement (*sl));
+        }
+        const auto outPath = juce::SystemStats::getEnvironmentVariable ("BQ_CHAIN_OUT", "");
+        if (outPath.isNotEmpty()) outChain->writeTo (juce::File (outPath));
+        log.replaceWithText (s);
+        quit();
     }
     void pluginParams (const juce::String& path, const juce::File& out)
     {
