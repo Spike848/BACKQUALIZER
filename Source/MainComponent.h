@@ -1301,6 +1301,12 @@ public:
     void checkCrashedPlugins();
     bool logoTextVisible = true;
     int currentXRuns();
+    /** Registrazione di diagnosi di una traccia (menu della traccia): 20 s, poi i file vanno sul Desktop. */
+    void startDiagnosis (Track& t);
+    void saveDiagnosisIfReady();
+    String diagTrackName;
+    int diagXRuns = 0, diagOverloads = 0;
+    uint32 diagStartMs = 0;
     PluginSlot* worstSlotForPanel = nullptr;
     const void* worstInstanceForPanel = nullptr;
     juce::String worstTrackForPanel;

@@ -574,6 +574,8 @@ void TrackRow::showTrackMenu()
     m.addItem (6, "Importa preset Equalizer APO (.txt)...");
     m.addItem (7, "Importa preset da alternare (menu Preset della traccia)...");
     m.addSeparator();
+    m.addItem (8, "Registra diagnosi audio (20 s, sul Desktop)");
+    m.addSeparator();
     m.addItem (4, "Elimina traccia");
     m.showMenuAsync (PopupMenu::Options(), [this, safe = Component::SafePointer<TrackRow> (this)] (int r)
     {
@@ -585,6 +587,7 @@ void TrackRow::showTrackMenu()
         if (r == 5) owner.showChainPresetMenu (track, nameLabel);
         if (r == 6) owner.importApoInto (track);
         if (r == 7) owner.importTrackPresets (track);
+        if (r == 8) owner.startDiagnosis (track);
     });
 }
 
@@ -2722,8 +2725,66 @@ void MainComponent::updateWatermark (float px)
     watermarkScaled = watermark.rescaled (w, h, Graphics::highResamplingQuality);
 }
 
+void MainComponent::startDiagnosis (Track& t)
+{
+    diagTrackName = t.name;
+    diagXRuns = currentXRuns();
+    diagOverloads = engine.overloads.load();
+    diagStartMs = Time::getMillisecondCounter();
+    AudioEngine::diag.start (t.uid, engine.getSampleRate());
+    AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Diagnosi audio",
+        "Registrazione di 20 secondi della traccia \"" + t.name + "\" avviata: canta o parla come al solito.\n"
+        "Alla fine trovi la cartella \"Diagnosi BACKQUALIZER\" sul Desktop.");
+}
+
+void MainComponent::saveDiagnosisIfReady()
+{
+    auto& d = AudioEngine::diag;
+    if (! d.finished()) return;
+    d.uid = -1;
+    const auto dir = File::getSpecialLocation (File::userDesktopDirectory).getChildFile ("Diagnosi BACKQUALIZER")
+                         .getChildFile (Time::getCurrentTime().formatted ("%Y-%m-%d %H-%M-%S"));
+    dir.createDirectory();
+    const char* names[] = { "1 ingresso traccia.wav", "2 dopo il primo effetto.wav", "3 uscita catena.wav" };
+    WavAudioFormat wav;
+    for (int k = 0; k < 3; ++k)
+    {
+        AudioBuffer<float> buf (2, d.length);
+        buf.copyFrom (0, 0, d.ch[(size_t) (2 * k)].data(), d.length);
+        buf.copyFrom (1, 0, d.ch[(size_t) (2 * k + 1)].data(), d.length);
+        auto out = dir.getChildFile (names[k]).createOutputStream();
+        if (out == nullptr) continue;
+        std::unique_ptr<OutputStream> os (out.release());
+        if (auto w = std::unique_ptr<AudioFormatWriter> (wav.createWriterFor (os.get(), d.sampleRate, 2, 32, {}, 0)))
+        {
+            os.release();
+            w->writeFromAudioSampleBuffer (buf, 0, d.length);
+        }
+    }
+    std::map<int, int> sizes;
+    for (int i = 0; i < d.numBlocks.load(); ++i) ++sizes[d.blocks[(size_t) i]];
+    String log;
+    log << "Traccia: " << diagTrackName << "\nFrequenza: " << d.sampleRate << " Hz\nDurata reale: "
+        << String ((Time::getMillisecondCounter() - diagStartMs) / 1000.0, 2) << " s (audio registrato " << d.seconds << " s)\n"
+        << "Blocchi: " << d.numBlocks.load() << "\nDimensioni dei blocchi (campioni: quante volte):";
+    for (auto& [n, c] : sizes) log << " " << n << ":" << c;
+    log << "\nBlocchi con cambio di catena in corso: " << d.fadeBlocks.load()
+        << "\nBlocchi in pausa (traccia sospesa): " << d.sleepBlocks.load()
+        << "\nBuchi del driver (xrun) durante la registrazione: " << (currentXRuns() - diagXRuns)
+        << "\nBlocchi troppo lenti durante la registrazione: " << (engine.overloads.load() - diagOverloads)
+        << "\nCatena:";
+    for (auto& t : engine.getTracks())
+        if (t->name == diagTrackName)
+            for (auto& s : t->plugins)
+                log << "\n  " << (s->bypassed.load() ? "(spento) " : "") << (s->instance != nullptr ? s->instance->getName() : String ("?"))
+                    << "  latenza " << (s->instance != nullptr ? s->instance->getLatencySamples() : 0);
+    dir.getChildFile ("4 registro.txt").replaceWithText (log);
+    dir.revealToUser();
+}
+
 void MainComponent::timerCallback()
 {
+    saveDiagnosisIfReady();
     // modifiche fatte nelle finestre dei plugin: contano anche con la finestra principale nella tray
     if (pluginWatcher.changed.exchange (false)) markDirty();
 

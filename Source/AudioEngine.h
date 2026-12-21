@@ -458,6 +458,46 @@ struct Track
 };
 
 //==============================================================================
+/** Registrazione di diagnosi di una traccia (20 s): ingresso della catena, uscita del primo effetto attivo e uscita
+    della catena, piu' la dimensione di ogni blocco. Memoria preparata dal message thread; il thread audio scrive
+    soltanto finche' c'e' spazio, poi il message thread salva i file (vedi MainComponent). */
+struct DiagRecorder
+{
+    static constexpr int seconds = 20, maxBlocks = 100000;
+    std::vector<float> ch[6];
+    std::vector<int> blocks;
+    std::atomic<int> uid { -1 }, pos { 0 }, numBlocks { 0 }, fadeBlocks { 0 }, sleepBlocks { 0 };
+    int length = 0;
+    double sampleRate = 48000.0;
+    void start (int trackUid, double sr)
+    {
+        uid = -1;
+        sampleRate = sr;
+        length = (int) (sr * seconds);
+        for (auto& c : ch) c.assign ((size_t) length, 0.0f);
+        blocks.assign ((size_t) maxBlocks, 0);
+        pos = 0; numBlocks = 0; fadeBlocks = 0; sleepBlocks = 0;
+        uid = trackUid;
+    }
+    bool active (int trackUid) const noexcept { return uid.load (std::memory_order_acquire) == trackUid && pos.load (std::memory_order_relaxed) < length; }
+    bool finished() const noexcept { return uid.load() >= 0 && pos.load() >= length; }
+    /** k = 0 ingresso, 1 dopo il primo effetto, 2 uscita; la posizione avanza con k = 2. */
+    void write (int k, const juce::AudioBuffer<float>& b, int n) noexcept
+    {
+        const int p = pos.load (std::memory_order_relaxed);
+        const int m = juce::jmin (n, length - p);
+        if (m <= 0) return;
+        for (int c = 0; c < 2; ++c) std::memcpy (ch[(size_t) (2 * k + c)].data() + p, b.getReadPointer (c), sizeof (float) * (size_t) m);
+        if (k == 2)
+        {
+            const int nb = numBlocks.load (std::memory_order_relaxed);
+            if (nb < maxBlocks) { blocks[(size_t) nb] = n; numBlocks.store (nb + 1, std::memory_order_relaxed); }
+            pos.store (p + m, std::memory_order_release);
+        }
+    }
+};
+
+//==============================================================================
 /** Presa per l'analizzatore: il thread audio copia qui (in mono) l'uscita della traccia scelta dall'interfaccia.
     Un solo scrittore (la traccia con uid uguale); l'interfaccia legge gli ultimi campioni senza lock (solo grafica). */
 struct AnalysisTap
@@ -1140,6 +1180,7 @@ private:
                 t.sleepProbe += n;
                 if (t.sleepProbe < (int) (0.25 * sampleRate))
                 {
+                    if (diag.active (t.uid)) diag.sleepBlocks.fetch_add (1, std::memory_order_relaxed);
                     for (auto& s : t.plugins) s->cpuLoad = 0.0f;
                     b.clear (0, 0, n);
                     b.clear (1, 0, n);
@@ -1150,7 +1191,10 @@ private:
                 t.sleepProbe = 0;
             }
 
-            processWithFade (t, n);
+            const bool diagOn = diag.active (t.uid);
+            if (diagOn) { diag.write (0, b, n); diag.write (1, b, n); if (t.fadeLeft.load() > 0) diag.fadeBlocks.fetch_add (1, std::memory_order_relaxed); }
+            processWithFade (t, n, diagOn);
+            if (diagOn) diag.write (2, b, n);
 
             if (sleepOn)
             {
@@ -1412,12 +1456,12 @@ private:
     void processPlugins (Track& t, int n) { processChain (t.plugins, t.buffer, t.midi, n); }
 
     /** Catena nuova + catena vecchia in dissolvenza incrociata (dopo un cambio di preset). */
-    void processWithFade (Track& t, int n)
+    void processWithFade (Track& t, int n, bool diagMid = false)
     {
         const int left = t.fadeLeft.load();
         if (left <= 0 || n > t.fadeBuffer.getNumSamples())
         {
-            processChain (t.plugins, t.buffer, t.midi, n);
+            processChain (t.plugins, t.buffer, t.midi, n, diagMid);
             return;
         }
         auto& b = t.buffer;
@@ -1425,7 +1469,7 @@ private:
         f.copyFrom (0, 0, b, 0, 0, n);
         f.copyFrom (1, 0, b, 1, 0, n);
         processChain (t.fadingPlugins, f, t.midi, n);
-        processChain (t.plugins, b, t.midi, n);
+        processChain (t.plugins, b, t.midi, n, diagMid);
         // curve lineari: le due catene ricevono lo stesso ingresso (segnali simili), cosi' il volume resta costante
         const float len = (float) t.fadeLength;
         for (int c = 0; c < 2; ++c)
@@ -1441,8 +1485,9 @@ private:
         t.fadeLeft = juce::jmax (0, left - n);
     }
 
-    void processChain (std::vector<std::unique_ptr<PluginSlot>>& chain, juce::AudioBuffer<float>& b, juce::MidiBuffer& midi, int n)
+    void processChain (std::vector<std::unique_ptr<PluginSlot>>& chain, juce::AudioBuffer<float>& b, juce::MidiBuffer& midi, int n, bool diagMid = false)
     {
+        bool firstDone = false;
         const double blockSeconds = n / juce::jmax (1.0, sampleRate);
         // media del carico con costante di tempo ~0,3 s, qualunque sia la durata del blocco
         const float cpuAlpha = (float) juce::jmin (1.0, blockSeconds / 0.3);
@@ -1498,6 +1543,7 @@ private:
 
             if (s->numOuts == 1)
                 b.copyFrom (1, 0, b, 0, 0, n);
+            if (diagMid && ! firstDone) { firstDone = true; diag.write (1, b, n); }   // uscita del primo effetto attivo
         }
     }
 
@@ -1549,6 +1595,7 @@ private:
     }
 public:
     static inline AnalysisTap analysisTap;   // analizzatore dell'interfaccia
+    static inline DiagRecorder diag;         // registrazione di diagnosi (menu della traccia)
 private:
 
     void prepareTrack (Track& t) const
