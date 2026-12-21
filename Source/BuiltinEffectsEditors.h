@@ -7,7 +7,7 @@ namespace AuditionFx
     class WiderEditor : public EditorBase
     {
     public:
-        explicit WiderEditor (StereoWider& w) : EditorBase (w, 560, 240), p (w)
+        explicit WiderEditor (StereoWider& w) : EditorBase (w, 800, 306), p (w)
         {
             rows = { &knob (*w.width, "Larghezza"), &knob (*w.bassFreq, "Bassi in mono sotto"),
                      &knob (*w.outGain, "Guadagno di output") };
@@ -18,12 +18,12 @@ namespace AuditionFx
         void refresh() override { rows[1]->setEnabled (p.bassMono->get()); }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (22);
-            placeKnobs (rows, r.removeFromTop (112), 140);
+            auto r = splitOrb (content(), content().getHeight());
             r.removeFromTop (6);
-            monoBtn->setBounds (r.removeFromTop (28).withSizeKeepingCentre (380, 28));
-            meter = r.removeFromTop (36).reduced (40, 10).toFloat();
+            placeKnobs (rows, r.removeFromTop (140), 145);
+            r.removeFromTop (8);
+            monoBtn->setBounds (r.removeFromTop (30).withSizeKeepingCentre (400, 30));
+            meter = r.removeFromTop (40).reduced (20, 12).toFloat();
         }
         void paintExtra (Graphics& g) override
         {
@@ -135,7 +135,7 @@ namespace AuditionFx
     class DeEsserEditor : public EditorBase
     {
     public:
-        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 620, 370), p (d)
+        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 1000, 414), p (d)
         {
             detectBox = &combo (*d.detect);
             modeBox = &combo (*d.mode);
@@ -156,22 +156,21 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (18);
-            auto m = r.removeFromTop (34);
-            detectLabel = m.removeFromLeft (150);
-            detectBox->setBounds (m.reduced (6, 4).withWidth (400));
-            m = r.removeFromTop (34);
-            modeLabel = m.removeFromLeft (150);
-            modeBox->setBounds (m.reduced (6, 4).withWidth (400));
-            r.removeFromTop (6);
-            placeKnobs (rows, r.removeFromTop (112), 120);
-            listenBtn->setBounds (r.removeFromTop (30).withSizeKeepingCentre (380, 30));
+            auto r = splitOrb (content(), content().getHeight() - 20);
+            auto m = r.removeFromTop (36);
+            detectLabel = m.removeFromLeft (100);
+            detectBox->setBounds (m.reduced (6, 4));
+            m = r.removeFromTop (36);
+            modeLabel = m.removeFromLeft (100);
+            modeBox->setBounds (m.reduced (6, 4));
+            r.removeFromTop (4);
+            placeKnobs (rows, r.removeFromTop (116), 120);
+            listenBtn->setBounds (r.removeFromTop (32).withSizeKeepingCentre (420, 32));
             auto ml = r.removeFromTop (26);
-            meterLabel = ml.removeFromLeft (150);
+            meterLabel = ml.removeFromLeft (100);
             meter = ml.reduced (6, 8).withHeight (10).toFloat();
             auto al = r.removeFromTop (26);
-            actLabel = al.removeFromLeft (150);
+            actLabel = al.removeFromLeft (100);
             activity = al.reduced (6, 8).withHeight (10).toFloat();
         }
         void paintExtra (Graphics& g) override
@@ -211,7 +210,7 @@ namespace AuditionFx
     class NoiseReductionEditor : public EditorBase
     {
     public:
-        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 600, 420), p (n)
+        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 920, 414), p (n)
         {
             modeBox = &combo (*n.mode);
             levelBox = &combo (*n.intensity);
@@ -231,17 +230,16 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (18);
-            auto row = [&r] (Rectangle<int>& label) { auto x = r.removeFromTop (38); label = x.removeFromLeft (150); return x.reduced (6, 5); };
-            modeBox->setBounds (row (modeLabel).withWidth (370));
-            levelBox->setBounds (row (levelLabel).withWidth (370));
-            chBox->setBounds (row (chLabel).withWidth (370));
-            postBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (156));
-            r.removeFromTop (6);
-            placeKnobs ({ gateKnob, mix }, r.removeFromTop (112), 140);
-            meter = r.removeFromTop (30).reduced (60, 8).withHeight (12).toFloat();
-            info = r.removeFromTop (40).reduced (60, 0);
+            auto r = splitOrb (content(), content().getHeight());
+            auto row = [&r] (Rectangle<int>& label) { auto x = r.removeFromTop (38); label = x.removeFromLeft (100); return x.reduced (6, 4); };
+            modeBox->setBounds (row (modeLabel));
+            levelBox->setBounds (row (levelLabel));
+            chBox->setBounds (row (chLabel));
+            postBtn->setBounds (r.removeFromTop (32).withTrimmedLeft (100));
+            r.removeFromTop (4);
+            placeKnobs ({ gateKnob, mix }, r.removeFromTop (124), 150);
+            meter = r.removeFromTop (30).reduced (20, 8).withHeight (12).toFloat();
+            info = r.removeFromTop (40).reduced (20, 0);
         }
         void paintExtra (Graphics& g) override
         {
@@ -276,7 +274,7 @@ namespace AuditionFx
     class VoiceDeepenerEditor : public EditorBase
     {
     public:
-        explicit VoiceDeepenerEditor (VoiceDeepener& v) : EditorBase (v, 520, 250), p (v)
+        explicit VoiceDeepenerEditor (VoiceDeepener& v) : EditorBase (v, 780, 316), p (v)
         {
             amt = &knob (*v.amount, "Intensita'");
             amt->setTooltip ("0% = invariato. 50% = mezzo semitono sotto, bassi piu' pieni, voce piu' costante; 100% = un semitono sotto.");
@@ -287,12 +285,10 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (18);
-            auto x = r.removeFromTop (38); modeLabel = x.removeFromLeft (150); modeBox->setBounds (x.reduced (6, 5).withWidth (300));
-            r.removeFromTop (6);
-            placeKnobs ({ amt, gain }, r.removeFromTop (112), 150);
-            r.removeFromTop (6);
+            auto r = splitOrb (content(), content().getHeight());
+            auto x = r.removeFromTop (38); modeLabel = x.removeFromLeft (100); modeBox->setBounds (x.reduced (6, 4).withWidth (300));
+            r.removeFromTop (4);
+            placeKnobs ({ amt, gain }, r.removeFromTop (160), 170);
             info = r.removeFromTop (36);
         }
         void paintExtra (Graphics& g) override
@@ -326,7 +322,7 @@ namespace AuditionFx
     class DynamicBandEditor : public EditorBase
     {
     public:
-        explicit DynamicBandEditor (DynamicBand& d) : EditorBase (d, 600, 330), p (d)
+        explicit DynamicBandEditor (DynamicBand& d) : EditorBase (d, 960, 336), p (d)
         {
             rows = { &knob (*d.lowF, "Inizio banda"), &knob (*d.highF, "Fine banda"),
                      &knob (*d.threshold, "Soglia"), &knob (*d.range, "Range"),
@@ -341,12 +337,11 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (18);
-            placeKnobs ({ rows.begin(), rows.begin() + 5 }, r.removeFromTop (112), 112);
-            r.removeFromTop (8);
-            placeKnobs ({ rows.begin() + 5, rows.end() }, r.removeFromTop (112), 112);
-            r.removeFromTop (8);
+            auto r = splitOrb (content(), content().getHeight());
+            placeKnobs ({ rows.begin(), rows.begin() + 5 }, r.removeFromTop (118), 118);
+            r.removeFromTop (4);
+            placeKnobs ({ rows.begin() + 5, rows.end() }, r.removeFromTop (118), 118);
+            r.removeFromTop (4);
             info = r.removeFromTop (36);
         }
         void paintExtra (Graphics& g) override
@@ -375,7 +370,7 @@ namespace AuditionFx
     class PitchCorrectorEditor : public EditorBase, public TooltipClient
     {
     public:
-        explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 640, 540), p (a)
+        explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 940, 620), p (a)
         {
             keyBox = &combo (*a.key);
             scaleBox = &combo (*a.scale);
@@ -398,60 +393,67 @@ namespace AuditionFx
             rows[4]->setTooltip ("Frequenza del La di riferimento (440 Hz standard). Cambiala solo se la base e' accordata diversamente (es. 432 o 442 Hz).");
             rows[7]->setTooltip ("Volume in uscita dall'autotune (0 dB = invariato).");
             scaleBox->setTooltip (tipScale);
+            rows[0]->getProperties().set ("bq.big", true);
+            rows[2]->getProperties().set ("bq.big", true);
             resized();
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (18);
-            auto comboRow = [&] (ComboBox* c, Rectangle<int>& lab)
+            auto all = content();
+            auto top = all.removeFromTop (330);
+            auto r = splitOrb (top, 330);
+            // come metaTune: Speed e Amount grandi, Sustain piccola in mezzo
+            auto big = r.removeFromTop (176);
+            const int bw = big.getWidth();
+            placeKnob (*rows[0], big.removeFromLeft (bw * 38 / 100).withSizeKeepingCentre (170, 170));
+            placeKnob (*rows[2], big.removeFromRight (bw * 38 / 100).withSizeKeepingCentre (170, 170));
+            placeKnob (*rows[1], big.withSizeKeepingCentre (104, 104).translated (0, -26));
+            r.removeFromTop (2);
+            placeKnobs ({ rows[3], rows[4], rows[5], rows[6], rows[7] }, r.removeFromTop (112), 108);
+            all.removeFromTop (8);
+            auto strip = all.removeFromTop (54);
+            const int cw = strip.getWidth() / 4;
+            auto cell = [&] (ComboBox* c, Rectangle<int>& lab)
             {
-                auto x = r.removeFromTop (34); lab = x.removeFromLeft (150); c->setBounds (x.reduced (6, 4).withWidth (300));
+                auto x = strip.removeFromLeft (cw).reduced (8, 0);
+                lab = x.removeFromTop (18);
+                c->setBounds (x.withHeight (32));
             };
-            comboRow (keyBox, keyLab); comboRow (scaleBox, scaleLab);
-            {
-                auto x = r.removeFromTop (34); notesLab = x.removeFromLeft (150);
-                notesArea = x.reduced (6, 4).withWidth (12 * 34);
-            }
-            comboRow (stabBox, stabLab); comboRow (rangeBox, rangeLab);
-            r.removeFromTop (6);
-            placeKnobs ({ rows.begin(), rows.begin() + 4 }, r.removeFromTop (108), 130);
-            r.removeFromTop (4);
-            placeKnobs ({ rows.begin() + 4, rows.end() }, r.removeFromTop (108), 130);
-            r.removeFromTop (6);
-            noteArea = r.removeFromTop (30).withTrimmedLeft (156);
-            meter = r.removeFromTop (16).withTrimmedLeft (156).withWidth (370).reduced (6, 2).toFloat();
-            info = r.removeFromTop (18).withTrimmedLeft (156);
+            cell (keyBox, keyLab); cell (scaleBox, scaleLab); cell (stabBox, stabLab); cell (rangeBox, rangeLab);
+            all.removeFromTop (10);
+            notesArea = all.removeFromTop (120).reduced (4, 0);
+            notesLab = {};
+            all.removeFromTop (8);
+            auto bot = all.removeFromTop (30);
+            noteArea = bot.removeFromLeft (bot.getWidth() / 2).withTrimmedLeft (70);
+            meter = bot.withTrimmedLeft (100).reduced (6, 9).toFloat();
+            info = all.removeFromTop (18).withTrimmedLeft (bot.getX() + 106 - all.getX());
         }
         void paintExtra (Graphics& g) override
         {
-            g.setColour (Palette::text);
-            g.setFont (uiFont (13.0f));
-            g.drawText ("Tonalita':", keyLab, Justification::centredRight);
-            g.drawText ("Scala:", scaleLab, Justification::centredRight);
-            g.drawText ("Note stabilizer:", stabLab, Justification::centredRight);
-            g.drawText ("Note attive:", notesLab, Justification::centredRight);
+            g.setColour (Palette::textDim);
+            g.setFont (uiFont (12.0f, Font::bold));
+            g.drawText ("TONALITA'", keyLab.withTrimmedLeft (10), Justification::centredLeft);
+            g.drawText ("SCALA", scaleLab.withTrimmedLeft (10), Justification::centredLeft);
+            g.drawText ("NOTE STABILIZER", stabLab.withTrimmedLeft (10), Justification::centredLeft);
+            g.drawText ("VOCE", rangeLab.withTrimmedLeft (10), Justification::centredLeft);
             // tasti delle note: pieni = attive (dalla scala scelta o personalizzate), nota rilevata sottolineata
             const int act = p.activeNotes();
             const int heard = p.meterA.load() >= 0.0f ? ((int) std::round (p.meterA.load()) % 12 + 12) % 12 : -1;
-            for (int k = 0; k < 12; ++k)
-            {
-                const auto cell = noteCell (k).toFloat();
-                const bool on = ((act >> k) & 1) != 0;
-                PluginLook::pill (g, cell.reduced (2.0f, 3.0f), on, false, false, k == heard ? 1.0f : 0.0f, glow(), true);
-                g.setColour (on ? Colours::white : Palette::textDim);
-                g.setFont (uiFont (12.0f, Font::bold));
-                g.drawText (PitchCorrector::noteClass (k), cell.toNearestInt(), Justification::centred);
-                if (k == heard) { g.setColour (on ? Colours::white : Palette::accent); g.fillRect (cell.reduced (5.0f, 0.0f).removeFromBottom (3.0f).translated (0.0f, -2.0f)); }
-            }
-            g.setColour (Palette::text);
-            g.setFont (uiFont (13.0f));
-            g.drawText ("Voce:", rangeLab, Justification::centredRight);
+            // tastiera: tasti accesi in arancio = note attive, la nota cantata brilla
+            PluginLook::panelBox (g, notesArea.toFloat().expanded (6.0f, 6.0f));
+            for (int pass = 0; pass < 2; ++pass)
+                for (int k = 0; k < 12; ++k)
+                {
+                    const bool black = isBlack (k);
+                    if (black != (pass == 1)) continue;
+                    drawKey (g, noteCell (k).toFloat(), k, black, ((act >> k) & 1) != 0, k == heard, k == hoverKey);
+                }
 
             g.setColour (Palette::text);
             g.setFont (uiFont (13.0f));
-            g.drawText ("Nota:", noteArea.withX (14).withWidth (136), Justification::centredRight);
-            g.drawText ("Correzione:", meter.toNearestInt().withX (14).withWidth (136).withSizeKeepingCentre (136, 18), Justification::centredRight);
+            g.drawText ("Nota:", noteArea.withX (noteArea.getX() - 70).withWidth (62), Justification::centredRight);
+            g.drawText ("Correzione:", Rectangle<float> (meter.getX() - 96.0f, meter.getCentreY() - 9.0f, 88.0f, 18.0f).toNearestInt(), Justification::centredRight);
             const float note = p.meterA.load(), target = p.meterC.load(), cents = p.meterB.load();
             g.setFont (uiFont (20.0f, Font::bold));
             String s = "--";
@@ -482,12 +484,56 @@ namespace AuditionFx
             }
             const int act = p.activeNotes();
             const int heard = p.meterA.load() >= 0.0f ? ((int) std::round (p.meterA.load()) % 12 + 12) % 12 : -1;
-            if (act != lastAct || heard != lastHeard) { lastAct = act; lastHeard = heard; repaint (notesArea.expanded (2)); }
+            if (act != lastAct || heard != lastHeard) { lastAct = act; lastHeard = heard; repaint (notesArea.expanded (8)); }
         }
         void mouseDown (const MouseEvent& e) override
         {
-            for (int k = 0; k < 12; ++k)
-                if (noteCell (k).contains (e.getPosition())) { toggleNote (k); return; }
+            const int k = keyAt (e.getPosition());
+            if (k >= 0) toggleNote (k);
+        }
+        void mouseMove (const MouseEvent& e) override
+        {
+            const int k = keyAt (e.getPosition());
+            if (k != hoverKey) { hoverKey = k; repaint (notesArea.expanded (8)); }
+        }
+        void mouseExit (const MouseEvent&) override { if (hoverKey >= 0) { hoverKey = -1; repaint (notesArea.expanded (8)); } }
+        static bool isBlack (int k) { return k == 1 || k == 3 || k == 6 || k == 8 || k == 10; }
+        int keyAt (Point<int> pos) const
+        {
+            for (int k = 0; k < 12; ++k) if (isBlack (k) && noteCell (k).contains (pos)) return k;
+            for (int k = 0; k < 12; ++k) if (! isBlack (k) && noteCell (k).contains (pos)) return k;
+            return -1;
+        }
+        void drawKey (Graphics& g, Rectangle<float> r, int k, bool black, bool on, bool heard, bool hot)
+        {
+            using namespace Palette;
+            const float gl = glow();
+            Path key; key.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 5.0f, 5.0f, false, false, true, true);
+            if (heard)
+            {
+                g.setColour (accent.withAlpha (0.25f + 0.25f * gl)); g.fillRoundedRectangle (r.expanded (6.0f), 10.0f);
+                g.setColour (accent.withAlpha (0.45f + 0.35f * gl)); g.fillRoundedRectangle (r.expanded (2.5f), 7.0f);
+            }
+            if (black)
+                g.setGradientFill (on ? ColourGradient (Colour (0xffd8661c), 0, r.getY(), Colour (0xff5a1e06), 0, r.getBottom(), false)
+                                      : ColourGradient (Colour (0xff2c2c30), 0, r.getY(), Colour (0xff0e0e10), 0, r.getBottom(), false));
+            else
+                g.setGradientFill (on ? ColourGradient (Colour (0xffffd3a0), 0, r.getY(), accent.interpolatedWith (accentDeep, 0.35f), 0, r.getBottom(), false)
+                                      : ColourGradient (Colour (0xff6c6c72), 0, r.getY(), Colour (0xff3a3a3f), 0, r.getBottom(), false));
+            g.fillPath (key);
+            if (heard)
+            {
+                g.setGradientFill (ColourGradient (Colour (0xffffe9cc).withAlpha (0.85f), r.getCentreX(), r.getBottom() - 8.0f, accentLight.withAlpha (0.0f), r.getCentreX(), r.getY() + r.getHeight() * 0.25f, false));
+                g.fillPath (key);
+            }
+            if (hot) { g.setColour (Colours::white.withAlpha (0.12f)); g.fillPath (key); }
+            g.setColour (Colours::black.withAlpha (0.8f));
+            g.strokePath (key, PathStrokeType (1.0f));
+            g.setColour (Colour (0x30ffffff));
+            g.drawHorizontalLine ((int) r.getY() + 1, r.getX() + 2.0f, r.getRight() - 2.0f);
+            g.setColour (on ? (black ? Colours::white : Colour (0xff3a1204)) : (black ? textDim : Colour (0xffd8d8dc)));
+            g.setFont (uiFont (black ? 11.0f : 13.0f, Font::bold));
+            g.drawText (PitchCorrector::noteClass (k), r.withTrimmedBottom (6.0f).toNearestInt(), Justification::centredBottom);
         }
         /** Un clic su una nota: si passa alla scala personalizzata (partendo dalle note della scala attuale) e la nota cambia. */
         void toggleNote (int k)
@@ -508,7 +554,16 @@ namespace AuditionFx
             setBool (*p.notes[(size_t) k], ! p.notes[(size_t) k]->get());
             repaint (notesArea.expanded (2));
         }
-        Rectangle<int> noteCell (int k) const { return notesArea.withWidth (32).translated (k * 34, 0); }
+        Rectangle<int> noteCell (int k) const
+        {
+            static const int whiteIdx[12] = { 0, -1, 1, -1, 2, 3, -1, 4, -1, 5, -1, 6 };
+            static const int blackAfter[12] = { -1, 0, -1, 1, -1, -1, 3, -1, 4, -1, 5, -1 };
+            const float ww = (float) notesArea.getWidth() / 7.0f, x0 = (float) notesArea.getX();
+            if (whiteIdx[k] >= 0)
+                return Rectangle<float> (x0 + (float) whiteIdx[k] * ww, (float) notesArea.getY(), ww, (float) notesArea.getHeight()).reduced (1.0f, 0.0f).toNearestInt();
+            const float bw = ww * 0.58f;
+            return Rectangle<float> (x0 + (float) (blackAfter[k] + 1) * ww - bw * 0.5f, (float) notesArea.getY(), bw, (float) notesArea.getHeight() * 0.6f).toNearestInt();
+        }
 
         /** Nuvolette delle parti disegnate (etichette dei menu, tasti delle note, indicatori). */
         String getTooltip() override
@@ -534,7 +589,7 @@ namespace AuditionFx
         ComboBox *keyBox = nullptr, *scaleBox = nullptr, *rangeBox = nullptr, *stabBox = nullptr;
         std::vector<Slider*> rows;
         Rectangle<int> keyLab, scaleLab, rangeLab, stabLab, noteArea, info, notesLab, notesArea;
-        int lastAct = -1, lastHeard = -2;
+        int lastAct = -1, lastHeard = -2, hoverKey = -1;
         Rectangle<float> meter;
         float lastA = std::numeric_limits<float>::quiet_NaN(), lastC = lastA, lastT = lastA;
         int lastLat = -1;
@@ -543,7 +598,7 @@ namespace AuditionFx
     class VoiceRestoreEditor : public EditorBase, public TooltipClient
     {
     public:
-        explicit VoiceRestoreEditor (VoiceRestore& v) : EditorBase (v, 660, 560), p (v)
+        explicit VoiceRestoreEditor (VoiceRestore& v) : EditorBase (v, 920, 616), p (v)
         {
             algoBox = &combo (*v.algo);
             algoBox->setTooltip (tipAlgo);
@@ -563,21 +618,20 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (18);
-            graph = r.removeFromTop (230);
-            r.removeFromTop (4);
-            info = r.removeFromTop (34);
-            // come nei restauratori da studio: algoritmo a sinistra, Mix grande al centro, guadagni a destra
-            auto row1 = r.removeFromTop (130);
-            auto left = row1.removeFromLeft (190).withSizeKeepingCentre (180, 56);
+            auto all = content();
+            auto top = all.removeFromTop (300);
+            auto r = splitOrb (top, 300);
+            auto row1 = r.removeFromTop (156);
+            auto left = row1.removeFromLeft (180).withSizeKeepingCentre (176, 56);
             algoLab = left.removeFromTop (22);
-            algoBox->setBounds (left.withHeight (28));
-            auto right = row1.removeFromRight (190);
-            placeKnobs ({ rows[6], rows[7] }, right.withSizeKeepingCentre (right.getWidth(), 100), 90);
-            placeKnob (*rows[0], row1.withSizeKeepingCentre (130, 130));
-            r.removeFromTop (6);
-            placeKnobs ({ rows[1], rows[2], rows[3], rows[4], rows[5] }, r.removeFromTop (100), 120);
+            algoBox->setBounds (left.withHeight (30));
+            auto right = row1.removeFromRight (200);
+            placeKnobs ({ rows[6], rows[7] }, right.withSizeKeepingCentre (right.getWidth(), 100), 100);
+            placeKnob (*rows[0], row1.withSizeKeepingCentre (156, 156));
+            placeKnobs ({ rows[1], rows[2], rows[3], rows[4], rows[5] }, r.removeFromTop (118), 112);
+            all.removeFromTop (6);
+            info = all.removeFromTop (34);
+            graph = all;
         }
         void paintExtra (Graphics& g) override
         {

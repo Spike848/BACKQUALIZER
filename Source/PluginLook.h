@@ -84,13 +84,15 @@ namespace AuditionFx
 
         // ---------------------------------------------------------------- audio e animazioni
         /** Quanto audio passa nell'effetto (0..1), messo dalla finestra dell'effetto nella proprieta' "bq.glow". */
-        static float glowOf (const Component& c)
+        static float editorProp (const Component& c, const Identifier& key)
         {
             for (auto* p = &c; p != nullptr; p = p->getParentComponent())
-                if (auto* v = p->getProperties().getVarPointer ("bq.glow"))
+                if (auto* v = p->getProperties().getVarPointer (key))
                     return (float) (double) *v;
             return 0.0f;
         }
+        static float glowOf (const Component& c)  { static const Identifier k ("bq.glow");  return editorProp (c, k); }
+        static float phaseOf (const Component& c) { static const Identifier k ("bq.phase"); return editorProp (c, k); }
         /** Lampo quando un pulsante cambia stato (1 appena premuto, 0 dopo mezzo secondo). */
         static float flashOf (Button& b)
         {
@@ -195,12 +197,14 @@ namespace AuditionFx
         {
             using namespace Palette;
             auto b = Rectangle<int> (x, y, w, h).toFloat();
-            const float d = jmin (b.getWidth(), b.getHeight(), s.getProperties().contains ("bq.big") ? 156.0f : 104.0f);
+            const float d = jmin (jmin (b.getWidth(), b.getHeight()) * 0.9f, s.getProperties().contains ("bq.big") ? 156.0f : 104.0f);
             const float R = d * 0.5f - 1.0f;
             const auto c = b.getCentre();
+            if (auto* ap = s.getProperties().getVarPointer ("bq.pos")) pos = (float) (double) *ap;   // posizione animata
             const float ang = a0 + pos * (a1 - a0);
             const bool on = s.isEnabled(), hot = s.isMouseOverOrDragging();
             const float glow = on ? glowOf (s) : 0.0f;
+            const float phase = phaseOf (s);
             auto pt = [&] (float rr, float a) { return Point<float> (c.x + rr * std::sin (a), c.y - rr * std::cos (a)); };
 
             // alone che pulsa con l'audio
@@ -231,6 +235,7 @@ namespace AuditionFx
             const int n = jlimit (22, 46, (int) (d / 2.6f));
             const float lo = jmin (from, ang), hi = jmax (from, ang);
             const float th = jmax (1.4f, R * 0.05f);
+            int tip = -1; float tipD = 1.0e9f;
             for (int i = 0; i < n; ++i)
             {
                 const float t = (float) i / (float) (n - 1), a = a0 + t * (a1 - a0);
@@ -238,13 +243,24 @@ namespace AuditionFx
                 const auto p1 = pt (rr - tw * 0.30f, a), p2 = pt (rr + tw * 0.30f, a);
                 if (l && on)
                 {
-                    const auto col = ledColour (t, glow);
-                    g.setColour (col.withAlpha (0.16f + 0.30f * glow));
-                    g.drawLine ({ p1, p2 }, th * 2.8f);
+                    // scintillio: un'onda di luce corre lungo l'anello quando passa audio
+                    const float wave = 0.5f + 0.5f * std::sin (phase * 7.0f - t * 10.0f);
+                    const auto col = ledColour (t, glow * (0.6f + 0.4f * wave));
+                    g.setColour (col.withAlpha ((0.14f + 0.34f * glow * wave) * (hot ? 1.4f : 1.0f)));
+                    g.drawLine ({ p1, p2 }, th * 3.0f);
                     g.setColour (col);
+                    if (std::abs (a - ang) < tipD) { tipD = std::abs (a - ang); tip = i; }
                 }
                 else g.setColour (l ? textDim.darker (0.3f) : Colour (0xff2a2a2e));
                 g.drawLine ({ p1, p2 }, th);
+            }
+            if (tip >= 0 && on)
+            {
+                // la punta dell'anello brilla come una cometa
+                const auto tp = pt (rr, a0 + (float) tip / (float) (n - 1) * (a1 - a0));
+                const float bs = tw * (0.9f + 0.6f * glow);
+                g.setGradientFill (ColourGradient (Colour (0xffffe6c4).withAlpha (0.75f), tp.x, tp.y, accent.withAlpha (0.0f), tp.x + bs, tp.y, true));
+                g.fillEllipse (Rectangle<float> (bs * 2.0f, bs * 2.0f).withCentre (tp));
             }
             // tappo interno con il puntino che gira
             const float rc = R * 0.63f;
@@ -383,6 +399,13 @@ namespace AuditionFx
             using namespace Palette;
             const float rad = r.getHeight() * 0.5f;
             if (down) r = r.reduced (1.0f);
+            if (flash > 0.0f && enabled)
+            {
+                // onda che si allarga dal pulsante appena premuto
+                const float e = (1.0f - flash) * 16.0f;
+                g.setColour (accentLight.withAlpha (flash * 0.8f));
+                g.drawRoundedRectangle (r.expanded (e), rad + e, 1.5f + 2.0f * flash);
+            }
             g.setColour (Colours::black.withAlpha (0.5f));
             g.fillRoundedRectangle (r.translated (0.0f, 1.5f), rad);
             if (lit && enabled)
@@ -505,6 +528,174 @@ namespace AuditionFx
             g.setColour (c.withAlpha (0.10f + 0.18f * glow)); g.strokePath (p, PathStrokeType (thick * (4.0f + 2.0f * glow), PathStrokeType::curved, PathStrokeType::rounded));
             g.setColour (c.withAlpha (0.25f + 0.2f * glow)); g.strokePath (p, PathStrokeType (thick * 2.2f, PathStrokeType::curved, PathStrokeType::rounded));
             g.setColour (c.brighter (0.15f + 0.4f * glow));  g.strokePath (p, PathStrokeType (thick, PathStrokeType::curved, PathStrokeType::rounded));
+        }
+
+        // ---------------------------------------------------------------- lastra metallica e sfera
+        static const Image& noiseTexture()
+        {
+            static const Image img = []
+            {
+                Image im (Image::ARGB, 160, 160, true);
+                Random rnd (77);
+                for (int y = 0; y < 160; ++y)
+                    for (int x = 0; x < 160; ++x)
+                    {
+                        const auto v = (uint8) rnd.nextInt (256);
+                        im.setPixelAt (x, y, Colour (v, v, v, (uint8) 16));
+                    }
+                return im;
+            }();
+            return img;
+        }
+        /** Lastra grigia satinata con il bordo sinistro in diagonale, dove stanno le manopole. */
+        static void drawSlab (Graphics& g, Rectangle<float> r)
+        {
+            const float cut = jmin (70.0f, r.getHeight() * 0.22f);
+            Path p;
+            p.startNewSubPath (r.getX() + cut, r.getY());
+            p.lineTo (r.getRight(), r.getY());
+            p.lineTo (r.getRight(), r.getBottom());
+            p.lineTo (r.getX(), r.getBottom());
+            p.closeSubPath();
+            p = p.createPathWithRoundedCorners (36.0f);
+            DropShadow (Colours::black.withAlpha (0.75f), 22, { -6, 4 }).drawForPath (g, p);
+            g.setGradientFill (ColourGradient (Colour (0xff47474c), r.getX(), r.getY(), Colour (0xff26262a), r.getRight(), r.getBottom(), false));
+            g.fillPath (p);
+            g.setTiledImageFill (noiseTexture(), 0, 0, 1.0f);
+            g.fillPath (p);
+            g.setGradientFill (ColourGradient (Colour (0x1effffff), r.getX(), r.getY(), Colour (0x00ffffff), r.getX() + r.getWidth() * 0.45f, r.getY() + r.getHeight() * 0.7f, false));
+            g.fillPath (p);
+            g.setColour (Colour (0x38ffffff));
+            g.strokePath (p, PathStrokeType (1.0f));
+        }
+
+        /** Sfera di particelle con anello e nucleo luminoso che respira con l'audio (il "cuore" della finestra). */
+        static void drawOrb (Graphics& g, Rectangle<float> area, float phase, float lv, float lvIn)
+        {
+            using namespace Palette;
+            const auto c = area.getCentre();
+            const float R = jmin (area.getWidth(), area.getHeight()) * 0.355f;
+            auto at = [&c] (float rad, float a) { return Point<float> (c.x + rad * std::cos (a), c.y + rad * std::sin (a)); };
+            // alone
+            g.setGradientFill (ColourGradient (accent.withAlpha (0.05f + 0.25f * lv), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.45f, c.y, true));
+            g.fillEllipse (Rectangle<float> (R * 2.9f, R * 2.9f).withCentre (c));
+            // guscio di fumo
+            {
+                ColourGradient sm (Colour (0x00ffffff), c.x, c.y, Colour (0x00ffffff), c.x + R * 1.1f, c.y, true);
+                sm.addColour (0.62, Colour (0x08ffffff));
+                sm.addColour (0.88, Colour (0x2effffff).interpolatedWith (accentLight.withAlpha (0.18f), lv * 0.6f));
+                sm.addColour (0.96, Colour (0x12ffffff));
+                g.setGradientFill (sm);
+                g.fillEllipse (Rectangle<float> (R * 2.2f, R * 2.2f).withCentre (c));
+            }
+            // particelle su una sfera che ruota
+            struct Pt { float x, y, z, r, s; };
+            static const std::vector<Pt> pts = []
+            {
+                std::vector<Pt> v; Random rnd (4242);
+                const int n = 1100;
+                for (int i = 0; i < n; ++i)
+                {
+                    const float y = 1.0f - 2.0f * ((float) i + 0.5f) / (float) n, rad = std::sqrt (1.0f - y * y), th = 2.39996323f * (float) i;
+                    v.push_back ({ std::cos (th) * rad, y, std::sin (th) * rad, 0.82f + 0.26f * std::pow (rnd.nextFloat(), 1.6f), rnd.nextFloat() });
+                }
+                return v;
+            }();
+            const float yaw = phase * 0.30f, pitch = 0.45f + 0.18f * std::sin (phase * 0.23f);
+            const float cy = std::cos (yaw), sy = std::sin (yaw), cp = std::cos (pitch), sp = std::sin (pitch);
+            const auto warm = Colour (0xfff3ece6);
+            for (auto& p : pts)
+            {
+                const float x = p.x * cy + p.z * sy, z0 = -p.x * sy + p.z * cy;
+                const float y = p.y * cp - z0 * sp, z = p.y * sp + z0 * cp;
+                const float wob = 1.0f + lv * (0.07f + 0.08f * p.s) * std::sin (phase * 5.0f + p.s * 40.0f);
+                const float rr = R * p.r * wob, depth = (z + 1.0f) * 0.5f;
+                const float a = (0.08f + 0.6f * depth) * (0.5f + 0.5f * lv);
+                const float sz = 0.8f + 1.4f * depth;
+                g.setColour ((p.s > 0.72f ? warm.interpolatedWith (accentLight, 0.4f + 0.6f * lv) : warm).withAlpha (a));
+                g.fillRect (c.x + x * rr - sz * 0.5f, c.y + y * rr - sz * 0.5f, sz, sz);
+            }
+            // anello a LED esterno: ingresso a sinistra, uscita a destra
+            {
+                const int n = 28;
+                const float rr = R * 1.24f, len = R * 0.055f;
+                for (int side = 0; side < 2; ++side)
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const float t = (float) i / (float) (n - 1);
+                        const float a = side == 0 ? MathConstants<float>::pi * (0.62f + 0.76f * t) : MathConstants<float>::pi * (0.38f - 0.76f * t);
+                        const bool l = t <= (side == 0 ? lvIn : lv) && (side == 0 ? lvIn : lv) > 0.01f;
+                        const auto p1 = at (rr - len, -a + MathConstants<float>::pi), p2 = at (rr + len, -a + MathConstants<float>::pi);
+                        if (l) { const auto col = ledColour (t, lv); g.setColour (col.withAlpha (0.3f)); g.drawLine ({ p1, p2 }, 4.5f); g.setColour (col); }
+                        else g.setColour (Colour (0xff26262a));
+                        g.drawLine ({ p1, p2 }, 1.6f);
+                    }
+            }
+            // anello luminoso
+            const float ring = R * (0.60f + 0.03f * lv);
+            {
+                Path p; p.addEllipse (Rectangle<float> (ring * 2.0f, ring * 2.0f).withCentre (c));
+                glowCurve (g, p, 3.0f + 3.5f * lv, accent, lv);
+            }
+            // scintille in orbita sull'anello
+            for (int k = 0; k < 16; ++k)
+            {
+                const float sp2 = 0.5f + 0.9f * std::fmod ((float) k * 0.618f, 1.0f);
+                const float a = phase * sp2 * (k % 2 == 0 ? 1.0f : -0.7f) + (float) k * 0.93f;
+                const auto p = at (ring + (float) (k % 3 - 1) * R * 0.035f, a);
+                const float s = 2.0f + 4.0f * lv * (0.5f + 0.5f * std::sin (phase * 3.0f + (float) k));
+                g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.25f + 0.7f * lv), p.x, p.y, accent.withAlpha (0.0f), p.x + s * 2.0f, p.y, true));
+                g.fillEllipse (Rectangle<float> (s * 4.0f, s * 4.0f).withCentre (p));
+            }
+            // nucleo che si deforma con l'audio
+            const float rb = R * 0.42f;
+            Path blob;
+            for (int i = 0; i <= 96; ++i)
+            {
+                const float th = MathConstants<float>::twoPi * (float) i / 96.0f;
+                const float rad = rb * (1.0f + 0.11f * lv * std::sin (3.0f * th + phase * 2.3f) + 0.07f * lv * std::sin (5.0f * th - phase * 3.4f)
+                                        + 0.025f * std::sin (2.0f * th + phase * 0.9f));
+                const auto p = at (rad, th);
+                if (i == 0) blob.startNewSubPath (p); else blob.lineTo (p);
+            }
+            blob.closeSubPath();
+            // sfera scura con riflessi interni
+            g.setGradientFill (ColourGradient (Colour (0xff3b2416), c.x - rb * 0.3f, c.y - rb * 0.4f, Colour (0xff060405), c.x + rb * 0.9f, c.y + rb * 0.9f, true));
+            g.fillPath (blob);
+            {
+                Graphics::ScopedSaveState s (g);
+                g.reduceClipRegion (blob);
+                // luce interna che gira lentamente
+                for (int k = 0; k < 2; ++k)
+                {
+                    const float a = phase * (0.8f + 0.5f * (float) k) + (float) k * 2.5f;
+                    const auto lp = at (rb * (0.38f + 0.1f * (float) k), a);
+                    g.setGradientFill (ColourGradient (accentLight.withAlpha (0.12f + 0.38f * lv), lp.x, lp.y, accent.withAlpha (0.0f), lp.x + rb * 0.8f, lp.y, true));
+                    g.fillEllipse (Rectangle<float> (rb * 1.6f, rb * 1.6f).withCentre (lp));
+                }
+                g.setGradientFill (ColourGradient (accent.withAlpha (0.10f + 0.35f * lv), c.x, c.y + rb * 0.9f, accent.withAlpha (0.0f), c.x, c.y - rb * 0.2f, false));
+                g.fillPath (blob);
+            }
+            // bordo incandescente fatto di scintille
+            glowCurve (g, blob, 1.4f + 1.4f * lv, Colour (0xffffb36b), lv);
+            {
+                static const std::vector<float> jit = [] { std::vector<float> v; Random rnd (99); for (int i = 0; i < 420 * 2; ++i) v.push_back (rnd.nextFloat()); return v; }();
+                for (int i = 0; i < 420; ++i)
+                {
+                    const float th = MathConstants<float>::twoPi * ((float) i + jit[(size_t) i * 2]) / 420.0f;
+                    const float base = rb * (1.0f + 0.11f * lv * std::sin (3.0f * th + phase * 2.3f) + 0.07f * lv * std::sin (5.0f * th - phase * 3.4f)
+                                             + 0.025f * std::sin (2.0f * th + phase * 0.9f));
+                    const float j = jit[(size_t) i * 2 + 1];
+                    const float rad = base + (j - 0.5f) * (3.0f + 9.0f * lv) * (1.0f + 0.6f * std::sin (phase * 6.0f + (float) i));
+                    const auto p = at (rad, th);
+                    const float s = 0.8f + 1.4f * j;
+                    g.setColour (Colour (0xfffff4ea).withAlpha ((0.25f + 0.6f * j) * (0.55f + 0.45f * lv)));
+                    g.fillRect (p.x - s * 0.5f, p.y - s * 0.5f, s, s);
+                }
+            }
+            // riflesso
+            g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.22f), c.x - rb * 0.35f, c.y - rb * 0.45f, Colours::white.withAlpha (0.0f), c.x - rb * 0.05f, c.y - rb * 0.1f, true));
+            g.fillEllipse (Rectangle<float> (rb * 0.7f, rb * 0.45f).withCentre ({ c.x - rb * 0.32f, c.y - rb * 0.45f }));
         }
 
         static PluginLook& get() { static PluginLook l; return l; }

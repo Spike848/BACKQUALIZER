@@ -156,6 +156,12 @@ public:
             quit();
             return;
         }
+        if (args[0] == "--test-ui-live" && args.size() >= 3)
+        {
+            // finestra di un effetto integrato con audio simulato: misura i fotogrammi al secondo delle animazioni
+            uiLiveTest (args[1].getIntValue(), juce::File (args[2].unquoted()), args.size() > 3 ? juce::File (args[3].unquoted()) : juce::File());
+            return;
+        }
         if (args[0] == "--test-plugin-window" && args.size() >= 3)
         {
             // finestra di un plugin esterno (VST3/VST2) fotografata in un PNG: per studiare le interfacce
@@ -504,6 +510,53 @@ public:
             quit();
         });
     }
+    void uiLiveTest (int k, const juce::File& logFile, const juce::File& png)
+    {
+        shotPlugin = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));
+        shotPlugin->prepareToPlay (48000.0, 480);
+        auto* ed = shotPlugin->createEditorAndMakeActive();
+        shotWin = std::make_unique<juce::DocumentWindow> ("prova", juce::Colours::black, 0);
+        shotWin->setUsingNativeTitleBar (true);
+        shotWin->setContentNonOwned (ed, true);
+        shotWin->setTopLeftPosition (40, 40);
+        shotWin->setVisible (true);
+        liveStop = false;
+        liveThread = std::thread ([this]
+        {
+            juce::AudioBuffer<float> b (2, 480);
+            juce::MidiBuffer m;
+            double t = 0.0;
+            while (! liveStop)
+            {
+                for (int i = 0; i < 480; ++i, t += 1.0 / 48000.0)
+                {
+                    const double env = std::pow (0.5 + 0.5 * std::sin (juce::MathConstants<double>::twoPi * 1.7 * t), 2.0);
+                    const float v = (float) (0.5 * env * std::sin (juce::MathConstants<double>::twoPi * 220.0 * t));
+                    b.setSample (0, i, v); b.setSample (1, i, v);
+                }
+                shotPlugin->processBlock (b, m);
+                std::this_thread::sleep_for (std::chrono::milliseconds (10));
+            }
+        });
+        juce::Timer::callAfterDelay (1500, [] { AuditionFx::EditorBase::dbgFrames = 0; AuditionFx::EditorBase::dbgMaxGap = 0.0; });
+        juce::Timer::callAfterDelay (6500, [this, logFile, png]
+        {
+            const int frames = AuditionFx::EditorBase::dbgFrames;
+            logFile.replaceWithText ("fotogrammi al secondo: " + juce::String (frames / 5.0, 1) + "\npausa massima: "
+                                     + juce::String (AuditionFx::EditorBase::dbgMaxGap * 1000.0, 1) + " ms\n");
+            if (png != juce::File())
+                if (auto* peer = shotWin->getContentComponent()->getPeer())
+                    captureWindowToPng (peer->getNativeHandle(), png);
+            liveStop = true;
+            liveThread.join();
+            shotWin->clearContentComponent();
+            shotWin = nullptr;
+            shotPlugin = nullptr;
+            quit();
+        });
+    }
+    std::thread liveThread;
+    std::atomic<bool> liveStop { false };
     std::unique_ptr<juce::AudioPluginFormatManager> shotFm;
     std::unique_ptr<juce::AudioPluginInstance> shotPlugin;
     std::unique_ptr<juce::DocumentWindow> shotWin;

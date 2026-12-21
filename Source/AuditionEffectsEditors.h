@@ -19,9 +19,24 @@ namespace AuditionFx
             const auto forced = SystemStats::getEnvironmentVariable ("BQ_UI_GLOW", {});
             if (forced.isNotEmpty()) { lvIn = lvOut = jlimit (0.0f, 1.0f, forced.getFloatValue()); glowFixed = true; }
             getProperties().set ("bq.glow", lvOut);
+            getProperties().set ("bq.phase", 0.0);
+            addChildComponent (orb);
             startTimerHz (30);
         }
         ~EditorBase() override { --fx.editorsOpen; setLookAndFeel (nullptr); }
+
+        /** Zona utile sotto la testata e sopra la barra in basso. */
+        Rectangle<int> content() const { return body().reduced (10, 8).withTrimmedBottom (footerH - 4); }
+
+        /** Sfera animata (a sinistra) e lastra delle manopole (a destra): r viene diviso, restituisce la zona dei comandi. */
+        Rectangle<int> splitOrb (Rectangle<int> r, int orbW)
+        {
+            orbArea = r.removeFromLeft (orbW);
+            orb.setBounds (orbArea);
+            orb.setVisible (true);
+            slabArea = r;
+            return r.withTrimmedLeft (46).reduced (6, 10);
+        }
 
         void paint (Graphics& g) override
         {
@@ -29,8 +44,10 @@ namespace AuditionFx
             const auto b = getLocalBounds().toFloat();
             const float glow = lvOut;
             // fondo grafite con una lastra diagonale piu' chiara (come i plugin da studio moderni)
-            g.setGradientFill (ColourGradient (Colour (0xff1e1e21), 0, (float) headerH, Colour (0xff111113), 0, b.getBottom(), false));
-            g.fillAll();
+            g.fillAll (Colour (0xff18181a));
+            if (! slabArea.isEmpty())
+                PluginLook::drawSlab (g, slabArea.toFloat().withTrimmedRight (-30.0f).withTrimmedBottom (-30.0f).withTrimmedTop (-1.0f));
+            else
             {
                 const float top = (float) headerH, bot = b.getBottom() - (float) footerH, w = b.getWidth();
                 Path slab;
@@ -75,6 +92,7 @@ namespace AuditionFx
         void paintHeader (Graphics& g, float glow)
         {
             using namespace Palette;
+            const float phase = (float) animPhase;
             const auto head = getLocalBounds().toFloat().withHeight ((float) headerH);
             g.setGradientFill (ColourGradient (Colour (0xff27272b), 0, 0, Colour (0xff18181b), 0, head.getBottom(), false));
             g.fillRect (head);
@@ -98,6 +116,10 @@ namespace AuditionFx
                 g.drawImage (logo, logoR.reduced (2.5f), RectanglePlacement::centred);
             }
             g.setColour (accent.brighter (0.4f * glow)); g.drawEllipse (logoR.reduced (0.8f), 1.4f + glow);
+            g.setColour (Colours::black); g.drawVerticalLine (60, 6.0f, head.getBottom() - 6.0f);
+            g.setColour (Colour (0x10ffffff)); g.drawVerticalLine (61, 6.0f, head.getBottom() - 6.0f);
+            g.setColour (Colours::black); g.drawVerticalLine ((int) head.getRight() - 162, 6.0f, head.getBottom() - 6.0f);
+            g.setColour (Colour (0x10ffffff)); g.drawVerticalLine ((int) head.getRight() - 161, 6.0f, head.getBottom() - 6.0f);
             // targa centrale col nome, con il "nucleo" che pulsa
             const Font tf (uiFont (19.0f, Font::bold));
             const float tw = GlyphArrangement::getStringWidth (tf, fx.info.name);
@@ -106,14 +128,24 @@ namespace AuditionFx
             g.setGradientFill (ColourGradient (Colour (0xff0d0d0f), plate.getX(), 0, Colour (0xff0d0d0f), plate.getRight(), 0, false));
             g.fillRoundedRectangle (plate, 8.0f);
             {
-                ColourGradient smoke (accent.withAlpha (0.18f + 0.40f * glow), plate.getCentreX(), plate.getBottom(), accent.withAlpha (0.0f), plate.getCentreX(), plate.getY() - 10.0f, true);
-                g.setGradientFill (smoke);
-                g.fillRoundedRectangle (plate, 8.0f);
+                // fumo arancio che si muove dentro la targa
+                Graphics::ScopedSaveState s (g);
+                Path clip; clip.addRoundedRectangle (plate, 8.0f);
+                g.reduceClipRegion (clip);
+                for (int k = 0; k < 3; ++k)
+                {
+                    const float cx = plate.getX() + plate.getWidth() * (0.5f + 0.42f * std::sin (phase * (0.35f + 0.17f * (float) k) + (float) k * 2.1f));
+                    const float cy = plate.getBottom() - 4.0f + 6.0f * std::sin (phase * 0.6f + (float) k);
+                    g.setGradientFill (ColourGradient (accent.withAlpha (0.16f + 0.30f * glow), cx, cy, accent.withAlpha (0.0f), cx + plate.getHeight() * 1.6f, cy, true));
+                    g.fillRect (plate);
+                }
+                g.setGradientFill (ColourGradient (Colour (0x26ffffff), 0, plate.getY(), Colour (0x00ffffff), 0, plate.getCentreY(), false));
+                g.fillRect (plate.withHeight (plate.getHeight() * 0.5f));
             }
             g.setColour (Colour (0x18ffffff)); g.drawRoundedRectangle (plate.translated (0, 1.0f), 8.0f, 1.0f);
             g.setColour (Colours::black); g.drawRoundedRectangle (plate, 8.0f, 1.0f);
             const auto orbC = Point<float> (plate.getX() + 22.0f, plate.getCentreY());
-            const float orbR = 6.0f + 3.0f * glow;
+            const float orbR = 6.0f + 3.0f * glow + 0.8f * std::sin (phase * 2.0f);
             g.setGradientFill (ColourGradient (Colour (0xffffe0b0), orbC.x, orbC.y, accent.withAlpha (0.0f), orbC.x + orbR * 2.2f, orbC.y, true));
             g.fillEllipse (Rectangle<float> (orbR * 4.4f, orbR * 4.4f).withCentre (orbC));
             g.setColour (accentLight.withAlpha (0.9f)); g.drawEllipse (Rectangle<float> (orbR * 2.0f, orbR * 2.0f).withCentre (orbC), 1.2f);
@@ -141,6 +173,8 @@ namespace AuditionFx
         virtual void audioChanged() {}
         float glow() const { return lvOut; }
         float lvIn = 0.0f, lvOut = 0.0f;
+        double animPhase = 0.0;
+        Rectangle<int> orbArea, slabArea;
         bool glowFixed = false;
 
         /** Zona occupata da drawGrMeter (barra + scritta sotto), con margine per l'antialiasing. */
@@ -255,28 +289,78 @@ namespace AuditionFx
             }
             refresh();
             repaintChanged();
-            // illuminazione con l'audio: picco con discesa lenta
+        }
+
+        /** Un fotogramma (sincronizzato con lo schermo): livelli morbidi, animazioni, ridisegni. */
+        void onFrame()
+        {
+            if (! isShowing()) return;
+            const double now = Time::getMillisecondCounterHiRes() * 0.001;
+            // al massimo ~80 fotogrammi al secondo (60 su schermi a 60/120 Hz, 72-80 su 144/160 Hz): fluido senza pesare sull'audio
+            if (lastFrame > 0.0 && now - lastFrame < 0.0115) return;
+            const float dt = lastFrame > 0.0 ? jlimit (0.0005f, 0.1f, (float) (now - lastFrame)) : 1.0f / 60.0f;
+            if (lastFrame > 0.0) { ++dbgFrames; dbgMaxGap = jmax (dbgMaxGap, now - lastFrame); }
+            lastFrame = now;
+            animPhase += dt;
             if (! glowFixed)
             {
+                // picco con mantenimento (i blocchi audio possono arrivare piu' radi dei fotogrammi), poi salita veloce e discesa morbida
                 auto lvl = [] (float p) { return jlimit (0.0f, 1.0f, (Decibels::gainToDecibels (p, -100.0f) + 54.0f) / 54.0f); };
-                lvIn = jmax (lvl (fx.visIn.exchange (0.0f)), lvIn * 0.86f);
-                lvOut = jmax (lvl (fx.visOut.exchange (0.0f)), lvOut * 0.86f);
-                if (lvIn < 0.004f) lvIn = 0.0f;
-                if (lvOut < 0.004f) lvOut = 0.0f;
+                auto follow = [&] (std::atomic<float>& src, float& target, double& heldAt, float& v)
+                {
+                    const float pk = src.exchange (0.0f);
+                    if (pk > 0.0f) { target = jmax (lvl (pk), now - heldAt < 0.06 ? target : 0.0f); heldAt = now; }
+                    else if (now - heldAt > 0.08) target = 0.0f;
+                    const float tau = target > v ? 0.025f : 0.32f;
+                    v += (target - v) * (1.0f - std::exp (-dt / tau));
+                    if (v < 0.002f) v = 0.0f;
+                };
+                follow (fx.visIn, tgtIn, heldIn, lvIn);
+                follow (fx.visOut, tgtOut, heldOut, lvOut);
             }
-            const bool changed = std::abs (lvOut - shownGlow) > 0.008f || std::abs (lvIn - shownIn) > 0.008f;
-            if (changed)
+            getProperties().set ("bq.glow", lvOut);
+            getProperties().set ("bq.phase", animPhase);
+            const bool audio = lvOut > 0.0f || lvIn > 0.0f || shownGlow > 0.0f;
+            shownGlow = lvOut + lvIn;
+            // sempre: targa animata e sfera
+            repaint (getLocalBounds().withHeight (headerH));
+            if (orb.isVisible()) orb.repaint();
+            for (auto* s : sliders)
             {
-                shownGlow = lvOut; shownIn = lvIn;
-                getProperties().set ("bq.glow", lvOut);
-                repaint (0, 0, getWidth(), headerH);
-                for (auto* s : sliders) if (s->isVisible()) s->repaint();
-                for (auto* t : toggles) if (t->getToggleState()) t->repaint();
-                audioChanged();
+                if (! s->isVisible()) continue;
+                // la manopola raggiunge il nuovo valore con un movimento morbido
+                auto& pr = s->getProperties();
+                const float target = (float) s->valueToProportionOfLength (s->getValue());
+                float cur = pr.contains ("bq.pos") ? (float) (double) pr["bq.pos"] : target;
+                bool moving = false;
+                if (s->isMouseButtonDown()) cur = target;
+                else if (std::abs (target - cur) > 0.0005f) { cur += (target - cur) * (1.0f - std::exp (-dt / 0.07f)); moving = true; }
+                else cur = target;
+                pr.set ("bq.pos", cur);
+                if (moving || audio) s->repaint();
             }
-            for (auto* t : toggles) if (PluginLook::isFlashing (*t)) t->repaint();
+            for (auto* t : toggles) if (PluginLook::isFlashing (*t) || (audio && t->getToggleState())) t->repaint();
             for (auto* c : getChildren()) if (auto* tb = dynamic_cast<TextButton*> (c)) if (PluginLook::isFlashing (*tb)) tb->repaint();
+            if (audio) audioChanged();
         }
+        struct Orb : public Component
+        {
+            explicit Orb (EditorBase& e) : ed (e) { setInterceptsMouseClicks (false, false); setOpaque (true); }
+            void paint (Graphics& g) override
+            {
+                g.fillAll (Colour (0xff18181a));
+                PluginLook::drawOrb (g, getLocalBounds().toFloat(), (float) ed.animPhase, ed.lvOut, ed.lvIn);
+            }
+            EditorBase& ed;
+        };
+        Orb orb { *this };
+        VBlankAttachment vblank { this, [this] { onFrame(); } };
+        double lastFrame = 0.0, heldIn = 0.0, heldOut = 0.0;
+    public:
+        static inline int dbgFrames = 0;          // prove: fotogrammi disegnati e pausa piu' lunga tra due
+        static inline double dbgMaxGap = 0.0;
+    private:
+        float tgtIn = 0.0f, tgtOut = 0.0f;
         float shownGlow = -1.0f, shownIn = -1.0f;
 
         OwnedArray<Slider> sliders;
@@ -298,7 +382,7 @@ namespace AuditionFx
     class CompressorEditor : public EditorBase
     {
     public:
-        explicit CompressorEditor (Compressor& c) : EditorBase (c, 600, 220), p (c)
+        explicit CompressorEditor (Compressor& c) : EditorBase (c, 840, 316), p (c)
         {
             rows = { &knob (*c.threshold, "Soglia"), &knob (*c.ratio, "Rapporto"), &knob (*c.attack, "Attacco"),
                      &knob (*c.release, "Rilascio"), &knob (*c.outGain, "Guadagno di output") };
@@ -306,10 +390,11 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (22);
-            meter = r.removeFromBottom (30).reduced (40, 8).withHeight (12).toFloat();
-            placeKnobs (rows, r.withSizeKeepingCentre (r.getWidth(), 112));
+            auto r = splitOrb (content(), content().getHeight());
+            meter = r.removeFromBottom (34).reduced (20, 10).withHeight (12).toFloat();
+            const int h = r.getHeight() / 2;
+            placeKnobs ({ rows[0], rows[1], rows[2] }, r.removeFromTop (h), 130);
+            placeKnobs ({ rows[3], rows[4] }, r, 130);
         }
         void paintExtra (Graphics& g) override { drawGrMeter (g, meter.withHeight (10), p.meterA.load()); }
         void repaintChanged() override
@@ -328,7 +413,7 @@ namespace AuditionFx
     class LimiterEditor : public EditorBase
     {
     public:
-        explicit LimiterEditor (HardLimiter& l) : EditorBase (l, 560, 290), p (l)
+        explicit LimiterEditor (HardLimiter& l) : EditorBase (l, 860, 316), p (l)
         {
             peakBtn.setRadioGroupId (77); tpBtn.setRadioGroupId (77);
             for (auto* b : { &peakBtn, &tpBtn })
@@ -355,18 +440,17 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = body().reduced (14);
-            r.removeFromBottom (22);
-            auto top = r.removeFromTop (28).withSizeKeepingCentre (280, 28);
-            peakBtn.setBounds (top.removeFromLeft (110));
+            auto r = splitOrb (content(), content().getHeight());
+            auto top = r.removeFromTop (30).withSizeKeepingCentre (300, 30);
+            peakBtn.setBounds (top.removeFromLeft (130));
             tpBtn.setBounds (top);
-            r.removeFromTop (8);
-            placeKnobs (rows, r.removeFromTop (112));
-            r.removeFromTop (8);
-            auto opts = r.removeFromTop (28).withSizeKeepingCentre (340, 28);
-            linkBtn->setBounds (opts.removeFromLeft (170));
+            r.removeFromTop (6);
+            placeKnobs (rows, r.removeFromTop (130), 130);
+            r.removeFromTop (6);
+            auto opts = r.removeFromTop (30).withSizeKeepingCentre (360, 30);
+            linkBtn->setBounds (opts.removeFromLeft (180));
             zeroBtn->setBounds (opts);
-            meter = r.removeFromTop (32).reduced (40, 8).withHeight (12).toFloat();
+            meter = r.removeFromTop (34).reduced (20, 10).withHeight (12).toFloat();
         }
         void paintExtra (Graphics& g) override { drawGrMeter (g, meter.withHeight (10), p.meterA.load(), 20.0f); }
         void repaintChanged() override
