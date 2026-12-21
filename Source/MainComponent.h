@@ -444,6 +444,10 @@ class FxSlotButton : public juce::TextButton
 {
 public:
     std::function<void()> onLeftClick, onRightClick;
+    /** Clic sul quadratino colorato a sinistra (accende/spegne l'effetto). */
+    std::function<void()> onDotClick;
+    static constexpr int dotZone = 24;
+    bool overDot (int x) const { return onDotClick != nullptr && x < dotZone; }
     /** Trascinamento libero (riordino e spostamento su un'altra traccia), posizioni in coordinate dello schermo.
         Parte solo dopo 6 px: sotto quella soglia resta un clic. canDrag: false = niente trascinamento (bloccato). */
     std::function<bool()> canDrag;
@@ -452,6 +456,7 @@ public:
     void clicked (const juce::ModifierKeys& mods) override
     {
         if (dragging) return;   // era un trascinamento, non un clic
+        if (! mods.isPopupMenu() && overDot (downX)) { onDotClick(); return; }
         if (mods.isPopupMenu()) { if (onRightClick) onRightClick(); }
         else if (onLeftClick)   onLeftClick();
     }
@@ -459,7 +464,30 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         dragging = false;
+        downX = e.x;
         juce::TextButton::mouseDown (e);
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        juce::TextButton::mouseMove (e);
+        const bool d = overDot (e.x);
+        if (d != hoverDot)
+        {
+            hoverDot = d;
+            getProperties().set ("bq.dotHover", d);
+            setMouseCursor (d ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+            repaint();
+        }
+    }
+    void mouseExit (const juce::MouseEvent& e) override
+    {
+        juce::TextButton::mouseExit (e);
+        if (hoverDot) { hoverDot = false; getProperties().set ("bq.dotHover", false); setMouseCursor (juce::MouseCursor::NormalCursor); repaint(); }
+    }
+    juce::String getTooltip() override
+    {
+        return hoverDot ? juce::String ("Clic: accendi/spegni l'effetto (bypass)") : juce::TextButton::getTooltip();
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
@@ -488,7 +516,8 @@ public:
     }
 
 private:
-    bool dragging = false;
+    bool dragging = false, hoverDot = false;
+    int downX = 1000;
 };
 
 //==============================================================================

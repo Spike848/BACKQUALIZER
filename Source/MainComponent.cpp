@@ -299,6 +299,16 @@ void TrackRow::rebuildFx()
         c.getProperties().set ("bq.dot", (juce::int64) col.getARGB());
     };
 
+    // accende/spegne un effetto (anche dal quadratino colorato del chip), con annulla
+    auto togglePower = [this] (PluginSlot* slot)
+    {
+        if (slot->crashed.load()) return;
+        const bool before = slot->bypassed.load();
+        slot->bypassed = ! before;
+        owner.recordPower (track, *slot, before);
+        MessageManager::callAsync ([safe = Component::SafePointer<TrackRow> (this)] { if (safe != nullptr) safe->rebuildFx(); });
+    };
+
     for (auto& s : track.plugins)
     {
         auto* slot = s.get();
@@ -326,14 +336,8 @@ void TrackRow::rebuildFx()
             row->power.setTooltip ("Accendi/spegni l'effetto (bypass)");
             makeDraggable (row->name, slot, *row);
             row->power.setEnabled (! slot->crashed.load());   // bloccato: l'accensione non avrebbe effetto
-            row->power.onClick = [this, slot]
-            {
-                if (slot->crashed.load()) return;
-                const bool before = slot->bypassed.load();
-                slot->bypassed = ! before;
-                owner.recordPower (track, *slot, before);
-                MessageManager::callAsync ([safe = Component::SafePointer<TrackRow> (this)] { if (safe != nullptr) safe->rebuildFx(); });
-            };
+            row->power.onClick = [togglePower, slot] { togglePower (slot); };
+            row->name.onDotClick = [togglePower, slot] { togglePower (slot); };
             Ui::style (row->remove, "ghost");
             Ui::icon (row->remove, "close");
             row->remove.setButtonText ({});
@@ -362,6 +366,7 @@ void TrackRow::rebuildFx()
             chipDot (*chip, byp);
             chip->onLeftClick  = [this, slot] { owner.openPluginWindow (*slot, track.name); };
             chip->onRightClick = [this, slot, chip] { owner.showSlotMenu (track, *slot, *chip); };
+            chip->onDotClick = [togglePower, slot] { togglePower (slot); };
             makeDraggable (*chip, slot, *chip);
             chip->setMouseClickGrabsKeyboardFocus (false);
             addChildComponent (chip);

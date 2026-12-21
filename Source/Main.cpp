@@ -162,6 +162,13 @@ public:
             uiLiveTest (args[1].getIntValue(), juce::File (args[2].unquoted()), args.size() > 3 ? juce::File (args[3].unquoted()) : juce::File());
             return;
         }
+        if (args[0] == "--test-render" && args.size() >= 4)
+        {
+            // passa un file float32 stereo interlacciato (48 kHz) in un plugin ("file:percorso" o "interno:guid") e salva l'uscita
+            setApplicationReturnValue (renderThrough (args[1].unquoted(), juce::File (args[2].unquoted()), juce::File (args[3].unquoted())) ? 0 : 1);
+            quit();
+            return;
+        }
         if (args[0] == "--test-plugin-params" && args.size() >= 3)
         {
             // elenco dei parametri di un plugin esterno (nome, valori di esempio come testo)
@@ -515,6 +522,61 @@ public:
             shotPlugin = nullptr;
             quit();
         });
+    }
+    static bool renderThrough (const juce::String& spec, const juce::File& in, const juce::File& out)
+    {
+        juce::AudioPluginFormatManager fm;
+        juce::addDefaultFormatsToManager (fm);
+        std::unique_ptr<juce::AudioPluginInstance> p;
+        const double sr = juce::SystemStats::getEnvironmentVariable ("BQ_SR", "48000").getDoubleValue();
+        const int bs = juce::SystemStats::getEnvironmentVariable ("BQ_BLOCK", "512").getIntValue();
+        if (spec.startsWith ("interno:"))
+        {
+            for (auto& inf : AuditionFx::infos())
+                if (juce::String (inf.guid) == spec.substring (8)) p = AuditionFx::create (AuditionFx::describe (inf));
+        }
+        else
+        {
+            const auto path = spec.startsWith ("file:") ? spec.substring (5) : spec;
+            juce::OwnedArray<juce::PluginDescription> found;
+            for (auto* f : fm.getFormats())
+                if (f->fileMightContainThisPluginType (path))
+                    f->findAllTypesForFile (found, path);
+            juce::String err;
+            if (! found.isEmpty()) p = fm.createPluginInstance (*found[0], sr, bs, err);
+        }
+        if (p == nullptr) return false;
+        if (const juce::File st (juce::SystemStats::getEnvironmentVariable ("BQ_STATE", "")); st.existsAsFile())
+        {
+            juce::MemoryBlock mb; st.loadFileAsData (mb);
+            p->setStateInformation (mb.getData(), (int) mb.getSize());
+        }
+        p->setPlayConfigDetails (2, 2, sr, bs);
+        p->prepareToPlay (sr, bs);
+        auto& params = p->getParameters();
+        for (auto& kv : juce::StringArray::fromTokens (juce::SystemStats::getEnvironmentVariable ("BQ_SET", ""), ";", ""))
+        {
+            const int i = kv.upToFirstOccurrenceOf ("=", false, false).getIntValue();
+            if (kv.contains ("=") && i >= 0 && i < params.size())
+                params[i]->setValueNotifyingHost (kv.fromFirstOccurrenceOf ("=", false, false).getFloatValue());
+        }
+        juce::MemoryBlock data; in.loadFileAsData (data);
+        const int frames = (int) (data.getSize() / 8);
+        const auto* src = static_cast<const float*> (data.getData());
+        std::vector<float> dst ((size_t) frames * 2);
+        juce::AudioBuffer<float> b (2, bs);
+        juce::MidiBuffer m;
+        for (int pos = 0; pos < frames; pos += bs)
+        {
+            const int n = juce::jmin (bs, frames - pos);
+            b.setSize (2, n, false, false, true);
+            for (int i = 0; i < n; ++i) { b.setSample (0, i, src[(pos + i) * 2]); b.setSample (1, i, src[(pos + i) * 2 + 1]); }
+            p->processBlock (b, m);
+            for (int i = 0; i < n; ++i) { dst[(size_t) (pos + i) * 2] = b.getSample (0, i); dst[(size_t) (pos + i) * 2 + 1] = b.getSample (1, i); }
+        }
+        out.replaceWithData (dst.data(), dst.size() * sizeof (float));
+        juce::File (out.getFullPathName() + ".lat").replaceWithText (juce::String (p->getLatencySamples()));
+        return true;
     }
     void pluginParams (const juce::String& path, const juce::File& out)
     {

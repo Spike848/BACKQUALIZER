@@ -350,8 +350,17 @@ public:
             if (b.getProperties().contains ("bq.dot"))
             {
                 const auto dot = juce::Colour ((juce::uint32) (juce::int64) b.getProperties()["bq.dot"]);
+                const auto c = juce::Point<float> (area.getX() + 3.0f, area.getCentreY());
+                if ((bool) b.getProperties()["bq.dotHover"])
+                {
+                    // al passaggio: il quadratino diventa un pulsante (cornice e alone)
+                    g.setColour (dot.withAlpha (0.25f));
+                    g.fillRect (juce::Rectangle<float> (14.0f, 14.0f).withCentre (c));
+                    g.setColour (dot.brighter (0.4f));
+                    g.drawRect (juce::Rectangle<float> (14.0f, 14.0f).withCentre (c), 1.0f);
+                }
                 g.setColour (dot);
-                g.fillRect (juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ area.getX() + 3.0f, area.getCentreY() }));
+                g.fillRect (juce::Rectangle<float> (6.0f, 6.0f).withCentre (c));
                 area.removeFromLeft (14.0f);
             }
             g.setFont (juce::FontOptions (juce::jmin (13.0f, (float) b.getHeight() * 0.62f)));
