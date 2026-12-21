@@ -116,7 +116,7 @@ namespace AuditionFx
 
             latency.update();
             centre = latency.get();
-            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f;
+            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f; spliceWait = spliceTries = 0;
             r = rTarget = 1.0; rStep = 0.0;
             period = 0.0; voiced = false; unvoicedTime = 1.0;
             corr = over = 0.0; curTarget = -1; heldTime = 0.0;
@@ -267,7 +267,7 @@ namespace AuditionFx
 
         int centre = 0;
         double dA = 0.0, dB = 0.0;
-        int fadePos = -1, fadeLen = 1;
+        int fadePos = -1, fadeLen = 1, spliceWait = 0, spliceTries = 0;
         double r = 1.0, rTarget = 1.0, rStep = 0.0;
 
         double period = 0.0;        // periodo della voce (campioni a piena frequenza), 0 = sconosciuto
@@ -317,11 +317,22 @@ namespace AuditionFx
             {
                 const double T = period;
                 // centro cambiato (gamma della voce): un solo passaggio sfumato, niente giunte in serie
-                if (std::abs (dA - c) > 1.5 * T + upShift (T)) { dbg ("centro", dA, c, T); startFade (dA, c, fadeMaxFor (sampleRate)); return; }
+                // (o periodo cambiato di colpo, es. un'ottava): si salta di un numero intero di periodi verso il centro,
+                // nel punto dove il segnale combacia; una sfumatura tra due punti qualsiasi gracchierebbe
+                if (std::abs (dA - c) > 1.5 * T + upShift (T))
+                {
+                    const int k = (int) std::round (std::abs (dA - c) / T);
+                    if (k >= 1 && k <= 8) { dbg ("centro-k", dA, c, T, k); splice (dA > c ? -1 : +1, T, k); return; }
+                    dbg ("centro", dA, c, T); startFade (dA, c, fadeMaxFor (sampleRate)); return;
+                }
                 // correzioni ampie verso l'alto: la testina scende in fretta, la giunta parte prima cosi' durante la
                 // sfumatura resta sempre lontana dalla scrittura
-                if (dA < jmax (c - 0.5 * T, 4.0 + upShift (T))) { splice (+1, T); return; }
-                if (dA > c + 0.5 * T) { splice (-1, T); return; }
+                // attesa dopo un punto di giunta poco simile (vedi splice): si riprova poco piu' avanti
+                if (spliceWait > 0) { --spliceWait; return; }
+                if (dA < lowEdge (T)) { splice (+1, T); return; }
+                // isteresi: una giunta verso l'alto atterra appena sopra c + T/2, quindi la soglia alta sta un quarto di
+                // periodo piu' in la'. Senza, la testina rimbalzava avanti e indietro con giunte ogni 5 ms (il gracchio)
+                if (dA > highEdge (T)) { splice (-1, T); return; }
             }
             else if (std::abs (dA - c) > 2.0 && unvoicedTime >= 0.03)
             {
@@ -343,16 +354,22 @@ namespace AuditionFx
             if (rTarget > 1.0) len = jmin (len, jmax (0.0015 * sampleRate, 0.9 * T / (rTarget - 1.0)));
             return len;
         }
+        /** Soglie della testina: sotto lowEdge si salta indietro di un periodo, sopra highEdge in avanti. */
+        double lowEdge (double T) const { return jmax ((double) centre - 0.5 * T, 4.0 + upShift (T)); }
+        double highEdge (double T) const { return jmax ((double) centre + 0.75 * T, lowEdge (T) + 1.3 * T); }
         /** Di quanto scende la testina durante una giunta (0 per spostamenti verso il basso). */
         double upShift (double T) const { return jmax (0.0, jmax (r, rTarget) - 1.0) * fadeFor (T); }
 
-        void splice (int dir, double T)
+        void splice (int dir, double T, int periods = 1)
         {
             const double c = (double) centre;
-            int lMin = (int) std::floor (0.9 * T), lMax = (int) std::ceil (1.1 * T);
+            int lMin = (int) std::floor ((periods - 0.1) * T), lMax = (int) std::ceil ((periods + 0.1) * T);
             // limiti: la nuova testina resta tra 4 campioni e il tratto previsto
             if (dir < 0) lMax = jmin (lMax, (int) std::floor (dA - 4.0));
             else         lMax = jmin (lMax, (int) std::floor (c + 1.2 * tMaxForCentre() + upShift (T) - dA));
+            // l'arrivo resta dentro le soglie con un margine: nessuna giunta subito dopo nel verso opposto
+            const int lLand = dir < 0 ? (int) std::floor (dA - lowEdge (T) - 0.1 * T) : (int) std::floor (highEdge (T) - 0.1 * T - dA);
+            if (periods == 1 && lLand >= (int) std::floor (0.8 * T)) lMax = jmin (lMax, lLand);
             lMin = jmax (2, jmin (lMin, lMax));
             if (lMax < 2) { dbg ("nolmax", dA, c, T); startFade (dA, c, 0.003 * sampleRate); return; }
 
@@ -371,18 +388,19 @@ namespace AuditionFx
                 }
                 return xy / std::sqrt (ea * eb);
             };
-            int best = jlimit (lMin, lMax, (int) std::round (T));
+            const double Tk = periods * T;
+            int best = jlimit (lMin, lMax, (int) std::round (Tk));
             double bestS = -2.0;
             for (int L = lMin; L <= lMax; L += stride)
             {
                 // a parita' di somiglianza si preferisce il periodo rilevato
-                const double s = score (L) - 0.05 * std::abs (L - T) / T;
+                const double s = score (L) - 0.05 * std::abs (L - Tk) / T;
                 if (s > bestS) { bestS = s; best = L; }
             }
             if (stride > 1)
                 for (int L = jmax (lMin, best - stride + 1); L <= jmin (lMax, best + stride - 1); ++L)
                 {
-                    const double s = score (L) - 0.05 * std::abs (L - T) / T;
+                    const double s = score (L) - 0.05 * std::abs (L - Tk) / T;
                     if (s > bestS) { bestS = s; best = L; }
                 }
             double frac = 0.0;
@@ -395,7 +413,16 @@ namespace AuditionFx
             // durata della giunta: un periodo (1,5-6 ms), mai tanto da portare una testina a meno di 4 campioni
             double len = fadeFor (T);
             if (r > 1.0) len = jmin (len, (jmin (dA, dA + dir * L) - 4.0) / (r - 1.0));
-            // nessun punto davvero simile (es. periodo sbagliato): giunta piu' lunga, si sente meno
+            // nessun punto davvero simile (voce graffiata, periodo incerto): se c'e' ancora margine si aspetta un
+            // quarto di periodo e si riprova (il segnale cambia e spesso combacia meglio); solo quando il margine
+            // finisce si sfuma, e piu' a lungo, che si sente meno
+            if (bestS < 0.55)
+            {
+                const bool room = dir < 0 ? dA < highEdge (T) + 0.35 * T && dA < c + 1.1 * tMaxForCentre()
+                                          : dA - jmax (1.0, r - 1.0) * 0.3 * T > 6.0 + upShift (T) && dA > lowEdge (T) - 0.25 * T;
+                if (room && periods == 1 && spliceTries < 6) { ++spliceTries; spliceWait = jmax (8, (int) (0.25 * T)); dbg ("attesa", L, T, bestS); return; }
+            }
+            spliceTries = 0;
             if (bestS < 0.4) len = jmax (len, fadeMaxFor (sampleRate));
             dbg (dir > 0 ? "giunta+" : "giunta-", L, T, bestS, len);
             startFade (dA, dA + dir * L, jmax (16.0, len));
