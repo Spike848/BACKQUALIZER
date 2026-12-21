@@ -41,7 +41,7 @@ namespace AuditionFx
             for (auto& f : bandHz) f.store (0.0f);
         }
 
-        static StringArray keyNames()     { auto k = PitchCorrector::keyNames(); k.insert (0, "Auto"); return k; }
+        static StringArray keyNames()     { return PitchCorrector::keyNames(); }
         static StringArray scaleNames()   { return { "Maggiore", "Minore", "Cromatica", "Pentatonica maggiore", "Pentatonica minore", "Blues" }; }
         static StringArray harmonyNames()
         {
@@ -176,7 +176,7 @@ namespace AuditionFx
             gC   = (float) (1.0 - std::exp (-1.0 / (0.01 * sr)));
 
             for (auto& h : hist) h = 0.0;
-            keyTimer = 0.0; keyKnown = false; autoKey = 0; autoMinor = false; pendKey = -1; pendCount = 0;
+            keyTimer = 0.0; keyKnown = false; haveGuess = false; autoKey = 0; autoMinor = false; pendKey = -1; pendCount = 0;
             haveChord = false; chordMask = 0; pendMel = -1; pendTime = 0.0;
             melody = -1; phraseBreak = true; unvoicedTime = 1.0; haveNote = false; jumpCount = 0; lastNote = jumpNote = 0.0;
             detectedNote.store (-1.0f); melodyNote.store (-1); voicing.store (0.0f);
@@ -525,10 +525,11 @@ namespace AuditionFx
             const int us = scale->getIndex();
             int k, s;
             bool minor;
-            if (key->getIndex() == 0)
+            if (false)   // modalita' automatica tolta: la tonalita' si sceglie sempre dal menu
             {
-                const int tonic = keyKnown ? autoKey : 0;
-                minor = keyKnown ? autoMinor : (us == 1 || us == 4 || us == 5);
+                const bool g = keyKnown || haveGuess;
+                const int tonic = g ? autoKey : 0;
+                minor = g ? autoMinor : (us == 1 || us == 4 || us == 5);
                 k = tonic;
                 switch (us)
                 {
@@ -540,12 +541,13 @@ namespace AuditionFx
             }
             else
             {
-                k = key->getIndex() - 1; s = us;
+                k = key->getIndex(); s = us;
                 minor = s == 1 || s == 4 || s == 5;
             }
             melMask = absMask (relMask (s), k);
             // gli accordi usano sempre la scala diatonica "madre" (maggiore o minore naturale)
             harmMask = absMask (PitchCorrector::scaleMask (minor ? 2 : 1), k);
+            harmMinor = minor;
             effectiveKey.store (k); effectiveScale.store (s);
             keyDetected.store (keyKnown);
         }
@@ -680,7 +682,7 @@ namespace AuditionFx
             pendMel = -1;
 
             int nts[maxNotes];
-            const int cnt = buildChord (melody, harmony->getIndex(), harmMask, nts);
+            const int cnt = buildChord (melody, harmony->getIndex(), harmMask, nts, effectiveKey.load(), harmMinor);
             const int oct = 12 * roundToInt (octave->get());
             chordMask = 0;
             for (int s = 0; s < cnt; ++s) chordMask |= 1 << (((nts[s] % 12) + 12) % 12);
@@ -706,7 +708,7 @@ namespace AuditionFx
         }
 
         /** Accordo attorno alla melodia (la melodia e' sempre la prima nota). */
-        static int buildChord (int mel, int mode, int hm, int* out)
+        static int buildChord (int mel, int mode, int hm, int* out, int tonic = -1, bool minor = false)
         {
             auto st = [hm] (int nt, int k) { return stepScale (nt, k, hm); };
             int c = 0;
@@ -723,8 +725,33 @@ namespace AuditionFx
                           out[c++] = root; out[c++] = st (mel, -2) - 12; out[c++] = mel - 12; out[c++] = root - 12; } break;
                 // Ampio (misurato sugli stem di Stan SB): melodia in cima, accordo aperto su quasi tre ottave
                 // (quinta sotto, terza un'ottava sotto, fondamentale un'ottava sotto)
-                case 7: { const int root = st (mel, -4);
-                          out[c++] = root; out[c++] = st (mel, -2) - 12; out[c++] = root - 12; } break;
+                case 7:
+                {
+                    // accordi della canzone, come un tastierista: la triade della tonalita' che contiene la melodia
+                    // (preferendo i gradi piu' usati: I, vi, IV, V...), basso sulla fondamentale nell'ottava 2,
+                    // quinta, ottava, terza, quinta e settima sopra; la melodia la canta gia' la voce
+                    if (tonic < 0) break;
+                    static const double wMaj[7] = { 1.0, 0.6, 0.5, 0.85, 0.8, 0.9, 0.1 };
+                    static const double wMin[7] = { 1.0, 0.1, 0.75, 0.8, 0.6, 0.9, 0.8 };
+                    const int mpc = ((mel % 12) + 12) % 12;
+                    int bestRoot = -1; double bestW = -1.0;
+                    int deg = 0;
+                    for (int pc = 0; pc < 12 && deg < 7; ++pc)
+                    {
+                        const int rpc = (tonic + pc) % 12;
+                        if (! inMask (hm, rpc)) continue;
+                        const int r0 = 48 + rpc, t3 = st (r0, 2), t5 = st (r0, 4);
+                        const bool has = rpc == mpc || ((t3 % 12) == mpc) || ((t5 % 12) == mpc);
+                        const double wgt = (minor ? wMin : wMaj)[deg] * (rpc == mpc ? 1.0 : 0.97);
+                        if (has && wgt > bestW) { bestW = wgt; bestRoot = rpc; }
+                        ++deg;
+                    }
+                    if (bestRoot < 0) bestRoot = tonic;   // nota fuori scala: accordo di tonica
+                    c = 0;
+                    const int b = 36 + bestRoot;          // basso tra C2 e B2
+                    out[c++] = b; out[c++] = st (b, 4); out[c++] = b + 12;
+                    out[c++] = st (b + 12, 2); out[c++] = st (b + 12, 4); out[c++] = st (b + 12, 6);
+                } break;
                 default: break;
             }
             for (int i = 0; i < c; ++i) out[i] = jlimit (12, 115, out[i]);
@@ -739,7 +766,7 @@ namespace AuditionFx
             static const double mnr[12] = { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
             double tot = 0.0;
             for (auto h : hist) tot += h;
-            if (tot < 1.5) return;   // servono almeno ~1,5 s di voce intonata
+            if (tot < 0.3) return;   // una prima stima dopo 0,3 s di voce intonata, confermata dopo 1,5 s
             const double mx = tot / 12.0;
             double sxx = 0.0;
             for (auto h : hist) sxx += (h - mx) * (h - mx);
@@ -761,7 +788,7 @@ namespace AuditionFx
                 }
             }
             const int cur = autoKey + (autoMinor ? 12 : 0);
-            if (! keyKnown) { autoKey = best % 12; autoMinor = best >= 12; keyKnown = true; return; }
+            if (! keyKnown) { autoKey = best % 12; autoMinor = best >= 12; haveGuess = true; keyKnown = tot >= 1.5; return; }
             if (best != cur && sc[best] > sc[cur] + 0.04)
             {
                 if (best == pendKey) ++pendCount; else { pendKey = best; pendCount = 1; }
@@ -793,7 +820,7 @@ namespace AuditionFx
         // tonalita'
         double hist[12] {};
         double keyTimer = 0.0;
-        bool keyKnown = false, autoMinor = false;
+        bool keyKnown = false, autoMinor = false, haveGuess = false, harmMinor = false;
         int autoKey = 0, pendKey = -1, pendCount = 0;
         int melMask = 0xfff, harmMask = 0xab5;
 

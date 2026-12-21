@@ -901,15 +901,14 @@ namespace AuditionFx
             // un solo menu, senza teoria: la tonalita' della canzone (maggiore e relativa minore hanno le stesse note)
             keyBox = &songKey;
             addAndMakeVisible (songKey);
-            songKey.addItem ("Auto (la riconosce da sola)", 1);
-            for (int k = 0; k < 12; ++k) songKey.addItem (songKeyName (k), k + 2);
-            songKey.setTooltip ("Scegli la tonalita' della canzone (la trovi su internet cercando titolo + key, oppure lascia Auto). "
+            for (int k = 0; k < 12; ++k) songKey.addItem (songKeyName (k), k + 1);
+            songKey.setTooltip ("Scegli la tonalita' della canzone (la trovi su internet cercando titolo + key). "
                                 "Maggiore e relativa minore hanno le stesse note, quindi vanno bene tutte e due: l'effetto si adatta da solo alla scala.");
             songKey.onChange = [this]
             {
                 const int id = songKey.getSelectedId();
                 if (id <= 0) return;
-                setChoice (*p.key, id == 1 ? 0 : id - 1);
+                setChoice (*p.key, id - 1);
                 setChoice (*p.scale, 0);   // Maggiore: le armonie usano le note della scala, uguali per la relativa minore
             };
             syncSongKey();
@@ -1097,7 +1096,7 @@ namespace AuditionFx
             const int maj = minorNow ? (ek + 3) % 12 : ek;
             g.setColour (textDim);
             g.setFont (uiFont (9.5f, Font::bold));
-            g.drawText (p.key->getIndex() == 0 ? (p.keyDetected.load() ? "AUTO" : "IN ASCOLTO") : "TONALITA'", Rectangle<float> (120.0f, 14.0f).withCentre (c.translated (0.0f, -22.0f)).toNearestInt(), Justification::centred);
+            g.drawText ("TONALITA'", Rectangle<float> (120.0f, 14.0f).withCentre (c.translated (0.0f, -22.0f)).toNearestInt(), Justification::centred);
             g.setColour (Colours::white);
             g.setFont (uiFont (22.0f, Font::bold));
             g.drawText (shortKey (maj), Rectangle<float> (120.0f, 26.0f).withCentre (c.translated (0.0f, -2.0f)).toNearestInt(), Justification::centred);
@@ -1220,7 +1219,6 @@ namespace AuditionFx
             const int ek = p.effectiveKey.load(), es = p.effectiveScale.load();
             const bool minorNow = es == 1 || es == 4 || es == 5;
             s << "   Tonalita': " << songKeyName (minorNow ? (ek + 3) % 12 : ek);
-            if (p.key->getIndex() == 0) s << (p.keyDetected.load() ? " (rilevata)" : " (in ascolto...)");
             g.drawText (s, info, Justification::centredLeft);
         }
         int currentMask() const
@@ -1245,7 +1243,7 @@ namespace AuditionFx
         {
             const int k = p.key->getIndex(), sc = p.scale->getIndex();
             const bool minor = sc == 1 || sc == 4 || sc == 5;
-            const int id = k == 0 ? 1 : ((k - 1 + (minor ? 3 : 0)) % 12) + 2;
+            const int id = ((k + (minor ? 3 : 0)) % 12) + 1;
             if (songKey.getSelectedId() != id) songKey.setSelectedId (id, dontSendNotification);
         }
         void repaintChanged() override
