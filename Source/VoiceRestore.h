@@ -118,7 +118,7 @@ namespace AuditionFx
                 bandValid[b] = c < 0.45 * sr;
             }
             for (auto& c : ch) prepareChan (c);
-            lastMixKey = -1.0f;
+            std::fill (std::begin (lastMix), std::end (lastMix), -1.0f);
             selW = algoSet (algo->getIndex()).nrMix;
             setLatencySamples (Lc + nrLat + N);
         }
@@ -407,7 +407,7 @@ namespace AuditionFx
             if (const int l = jmax (0, nr->getLatencySamples()); l != nrLat && l <= dryMask - 64)
             {
                 nrLat = l;
-                setLatencySamples (Lc + nrLat + N);
+                latencyPoster.post (Lc + nrLat + N);
             }
             const double selStep = 1.0 / (0.05 * sampleRate);
             updateMixWeights();
@@ -447,9 +447,10 @@ namespace AuditionFx
 
         void updateMixWeights()
         {
-            const float key = mix->get() + 1000.0f * mixLow->get() + 1.0e5f * mixMid->get() + 1.0e7f * mixHigh->get() + xLow->get() * 0.37f + xHigh->get() * 0.011f;
-            if (key == lastMixKey) return;
-            lastMixKey = key;
+            // confronto esatto dei sei valori (una chiave float unica perdeva le piccole variazioni)
+            const float now[6] { mix->get(), mixLow->get(), mixMid->get(), mixHigh->get(), xLow->get(), xHigh->get() };
+            if (std::equal (std::begin (now), std::end (now), std::begin (lastMix))) return;
+            std::copy (std::begin (now), std::end (now), std::begin (lastMix));
             const float m = mix->get() * 0.01f, ml = mixLow->get() * 0.01f, mm = mixMid->get() * 0.01f, mh = mixHigh->get() * 0.01f;
             const float l1 = std::log2 (xLow->get()), l2 = std::log2 (jmax (xHigh->get(), xLow->get() * 1.5f));
             auto step = [] (float t) { t = jlimit (0.0f, 1.0f, t); return t * t * (3.0f - 2.0f * t); };
@@ -988,7 +989,17 @@ namespace AuditionFx
         double sampleRate = 48000.0, hopSec = 0.005, selW = 1.0;
         int order = 10, N = 1024, H = 256, bins = 513, Lc = 64, nrLat = 0, dryMask = 0, pitchDec = 4, pitchTauMin = 28, pitchTauMax = 207, pitchLen = 574, tdFrames = 8, lastAlgo = -1;
         bool wasLinked = true;
-        float lastMixKey = -1.0f;
+        float lastMix[6] { -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f };
+        /** La latenza si dichiara sul thread dei messaggi: il thread audio scrive solo il valore e chiede l'aggiornamento. */
+        struct LatencyPoster : AsyncUpdater
+        {
+            explicit LatencyPoster (AudioProcessor& p) : owner (p) {}
+            ~LatencyPoster() override { cancelPendingUpdate(); }
+            void post (int v) { value.store (v, std::memory_order_relaxed); triggerAsyncUpdate(); }
+            void handleAsyncUpdate() override { owner.setLatencySamples (value.load (std::memory_order_relaxed)); }
+            AudioProcessor& owner;
+            std::atomic<int> value { 0 };
+        } latencyPoster { *this };
         float peakDecay = 0.99999f, ltAlpha = 0.0015f, rvTh = 0.6f, rvW = 0.3f, rvForce = 0.0f;
         int dbgOff = 0;
         float holeTh = 0.01f, holeFill = 0.1f;

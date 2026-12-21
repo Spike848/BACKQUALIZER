@@ -134,6 +134,8 @@ namespace AuditionFx
         {
             sampleRate = sr;
             setLatencySamples (0);
+            curLc = -1.0f; curPr = -100.0f;   // filtri del timbro ricalcolati alla nuova frequenza di campionamento
+            for (int c = 0; c < 2; ++c) { eqA[c].reset(); eqB[c].reset(); eqS[c].reset(); }
 
             // rilevatore: passa-basso 4 poli a 1,5 kHz, poi decimazione a circa 8 kHz
             dec = jmax (1, (int) std::floor (sr / 8000.0));
@@ -249,6 +251,7 @@ namespace AuditionFx
                     float x[2];
                     x[0] = b.getSample (0, i);
                     x[1] = np == 2 ? b.getSample (1, i) : x[0];
+                    for (auto& v : x) if (! std::isfinite (v)) v = 0.0f;   // un NaN in ingresso non deve bloccare i filtri
                     const float m = np == 1 ? x[0] : 0.5f * (x[0] + x[1]);
 
                     // --- rilevatore d'intonazione ---

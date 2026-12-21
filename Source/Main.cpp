@@ -1085,6 +1085,20 @@ public:
             repaint();
         }
         bool isMaximisedLike() const { return (bool) getProperties()["bq.maximised"]; }
+
+        // ridimensionata dai bordi dopo la massimizzazione: non e' piu' massimizzata (si puo' di nuovo trascinare)
+        void resized() override
+        {
+            DocumentWindow::resized();
+            if (! isMaximisedLike()) return;
+            if (const auto* d = juce::Desktop::getInstance().getDisplays().getDisplayForRect (getBounds()))
+                if (getBounds() != d->userBounds.toNearestInt())
+                {
+                    getProperties().set ("bq.maximised", false);
+                    restoreBounds = getBounds();
+                    if (auto* c = getContentComponent()) c->repaint();
+                }
+        }
         juce::Rectangle<int> restoreBounds;
 
         // clic sul nome del progetto nella barra del titolo: menu del progetto

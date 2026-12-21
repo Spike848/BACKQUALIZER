@@ -1098,11 +1098,16 @@ public:
         // potenza per bin (con inclinazione +3 dB/ottava: voce e musica appaiono "piatte" come negli analizzatori da studio)
         const float norm = 4.0f / (float) fftSize;
         const int half = fftSize / 2;
+        if (tiltRate != sampleRate)   // tabella dell'inclinazione: ricalcolata solo se cambia la frequenza di campionamento
+        {
+            tiltRate = sampleRate;
+            for (int k = 1; k < half; ++k)
+                tilt[(size_t) k] = std::pow (10.0f, 0.3f * std::log2 ((float) k * (float) sampleRate / (float) fftSize / 1000.0f));   // +3 dB per ottava
+        }
         for (int k = 1; k < half; ++k)
         {
-            const float hz = (float) k * (float) sampleRate / (float) fftSize;
             const float m = fftData[(size_t) k] * norm;
-            power[(size_t) k] = m * m * std::pow (10.0f, 0.3f * std::log2 (hz / 1000.0f));   // +3 dB per ottava
+            power[(size_t) k] = m * m * tilt[(size_t) k];
         }
         power[0] = power[1];
         // media su una banda in frazioni d'ottava; sotto i due bin si interpola tra i bin vicini (niente gradini nei bassi)
@@ -1125,14 +1130,20 @@ public:
             }
             return juce::jmax (-110.0f, 10.0f * std::log10 (p + 1.0e-14f));
         };
+        // coefficienti tarati a 60 fotogrammi/s, corretti col tempo reale trascorso (stessa velocita' anche se un fotogramma salta)
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        const float frames = lastFrameMs > 0.0 ? (float) juce::jlimit (0.25, 6.0, (nowMs - lastFrameMs) * 0.06) : 1.0f;
+        lastFrameMs = nowMs;
+        const float kUp = 1.0f - std::pow (1.0f - 0.33f, frames), kDown = 1.0f - std::pow (1.0f - 0.083f, frames);
+        const float kSlow = 1.0f - std::pow (1.0f - 0.036f, frames);
         for (int i = 0; i < numPoints; ++i)
         {
             const float hz = freqAt ((float) i);
             const float fastT = bandDb (hz, 1.0f / 6.0f), slowT = bandDb (hz, 1.0f);
             auto& s = spec[(size_t) i];
-            s += (fastT - s) * (fastT > s ? 0.33f : 0.083f);     // sale svelto, scende morbido (tarato per 60 fotogrammi/s)
+            s += (fastT - s) * (fastT > s ? kUp : kDown);         // sale svelto, scende morbido
             auto& w = slow[(size_t) i];
-            w += (slowT - w) * (w < -105.0f ? 1.0f : 0.036f);      // media lenta (curva arancio)
+            w += (slowT - w) * (w < -105.0f ? 1.0f : kSlow);       // media lenta (curva arancio)
         }
         repaint();
     }
@@ -1161,6 +1172,8 @@ private:
     std::array<float, 1024> wave {};
     std::vector<float> spec, slow;
     std::array<float, fftSize / 2> power {};
+    std::array<float, fftSize / 2> tilt {};   // +3 dB/ottava per bin (dipende solo dalla frequenza di campionamento)
+    double tiltRate = 0.0, lastFrameMs = 0.0;
     double sampleRate = 48000.0;
     juce::Rectangle<float> sourceRect;
     juce::Point<float> hover { -1.0f, -1.0f };
@@ -1246,6 +1259,8 @@ public:
     std::unique_ptr<ChainStrip> chainStrip;
     juce::Rectangle<int> chainArea;
     int analysisTick = 0;
+    int lastTapUid = -2, tapFresh = 0, tapStall = 0;   // analizzatore: sorgente e campioni nuovi arrivati dalla presa
+    uint32_t lastTapWrite = 0;
     Track* analysisSource = nullptr;   // traccia dell'analizzatore (scelta dal suo menu; di base la traccia 1, mai il master)
     double demoPhase = 0.0;
     void updateAnalysis();

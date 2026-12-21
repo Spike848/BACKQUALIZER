@@ -242,6 +242,8 @@
         }
 
         std::shared_ptr<ApoProgram> getProgram() const { const SpinLock::ScopedLockType sl (progLock); return program; }
+        /** Avvisi dell'ultima ricostruzione (copia sotto lock: rebuild puo' girare sul thread audio in prepareToPlay). */
+        StringArray getWarnings() const { const ScopedLock sl (configLock); return lastWarnings; }
 
         void prepareToPlay (double sr, int bs) override
         {
@@ -364,6 +366,7 @@
             auto prog = parseApo (text, sr, base, 0, &stored, &used, preferStored);
             { const ScopedLock sl (configLock); includeTexts = std::move (used); }
 
+            bool firNow[2] {};
             for (int c = 0; c < 2; ++c)
             {
                 const bool fir = ! prog->ch[c].graphic.empty();
@@ -374,7 +377,7 @@
                                                  sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no,
                                                  dsp::Convolution::Normalise::no);
                 }
-                firOn[c] = fir;
+                firNow[c] = fir;
             }
 
             std::vector<double> newStates[2];
@@ -382,23 +385,28 @@
             {
                 const SpinLock::ScopedLockType sl (progLock);
                 std::swap (program, prog);
-                for (int c = 0; c < 2; ++c) std::swap (states[c], newStates[c]);
-                // la catena vecchia (con il suo stato) resta per la dissolvenza del prossimo blocco
+                for (int c = 0; c < 2; ++c) { std::swap (states[c], newStates[c]); firOn[c] = firNow[c]; }   // FIR insieme al programma
+                // la catena vecchia (con il suo stato) resta per la dissolvenza del prossimo blocco;
+                // se una dissolvenza e' gia' in attesa, il programma appena sostituito non ha mai suonato: si tiene quello vecchio
                 if (fade && prog != nullptr)
                 {
-                    std::swap (prevProgram, prog);
-                    for (int c = 0; c < 2; ++c) std::swap (prevStates[c], newStates[c]);
-                    fadePending = true;
+                    if (! fadePending)
+                    {
+                        std::swap (prevProgram, prog);
+                        for (int c = 0; c < 2; ++c) std::swap (prevStates[c], newStates[c]);
+                        fadePending = true;
+                    }
                 }
                 else fadePending = false;
             }
-            lastWarnings = program->warnings;
-            return lastWarnings;   // i programmi e gli stati scartati vengono liberati qui, fuori dal thread audio
+            StringArray warn = program->warnings;
+            { const ScopedLock sl (configLock); lastWarnings = warn; }
+            return warn;   // i programmi e gli stati scartati vengono liberati qui, fuori dal thread audio
         }
 
         std::atomic<double> sampleRate { 48000.0 };
         CriticalSection rebuildLock;              // serializza rebuild (thread dei messaggi / prepareToPlay)
-        CriticalSection configLock;
+        mutable CriticalSection configLock;
         String config, sourceName;
         File dir;
         std::map<String, String> includeTexts;   // copie dei file inclusi (percorso completo -> testo), salvate nel progetto

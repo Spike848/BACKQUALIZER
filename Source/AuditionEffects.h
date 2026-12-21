@@ -704,7 +704,8 @@ namespace AuditionFx
             // la latenza la dichiara il thread dei messaggi (LatencyFollower): qui si legge soltanto
             if (lookaheadFromParams() != latency.get()) latency.requestUpdate();
             const int L = jlimit (1, jmax (1, capacity - 2), latency.get());
-            if (L != currentL) { for (auto& s : st) s.reset(); currentL = L; }
+            // look-ahead cambiato: si riparte dal guadagno attuale (non da 1), cosi' i picchi restano sotto il ceiling
+            if (L != currentL) { for (auto& s : st) s.reseed (s.boxFill > 0 ? jlimit (0.0, 1.0, s.boxSum / s.boxFill) : 1.0); currentL = L; }
 
             const float in = (float) fromDb (boost->get());
             const double ceil = fromDb (ceiling->get());
@@ -808,8 +809,11 @@ namespace AuditionFx
             double boxSum = 0.0, r = 1.0;
 
             void init (int c) { cap = c; hv.assign ((size_t) c, 1.0); hi.assign ((size_t) c, 0); box.assign ((size_t) c, 1.0); reset(); }
-            void reset() { head = tail = 0; t = 0; boxPos = 0; boxSum = 0.0; r = 1.0; std::fill (box.begin(), box.end(), 1.0); boxFill = 0; }
+            void reset() { head = tail = 0; t = 0; boxPos = 0; boxSum = 0.0; r = 1.0; seed = 1.0; std::fill (box.begin(), box.end(), 1.0); boxFill = 0; }
+            /** Come reset, ma la media mobile e il rilascio partono dal guadagno g. */
+            void reseed (double g) { reset(); seed = r = g; }
             int boxFill = 0;
+            double seed = 1.0;
 
             /** Copia lo stato di o (stessa capacita': nessuna allocazione). */
             void copyFrom (const State& o)
@@ -818,7 +822,7 @@ namespace AuditionFx
                 std::copy (o.hv.begin(), o.hv.end(), hv.begin());
                 std::copy (o.hi.begin(), o.hi.end(), hi.begin());
                 std::copy (o.box.begin(), o.box.end(), box.begin());
-                head = o.head; tail = o.tail; t = o.t; boxPos = o.boxPos; boxSum = o.boxSum; r = o.r; boxFill = o.boxFill;
+                head = o.head; tail = o.tail; t = o.t; boxPos = o.boxPos; boxSum = o.boxSum; r = o.r; boxFill = o.boxFill; seed = o.seed;
             }
 
             double push (double v, int L, double rc)
@@ -834,7 +838,7 @@ namespace AuditionFx
                 r = h < r ? h : h + rc * (r - h);
 
                 // media mobile su L campioni
-                if (boxFill < L) { boxFill = L; boxSum = 0.0; for (int k = 0; k < L; ++k) { box[(size_t) k] = 1.0; boxSum += 1.0; } boxPos = 0; }
+                if (boxFill < L) { boxFill = L; boxSum = 0.0; for (int k = 0; k < L; ++k) { box[(size_t) k] = seed; boxSum += seed; } boxPos = 0; }
                 boxSum += r - box[(size_t) boxPos];
                 box[(size_t) boxPos] = r;
                 boxPos = (boxPos + 1) % L;

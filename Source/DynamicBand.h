@@ -90,8 +90,11 @@ namespace AuditionFx
             for (auto& h : scHist) for (auto& v : h) v = 0.0;
             for (auto& f : sc) f.reset();
             for (auto& f : dyn) f.reset();
+            scLo = scHi = -1.0;   // filtri del rilevatore ricalcolati alla nuova frequenza di campionamento
             table.assign (maxEntries + 2, {});
+            tableNext.assign (maxEntries + 2, {});
             builtLo = builtHi = -1.0; builtUpTo = -1;
+            nextLo = nextHi = -1.0; nextUpTo = -2;
             latency.update();
             meterA = 0.0f;
         }
@@ -297,6 +300,11 @@ namespace AuditionFx
         int builtUpTo = -1;
         int samplesSinceBuild = 0;   // campioni dall'ultima ricostruzione per cambio degli incroci
         std::complex<double> contRoots[4];
+        // tabella in costruzione (incroci cambiati): completata a pezzi, poi scambiata con quella in uso
+        std::vector<Entry> tableNext;
+        std::complex<double> nextRoots[4];
+        double nextLo = -1.0, nextHi = -1.0;
+        int nextUpTo = -2;   // -2: nessuna costruzione in corso
 
         LatencyFollower latency { *this, [this] { return lookaheadSamples(); }, 0 };
         /** Ritardo del segnale: look-ahead + 1 ms di anticipo in piu' (Pro-MB anticipa la riduzione di ~2 ms con
@@ -353,17 +361,40 @@ namespace AuditionFx
 
         /** Tabella dei coefficienti da 0 al range richiesto (passi di 0,05 dB), ricostruita se cambiano gli incroci.
             Si estende solo quando serve: con 6 dB di range sono ~120 fattorizzazioni (qualche decina di microsecondi).
-            Mentre gli incroci si muovono (manopola/automazione) la ricostruzione avviene al massimo ogni ~20 ms;
-            a incroci fermi la tabella finale e' identica (si riparte sempre dalle radici di partenza). */
+            Quando gli incroci cambiano la nuova tabella si costruisce a pezzi (48 voci per blocco) mentre si usa la
+            vecchia, poi si scambiano: niente picchi di CPU in un solo blocco. A incroci fermi la tabella finale e'
+            identica (si riparte sempre dalle radici di partenza). */
         void ensureTable (double fLo, double fHi, double maxGr, int numSamples)
         {
             if (table.empty()) return;
             const int need = jlimit (1, maxEntries, (int) std::ceil (maxGr / grStep) + 1);
             samplesSinceBuild = jmin (samplesSinceBuild + numSamples, 1 << 30);
-            if ((fLo != builtLo || fHi != builtHi) && (builtUpTo < 0 || samplesSinceBuild >= roundToInt (0.02 * sampleRate)))
+            if (builtUpTo < 0)
             {
-                builtLo = fLo; builtHi = fHi; builtUpTo = -1; samplesSinceBuild = 0;
+                // prima costruzione (dopo prepareToPlay): subito, serve almeno una voce
+                builtLo = fLo; builtHi = fHi; samplesSinceBuild = 0;
                 startRoots (sampleRate, fLo, fHi, contRoots);
+            }
+            else if ((fLo != builtLo || fHi != builtHi) && nextUpTo < -1 && samplesSinceBuild >= roundToInt (0.02 * sampleRate))
+            {
+                // incroci cambiati: la nuova tabella si costruisce a pezzi in secondo piano, quella attuale resta in uso
+                nextLo = fLo; nextHi = fHi; nextUpTo = -1; samplesSinceBuild = 0;
+                startRoots (sampleRate, fLo, fHi, nextRoots);
+            }
+            if (nextUpTo >= -1)
+            {
+                for (int budget = 48; nextUpTo < need && budget > 0; --budget)
+                {
+                    ++nextUpTo;
+                    sectionsFor (sampleRate, nextLo, nextHi, nextUpTo * grStep, nextRoots, tableNext[(size_t) nextUpTo].a, tableNext[(size_t) nextUpTo].b);
+                }
+                if (nextUpTo >= need)
+                {
+                    std::swap (table, tableNext);   // scambio dei puntatori: nessuna allocazione
+                    builtLo = nextLo; builtHi = nextHi; builtUpTo = nextUpTo;
+                    std::copy (std::begin (nextRoots), std::end (nextRoots), std::begin (contRoots));
+                    nextUpTo = -2;
+                }
             }
             while (builtUpTo < need)
             {

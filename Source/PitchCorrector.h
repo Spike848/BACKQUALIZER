@@ -142,7 +142,7 @@ namespace AuditionFx
             for (int i = 0; i < n; ++i)
             {
                 float x[2];
-                for (int c = 0; c < 2; ++c) x[c] = b.getSample (jmin (c, nc - 1), i);
+                for (int c = 0; c < 2; ++c) { x[c] = b.getSample (jmin (c, nc - 1), i); if (! std::isfinite (x[c])) x[c] = 0.0f; }
                 const int wi = (int) (w & mask);
                 buf[0][(size_t) wi] = x[0]; buf[1][(size_t) wi] = x[1];
                 const float m = np == 1 ? x[0] : 0.5f * (x[0] + x[1]);
@@ -182,6 +182,7 @@ namespace AuditionFx
                 dA = jmax (3.0, dA + 1.0 - r);
                 if (drift && fadePos < 0) dA += jlimit (-0.02, 0.02, (double) centre - dA);   // +-2 %: inudibile, niente salti
                 inLevel += 0.002f * (m * m - inLevel);
+                if (! std::isfinite (inLevel)) inLevel = 0.0f;
                 if (fadePos >= 0)
                 {
                     dB = jmax (3.0, dB + 1.0 - r);
@@ -211,6 +212,7 @@ namespace AuditionFx
                 float s = a + (b - a) * f;
                 // timbro leggermente diverso per ogni copia
                 dTone[k] += (k == 0 ? 0.55f : 0.35f) * (s - dTone[k]);
+                if (! std::isfinite (dTone[k])) dTone[k] = 0.0f;
                 v[k] = dTone[k];
             }
             const float dry = 1.0f - 0.35f * mix, wet = 0.7f * mix;

@@ -397,7 +397,7 @@ namespace AuditionFx
             const double s = sr;
             for (int c = 0; c < 2; ++c)
             {
-                wobRing[c].prepare ((int) (0.12 * s) + 16);
+                wobRing[c].prepare ((int) (0.32 * s) + 16);   // ritardo massimo con Flux al 100%: circa 270 ms
                 echoRing[c].prepare ((int) (8.1 * s) + 64);
                 latRing[c].prepare (kLatency + 32);
             }
@@ -472,6 +472,9 @@ namespace AuditionFx
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             if (n == 0 || nc == 0 || ! prepared) return;
             ScopedNoDenormals noDenormals;
+            for (int c = 0; c < nc; ++c)   // un campione non valido in ingresso non deve bloccare inviluppi e riverbero
+                for (auto* x = b.getWritePointer (c), *end = x + n; x != end; ++x)
+                    if (! std::isfinite (*x)) *x = 0.0f;
             updateBlock();
 
             static const float kAp[10] = { 0.0396f, -0.3821f, 0.8464f, 0.3518f, 0.1065f, 0.0284f, 0.0071f, 0.0017f, 0.0004f, 0.0001f };
@@ -1240,6 +1243,8 @@ namespace AuditionFx
             for (int c = 0; c < 2; ++c)
                 if (! std::isfinite (echoRing[c].at (0))) { echoRing[0].clear(); echoRing[1].clear(); break; }
             if (! std::isfinite (held[0]) || ! std::isfinite (held[1])) held[0] = held[1] = 0.0f;
+            if (! std::isfinite (envF) || ! std::isfinite (envD) || ! std::isfinite (envE)) envF = envD = envE = 0.0f;
+            for (auto& ap : diff) if (! std::isfinite (ap.r.at (0))) { for (auto& a2 : diff) a2.r.clear(); break; }
         }
     };
 }

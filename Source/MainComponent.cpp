@@ -2150,6 +2150,8 @@ void MainComponent::moveTrack (Track& t, int delta)
 //==============================================================================
 void MainComponent::showAddPluginMenu (Track& track, Component& target)
 {
+    // completePendingLoads puo' ricostruire le righe e cancellare il pulsante che ha aperto il menu
+    Component::SafePointer<Component> safeTarget (&target);
     completePendingLoads();   // il nuovo effetto va dopo quelli della sessione, non in mezzo
     auto types = knownPlugins.getTypes();
     types.removeIf ([] (const PluginDescription& d) { return d.isInstrument; });
@@ -2175,7 +2177,9 @@ void MainComponent::showAddPluginMenu (Track& track, Component& target)
     }
 
     auto* trackPtr = &track;
-    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target),
+    const auto opts = safeTarget != nullptr ? PopupMenu::Options().withTargetComponent (safeTarget.getComponent())
+                                            : PopupMenu::Options().withMousePosition();
+    m.showMenuAsync (opts,
                      [this, types, internalFx, trackPtr] (int result)
     {
         if (result == -1) { showPluginManager(); return; }
@@ -2263,9 +2267,10 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
         }
         if (r == 6)
         {
-            launchChooser ("Importa preset plugin", "*.fxp;*.fxb;*.vstpreset;*.bmpreset;*.txt", false, {}, [this, trackPtr, slotPtr] (const File& f)
+            launchChooser ("Importa preset plugin", "*.fxp;*.fxb;*.vstpreset;*.bmpreset;*.txt", false, {}, [this, uid = slotPtr->uid] (const File& f)
             {
-                if (! trackExists (trackPtr) || slotPtr->instance == nullptr) return;
+                auto* slotPtr = slotByUid (uid);   // lo slot puo' essere stato tolto mentre la finestra era aperta
+                if (slotPtr == nullptr || slotPtr->instance == nullptr) return;
                 if (auto* apo = dynamic_cast<AuditionFx::ApoEQ*> (slotPtr->instance.get()))
                 {
                     showWarnings ("Equalizer APO", apo->importFile (f));
@@ -2282,9 +2287,10 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
         {
             if (slotPtr->instance == nullptr) return;
             auto ext = PresetIO::presetExtensionFor (*slotPtr->instance);
-            launchChooser ("Esporta preset plugin", "*" + ext + ";*.bmpreset", true, slotPtr->description.name + ext, [this, trackPtr, slotPtr] (const File& f)
+            launchChooser ("Esporta preset plugin", "*" + ext + ";*.bmpreset", true, slotPtr->description.name + ext, [this, uid = slotPtr->uid] (const File& f)
             {
-                if (! trackExists (trackPtr) || slotPtr->instance == nullptr) return;
+                auto* slotPtr = slotByUid (uid);
+                if (slotPtr == nullptr || slotPtr->instance == nullptr) return;
                 bool crashed = false;
                 if (! PresetIO::savePluginPreset (*slotPtr->instance, f, &crashed))
                 {
@@ -2718,6 +2724,9 @@ void MainComponent::updateWatermark (float px)
 
 void MainComponent::timerCallback()
 {
+    // modifiche fatte nelle finestre dei plugin: contano anche con la finestra principale nella tray
+    if (pluginWatcher.changed.exchange (false)) markDirty();
+
     // salvataggio automatico della sessione: se cambia qualcosa, al massimo ogni 90 secondi
     // (protegge il lavoro se il PC o un plugin si bloccano durante un live)
     // (con plugin ancora in caricamento progressivo si rimanda: salvare forzerebbe il caricamento di tutti)
@@ -4034,13 +4043,13 @@ ChainStrip::ChainStrip (MainComponent& o) : owner (o)
     Ui::icon (chainButton, "chain");
     chainButton.getProperties().set ("bq.tint", (juce::int64) Palette::violet.getARGB());
     chainButton.setTooltip ("Preset della catena effetti di questa traccia (salva, carica, importa)");
-    chainButton.onClick = [this] { if (track != nullptr && owner.hasTrack (track)) owner.showChainPresetMenu (*track, chainButton); };
+    chainButton.onClick = [this] { if (track != nullptr && owner.hasTrack (track) && ! owner.isLocked()) owner.showChainPresetMenu (*track, chainButton); };
     addAndMakeVisible (addCard);
     Ui::style (addCard, "dashed");
     Ui::icon (addCard, "plus");
     addCard.setColour (TextButton::textColourOffId, Palette::textDim);
     addCard.setTooltip ("Aggiungi un effetto a questa traccia");
-    addCard.onClick = [this] { if (track != nullptr && owner.hasTrack (track)) owner.showAddPluginMenu (*track, addCard); };
+    addCard.onClick = [this] { if (track != nullptr && owner.hasTrack (track) && ! owner.isLocked()) owner.showAddPluginMenu (*track, addCard); };
 }
 
 void ChainStrip::refresh (Track* t)
@@ -4066,10 +4075,10 @@ void ChainStrip::refresh (Track* t)
             c->setTooltip (c->name + "\nClic: apri  -  Pulsante: accendi/spegni  -  Clic destro: opzioni");
             auto valid = [this, slot] { if (track == nullptr || ! owner.hasTrack (track)) return false; for (auto& q : track->plugins) if (q.get() == slot) return true; return false; };
             c->onOpen  = [this, slot, valid] { if (valid()) owner.openPluginWindow (*slot, track->name); };
-            c->onMenu  = [this, slot, valid, c] { if (valid()) owner.showSlotMenu (*track, *slot, *c); };
+            c->onMenu  = [this, slot, valid, c] { if (valid() && ! owner.isLocked()) owner.showSlotMenu (*track, *slot, *c); };   // bloccato: solo apertura
             c->onPower = [this, slot, valid]
             {
-                if (! valid() || slot->crashed.load()) return;
+                if (! valid() || slot->crashed.load() || owner.isLocked()) return;   // blocco live: la catena non si tocca
                 const bool before = slot->bypassed.load();
                 slot->bypassed = ! before;
                 owner.recordPower (*track, *slot, before);
@@ -4157,6 +4166,16 @@ void MainComponent::updateAnalysis()
             buf[(size_t) i] = 0.25f * v + 0.004f * (rng.nextFloat() * 2.0f - 1.0f);
         }
     }
-    else AudioEngine::analysisTap.copyLatest (buf.data(), SpectrumView::fftSize);
+    else
+    {
+        // traccia muta/esclusa/ferma: l'indice non avanza -> silenzio (non l'ultimo fotogramma congelato);
+        // appena cambiata la sorgente si mostra silenzio finche' non arrivano campioni della nuova traccia
+        const int uidNow = AudioEngine::analysisTap.uid.load (std::memory_order_relaxed);
+        const uint32_t w = AudioEngine::analysisTap.copyLatest (buf.data(), SpectrumView::fftSize);
+        if (uidNow != lastTapUid) { lastTapUid = uidNow; lastTapWrite = w; tapFresh = 0; tapStall = 0; }
+        else if (w != lastTapWrite) { tapFresh = juce::jmin (tapFresh + (int) (w - lastTapWrite), SpectrumView::fftSize); lastTapWrite = w; tapStall = 0; }
+        else if (++tapStall > 8) tapFresh = 0;   // ferma da piu' di ~130 ms (i buffer grandi arrivano a scatti)
+        for (int i = 0; i < SpectrumView::fftSize - tapFresh; ++i) buf[(size_t) i] = 0.0f;   // solo i campioni della traccia attuale
+    }
     spectrum.pushFrame (buf.data(), sr);
 }

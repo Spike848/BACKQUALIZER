@@ -229,7 +229,8 @@ public:
         rate = sampleRate;
         // i due lati scrivono e leggono a blocchi di dimensioni diverse: serve almeno la somma dei due
         minTarget = mainBlock + devBlock + 64;
-        maxTarget = minTarget * 4;
+        maxTarget = juce::jmin (minTarget * 4, fifoSize - 1 - 2 * maxChunk);   // mai oltre la capacita' del FIFO
+        minTarget = juce::jmin (minTarget, maxTarget);
         target = minTarget;
         fifo.reset();
         primedConsumer = false;
@@ -328,7 +329,7 @@ private:
 
         // stallo di uno dei due lati: il ricampionamento (max 0,2%) smaltirebbe l'eccesso in minuti,
         // quindi oltre il doppio dell'obiettivo si scarta subito (sempre sotto la capacita' del FIFO)
-        if (ready > juce::jmin (target + juce::jmax (2048, target), fifoSize - 1 - maxChunk))
+        if (ready > target && ready > juce::jmin (target + juce::jmax (2048, target), fifoSize - 1 - maxChunk))
         {
             fifo.finishedRead (ready - target);
             ready = target;
@@ -463,20 +464,22 @@ struct AnalysisTap
 {
     static constexpr int size = 16384, mask = size - 1;
     float buf[size] {};
-    std::atomic<int> write { 0 };
+    std::atomic<uint32_t> write { 0 };   // senza segno: il giro dopo ore di funzionamento e' definito
     std::atomic<int> uid { -1 };
     void push (const juce::AudioBuffer<float>& b, int n) noexcept
     {
-        int w = write.load (std::memory_order_relaxed);
+        const uint32_t w = write.load (std::memory_order_relaxed);
         const float* l = b.getReadPointer (0);
         const float* r = b.getNumChannels() > 1 ? b.getReadPointer (1) : l;
-        for (int i = 0; i < n; ++i) buf[(w + i) & mask] = 0.5f * (l[i] + r[i]);
-        write.store (w + n, std::memory_order_release);
+        for (int i = 0; i < n; ++i) buf[(w + (uint32_t) i) & mask] = 0.5f * (l[i] + r[i]);
+        write.store (w + (uint32_t) n, std::memory_order_release);
     }
-    void copyLatest (float* dst, int count) const noexcept
+    /** Copia gli ultimi campioni; restituisce l'indice di scrittura (se non si muove la traccia e' ferma/muta). */
+    uint32_t copyLatest (float* dst, int count) const noexcept
     {
-        const int w = write.load (std::memory_order_acquire);
-        for (int i = 0; i < count; ++i) dst[i] = buf[(w - count + i) & mask];
+        const uint32_t w = write.load (std::memory_order_acquire);
+        for (int i = 0; i < count; ++i) dst[i] = buf[(w - (uint32_t) count + (uint32_t) i) & mask];
+        return w;
     }
 };
 
@@ -1114,6 +1117,13 @@ private:
                 {
                     b.addFrom (0, 0, b, 1, 0, n);
                     b.copyFrom (1, 0, b, 0, 0, n);
+                }
+                // un NaN/infinito dalla scheda (o da un cavo virtuale) non deve bloccare i filtri dei plugin della traccia
+                if (! allFinite (b, 2, n))
+                {
+                    b.clear (0, 0, n);
+                    b.clear (1, 0, n);
+                    outputNonFiniteCount.fetch_add (1, std::memory_order_relaxed);
                 }
             }
 

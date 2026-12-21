@@ -1434,6 +1434,9 @@ namespace AuditionFx
     class ApoEditor : public EditorBase
     {
     public:
+        // la finestra di scelta file va chiusa per prima: il suo distruttore fa girare i messaggi (timer dell'editor)
+        ~ApoEditor() override { chooser.reset(); }
+
         explicit ApoEditor (ApoEQ& e) : EditorBase (e, 820, 600), p (e)
         {
             enableSpectrum();
@@ -1504,7 +1507,7 @@ namespace AuditionFx
             };
             info.setColour (Label::textColourId, Palette::textDim);
             addAndMakeVisible (info);
-            showResult (p.lastWarnings);
+            showResult (p.getWarnings());
             resized();
         }
 
@@ -1606,7 +1609,7 @@ namespace AuditionFx
             knownProg = p.getProgram();
             text.setText (shownConfig, false);
             userEdited = externalPending = false;
-            showResult (p.lastWarnings);
+            showResult (p.getWarnings());
         }
 
         void showResult (const StringArray& warnings)
