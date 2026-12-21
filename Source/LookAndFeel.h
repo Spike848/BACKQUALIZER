@@ -102,6 +102,48 @@ namespace Ui
             p.addCentredArc (P (0.5f, 0.5f).x, P (0.5f, 0.5f).y, s * 0.2f, s * 0.2f, 0.0f, 0.75f, 2.4f, true);
             p.addCentredArc (P (0.5f, 0.5f).x, P (0.5f, 0.5f).y, s * 0.36f, s * 0.36f, 0.0f, 0.75f, 2.4f, true);
         }
+        else if (name == "note")    // nota musicale
+        {
+            p.addEllipse (Rectangle<float> (P (0.16f, 0.62f), P (0.44f, 0.86f)));
+            p.addEllipse (Rectangle<float> (P (0.56f, 0.52f), P (0.84f, 0.76f)));
+            line (0.43f, 0.74f, 0.43f, 0.2f); line (0.83f, 0.64f, 0.83f, 0.1f);
+            line (0.43f, 0.2f, 0.83f, 0.1f); line (0.43f, 0.32f, 0.83f, 0.22f);
+        }
+        else if (name == "crown")   // corona (master)
+        {
+            p.startNewSubPath (P (0.14f, 0.78f)); p.lineTo (P (0.1f, 0.3f)); p.lineTo (P (0.33f, 0.52f)); p.lineTo (P (0.5f, 0.2f));
+            p.lineTo (P (0.67f, 0.52f)); p.lineTo (P (0.9f, 0.3f)); p.lineTo (P (0.86f, 0.78f)); p.closeSubPath();
+        }
+        else if (name == "wave")    // forma d'onda
+        {
+            p.startNewSubPath (P (0.05f, 0.5f));
+            for (int i = 1; i <= 24; ++i)
+            {
+                const float t = (float) i / 24.0f, env = std::sin (t * MathConstants<float>::pi);
+                p.lineTo (P (0.05f + 0.9f * t, 0.5f + 0.36f * env * std::sin (t * 30.0f)));
+            }
+        }
+        else if (name == "bars")    // barre dello spettro
+        {
+            const float hs[] = { 0.35f, 0.6f, 0.85f, 0.5f, 0.7f };
+            for (int i = 0; i < 5; ++i) line (0.18f + 0.16f * (float) i, 0.88f, 0.18f + 0.16f * (float) i, 0.88f - 0.7f * hs[i]);
+        }
+        else if (name == "curve")   // curva morbida
+        {
+            p.startNewSubPath (P (0.08f, 0.72f));
+            p.cubicTo (P (0.35f, 0.72f), P (0.4f, 0.28f), P (0.62f, 0.3f));
+            p.cubicTo (P (0.78f, 0.32f), P (0.82f, 0.5f), P (0.94f, 0.42f));
+        }
+        else if (name == "power")   // accensione
+        {
+            p.addCentredArc (P (0.5f, 0.55f).x, P (0.5f, 0.55f).y, s * 0.32f, s * 0.32f, 0.0f, 0.6f, MathConstants<float>::twoPi - 0.6f, true);
+            line (0.5f, 0.12f, 0.5f, 0.5f);
+        }
+        else if (name == "chain")   // anelli di catena
+        {
+            p.addRoundedRectangle (Rectangle<float> (P (0.08f, 0.36f), P (0.58f, 0.64f)), s * 0.14f);
+            p.addRoundedRectangle (Rectangle<float> (P (0.42f, 0.36f), P (0.92f, 0.64f)), s * 0.14f);
+        }
         else if (name == "mic")     // microfono: capsula, archetto e asta
         {
             p.addRoundedRectangle (Rectangle<float> (P (0.36f, 0.08f), P (0.64f, 0.58f)), s * 0.14f);

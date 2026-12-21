@@ -150,7 +150,8 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     addFxButton.setColour (TextButton::textColourOffId, Palette::textDim);
     addFxButton.getProperties().set ("bq.hover", (juce::int64) Palette::text.getARGB());
     addFxButton.onClick = [this] { owner.showAddPluginMenu (track, addFxButton); };
-    addAndMakeVisible (addFxButton);
+    Ui::style (addFxButton, "dashed");
+    fxList.addAndMakeVisible (addFxButton);   // in fondo all'elenco degli effetti
     presetBox.setTooltip ("Preset: scegline uno per cambiare al volo tutta la catena effetti della traccia.\n"
                           "La libreria dei preset e' comune a tutte le tracce e a tutti i progetti.\n"
                           "Importa .bmfx, tracce da sessioni Audition (.sesx) o preset Equalizer APO (.txt), anche piu' file insieme.\n"
@@ -451,8 +452,13 @@ void TrackRow::paint (Graphics& g)
     // etichette piccole delle colonne
     g.setFont (FontOptions (11.0f));
     g.setColour (Palette::textDim);
-    if (! track.isMaster)   // microfono arancio accanto al nome
-        Ui::drawIcon (g, "mic", Rectangle<float> (16.0f, 16.0f).withCentre ({ (float) nameLabel.getX() - 6.0f, (float) nameLabel.getBounds().getCentreY() }), Palette::fireOrange);
+    {
+        // icona accanto al nome: corona per il master, microfono per le voci, nota per il resto
+        const auto n = track.name.toLowerCase();
+        const char* ic = track.isMaster ? "crown" : (n.contains ("mic") || n.contains ("voc") || n.contains ("vox") || n.contains ("canto") ? "mic" : "note");
+        Ui::drawIcon (g, ic, Rectangle<float> (17.0f, 17.0f).withCentre ({ (float) nameLabel.getX() - 7.0f, (float) nameLabel.getBounds().getCentreY() }),
+                      track.isMaster ? Palette::fireYellow : Palette::fireOrange);
+    }
     // ingresso e uscita: icone (microfono, altoparlante); il nome completo e' nel tooltip dei menu
     auto capIcon = [&g] (Rectangle<int> c, const char* name)
     {
@@ -532,7 +538,7 @@ int TrackRow::dropTargetAt (Point<int> p, Rectangle<int>& line, Rectangle<int>& 
     line = header = {};
     const int n = (int) track.plugins.size();
     // elenco chiuso o vuoto: si evidenzia l'intestazione "Effetti" e si inserisce in fondo
-    auto atEnd = [&] { header = fxToggle.getBounds().getUnion (addFxButton.getBounds()).expanded (1); return n; };
+    auto atEnd = [&] { header = fxToggle.getBounds().expanded (1); return n; };
     if (! track.fxExpanded || fxRows.isEmpty()) return atEnd();
 
     // posizione dalle righe reali (quelle visibili: le altre sono nel "+N")
@@ -592,7 +598,7 @@ void TrackRow::resized()
 
     auto head = r.removeFromTop (20);
     if (! track.isMaster) { removeButton.setBounds (head.removeFromRight (20)); head.removeFromRight (2); }
-    if (! track.isMaster) head.removeFromLeft (18);   // icona del microfono
+    head.removeFromLeft (20);   // icona accanto al nome
     nameLabel.setBounds (head.translated (-4, 0));
     r.removeFromTop (4);
     auto line = [&r] { auto a = r.removeFromTop (22); r.removeFromTop (3); return a; };
@@ -617,8 +623,6 @@ void TrackRow::resized()
     presetBox.setBounds (line());
     {
         auto a = line();
-        addFxButton.setBounds (a.removeFromRight (26));
-        a.removeFromRight (3);
         fxToggle.setBounds (a);
         fxToggle.setButtonText ((narrow ? "FX " : "Effetti  ") + String ((int) track.plugins.size()));
     }
@@ -649,7 +653,7 @@ void TrackRow::layoutFx()
 {
     const int h = track.fxExpanded ? 22 : 20, gap = 2;
     const int count = track.fxExpanded ? fxRows.size() : chips.size();
-    fxList.contentH = count > 0 ? count * (h + gap) - gap : 0;
+    fxList.contentH = count * (h + gap) + 24;   // + riga "Aggiungi effetto"
     fxList.scroll = jlimit (0, jmax (0, fxList.contentH - fxList.getHeight()), fxList.scroll);
     const int w = fxList.getWidth() - (fxList.canScroll() ? 6 : 0);   // spazio per la barra di scorrimento
     for (int i = 0; i < count; ++i)
@@ -658,6 +662,8 @@ void TrackRow::layoutFx()
         c->setBounds (0, i * (h + gap) - fxList.scroll, w, h);
         c->setVisible (true);
     }
+    addFxButton.setButtonText (narrowStrips ? "Effetto" : "Aggiungi effetto");
+    addFxButton.setBounds (0, count * (h + gap) - fxList.scroll, w, 24);
     fxList.repaint();
 }
 
@@ -863,6 +869,10 @@ MainComponent::MainComponent()
     changeListenerCallback (&deviceManager);
     setSize (1280, 720);
     startTimerHz (60);   // meter fluidi: 60 aggiornamenti al secondo (si ridisegna solo cio' che cambia)
+    addAndMakeVisible (spectrum);
+    spectrum.onSourceMenu = [this] (Rectangle<int> a) { showSourceMenu (a); };
+    chainStrip = std::make_unique<ChainStrip> (*this);
+    addAndMakeVisible (*chainStrip);
     addAndMakeVisible (sparkLayer);
     addMouseListener (&sparkLayer, true);
     if (! previewMode) sparkLayer.startIntro();
@@ -1171,6 +1181,11 @@ void MainComponent::resized()
         statusLabel.setBounds (sb);
     }
 
+    // catena effetti della traccia selezionata in basso (se c'e' spazio)
+    chainArea = {};
+    if (r.getHeight() > 520) chainArea = r.removeFromBottom (112).reduced (4, 4);
+    if (chainStrip != nullptr) { chainStrip->setVisible (! chainArea.isEmpty()); chainStrip->setBounds (chainArea); }
+
     // master: colonna fissa a destra, separata dalle tracce
     if (masterRow != nullptr)
     {
@@ -1178,6 +1193,18 @@ void MainComponent::resized()
         r.removeFromRight (2);
     }
 
+    {
+        // tracce a sinistra, analizzatore nello spazio che resta (se le tracce sono tante si scorrono)
+        const int tracksW = rows.size() * TrackRow::stripWidth() + 44 + 6;   // + margini del viewport: niente barra di scorrimento inutile
+        const int minSpec = 380;
+        int vw = r.getWidth();
+        if (r.getWidth() - tracksW >= minSpec) vw = tracksW;
+        else if (r.getWidth() >= 2 * minSpec) vw = r.getWidth() - minSpec;
+        spectrum.setVisible (vw < r.getWidth());
+        auto vr = r.removeFromLeft (vw);
+        if (spectrum.isVisible()) spectrum.setBounds (r.reduced (4, 2));
+        r = vr;
+    }
     viewport.setBounds (r.reduced (2, 2));
     undoToast.setBounds (Rectangle<int> (jmin (560, r.getWidth() - 20), 34).withCentre ({ r.getCentreX(), r.getBottom() - 30 }));
     fxDragOverlay.setBounds (getLocalBounds());
@@ -2719,6 +2746,7 @@ void MainComponent::timerCallback()
         return;
     }
     if (getTimerInterval() != 16) startTimerHz (60);
+    updateAnalysis();
 
     {
         bool anySolo = false;
@@ -3709,4 +3737,417 @@ void MainComponent::showZoomMenu()
         if (r == 2 && safe != nullptr) { safe->setNarrowStrips (! TrackRow::narrowStrips); return; }
         if (sc != nullptr && r >= 50) sc->setZoom ((float) r / 100.0f);
     });
+}
+
+//==============================================================================
+//  Analizzatore e catena effetti
+//==============================================================================
+void SpectrumView::paint (Graphics& g)
+{
+    auto b = getLocalBounds().toFloat().reduced (1.0f);
+    // pannello di vetro con bordo viola -> arancio
+    g.setColour (Colour (0xb00c0a14));
+    g.fillRoundedRectangle (b, 14.0f);
+    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.12f), b.getCentreX(), b.getY(), Palette::violet.withAlpha (0.0f), b.getCentreX(), b.getBottom(), false));
+    g.fillRoundedRectangle (b, 14.0f);
+    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.7f), b.getRight(), b.getY(), Palette::fireOrange.withAlpha (0.55f), b.getX(), b.getBottom(), false));
+    g.drawRoundedRectangle (b.reduced (0.5f), 14.0f, 1.2f);
+
+    // intestazione: sorgente (menu) e modalita'
+    const Font f (FontOptions (13.5f));
+    const String title = "Analizzatore  -  " + sourceName;
+    sourceRect = { 16.0f, 16.0f, GlyphArrangement::getStringWidth (f, title) + 60.0f, 30.0f };
+    {
+        const bool hot = sourceRect.contains (hover);
+        g.setColour (Colour (0xd0181522).brighter (hot ? 0.15f : 0.0f));
+        g.fillRoundedRectangle (sourceRect, 9.0f);
+        g.setColour (hot ? Palette::fireOrange : Colours::white.withAlpha (0.12f));
+        g.drawRoundedRectangle (sourceRect.reduced (0.5f), 9.0f, 1.0f);
+        Ui::drawIcon (g, "bars", sourceRect.withWidth (34.0f).reduced (9.0f, 7.0f), Palette::text);
+        g.setColour (Palette::text);
+        g.setFont (f);
+        g.drawText (title, sourceRect.withTrimmedLeft (34.0f).withTrimmedRight (22.0f), Justification::centredLeft, true);
+        Ui::drawIcon (g, "chev-down", sourceRect.removeFromRight (24.0f).reduced (5.0f, 8.0f), Palette::fireOrange);
+        sourceRect = { 16.0f, 16.0f, GlyphArrangement::getStringWidth (f, title) + 60.0f, 30.0f };
+    }
+    const char* icons[] = { "wave", "bars", "curve" };
+    for (int k = 0; k < 3; ++k)
+    {
+        auto r = modeRect (k);
+        const bool on = mode == k, hot = r.contains (hover);
+        if (on)
+        {
+            g.setGradientFill (ColourGradient (Palette::violet.brighter (0.3f), r.getX(), r.getY(), Palette::violet.darker (0.3f), r.getX(), r.getBottom(), false));
+            g.fillRoundedRectangle (r, 9.0f);
+            g.setColour (Palette::violet.brighter (0.6f).withAlpha (0.8f));
+            g.drawRoundedRectangle (r.reduced (0.5f), 9.0f, 1.0f);
+        }
+        else
+        {
+            g.setColour (Colour (0xd0181522).brighter (hot ? 0.15f : 0.0f));
+            g.fillRoundedRectangle (r, 9.0f);
+            g.setColour (hot ? Palette::fireOrange : Colours::white.withAlpha (0.12f));
+            g.drawRoundedRectangle (r.reduced (0.5f), 9.0f, 1.0f);
+        }
+        Ui::drawIcon (g, icons[k], r.reduced (12.0f, 6.0f), Palette::text);
+    }
+
+    auto plot = b.reduced (16.0f).withTrimmedTop (44.0f).withTrimmedBottom (20.0f);
+    if (plot.getHeight() < 40.0f || plot.getWidth() < 80.0f) return;
+    const float floorDb = -96.0f, topDb = 6.0f;
+    auto xAt = [&] (float i) { return plot.getX() + plot.getWidth() * i / (float) (numPoints - 1); };
+    auto yAt = [&] (float db) { return plot.getBottom() - plot.getHeight() * jlimit (0.0f, 1.0f, (db - floorDb) / (topDb - floorDb)); };
+    auto xForHz = [&] (float hz) { return plot.getX() + plot.getWidth() * std::log (hz / 20.0f) / std::log (1000.0f); };
+
+    // griglia e frequenze
+    g.setFont (FontOptions (12.0f));
+    for (float hz : { 20.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f })
+    {
+        const float x = xForHz (hz);
+        g.setColour (Colours::white.withAlpha (0.05f));
+        g.drawVerticalLine (roundToInt (x), plot.getY(), plot.getBottom());
+        g.setColour (Palette::textDim);
+        const String lab = hz >= 1000.0f ? String ((int) (hz / 1000.0f)) + "k" : String ((int) hz);
+        g.drawText (lab, Rectangle<float> (x - 22.0f, plot.getBottom() + 3.0f, 44.0f, 16.0f), Justification::centred, false);
+    }
+    for (float db : { -72.0f, -48.0f, -24.0f, 0.0f })
+    {
+        g.setColour (Colours::white.withAlpha (0.035f));
+        g.drawHorizontalLine (roundToInt (yAt (db)), plot.getX(), plot.getRight());
+    }
+
+    Graphics::ScopedSaveState ss (g);
+    g.reduceClipRegion (plot.expanded (2.0f).toNearestInt());
+    auto curvePath = [&] (const std::vector<float>& v, int smoothN)
+    {
+        Path p;
+        for (int i = 0; i < numPoints; ++i)
+        {
+            float s = 0.0f; int c = 0;
+            for (int k = -smoothN; k <= smoothN; ++k) { const int j = jlimit (0, numPoints - 1, i + k); s += v[(size_t) j]; ++c; }
+            const Point<float> pt (xAt ((float) i), yAt (s / (float) c));
+            if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+        }
+        return p;
+    };
+    auto fillUnder = [&] (const Path& line, Colour top, Colour bottom)
+    {
+        Path f (line);
+        f.lineTo (plot.getRight(), plot.getBottom() + 2.0f);
+        f.lineTo (plot.getX(), plot.getBottom() + 2.0f);
+        f.closeSubPath();
+        g.setGradientFill (ColourGradient (top, 0.0f, plot.getY(), bottom, 0.0f, plot.getBottom(), false));
+        g.fillPath (f);
+    };
+    auto glowStroke = [&] (const Path& p, Colour a, Colour c2, float w)
+    {
+        ColourGradient cg (a, plot.getX(), 0.0f, c2, plot.getRight(), 0.0f, false);
+        cg.multiplyOpacity (0.22f);
+        g.setGradientFill (cg);
+        g.strokePath (p, PathStrokeType (w * 5.0f, PathStrokeType::curved, PathStrokeType::rounded));
+        g.setGradientFill (ColourGradient (a, plot.getX(), 0.0f, c2, plot.getRight(), 0.0f, false));
+        g.strokePath (p, PathStrokeType (w, PathStrokeType::curved, PathStrokeType::rounded));
+    };
+
+    if (mode == 0)
+    {
+        // forma d'onda: centrata, con alone
+        Path p;
+        const float cy = plot.getCentreY(), amp = plot.getHeight() * 0.45f;
+        float peak = 1.0e-3f;
+        for (auto v : wave) peak = jmax (peak, std::abs (v));
+        const float gain = jmin (1.0f / peak, 40.0f) * 0.9f;   // si adatta al volume (anche voci deboli si vedono)
+        for (int i = 0; i < 1024; ++i)
+        {
+            const Point<float> pt (plot.getX() + plot.getWidth() * (float) i / 1023.0f, cy - amp * jlimit (-1.0f, 1.0f, wave[(size_t) i] * gain));
+            if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+        }
+        g.setColour (Colours::white.withAlpha (0.06f));
+        g.drawHorizontalLine (roundToInt (cy), plot.getX(), plot.getRight());
+        glowStroke (p, Palette::fireOrange, Palette::violet, 2.0f);
+        return;
+    }
+    const auto fast = curvePath (spec, mode == 2 ? 4 : 0);
+    const auto avg  = curvePath (slow, 3);
+    if (mode == 1)
+    {
+        fillUnder (fast, Palette::violet.withAlpha (0.55f), Palette::violet.withAlpha (0.04f));
+        glowStroke (fast, Palette::violet.brighter (0.5f), Colour (0xffd060ff), 1.3f);
+        fillUnder (avg, Palette::fireOrange.withAlpha (0.18f), Palette::fireOrange.withAlpha (0.0f));
+        glowStroke (avg, Palette::fireOrange, Palette::fireYellow, 2.4f);
+    }
+    else
+    {
+        fillUnder (fast, Palette::violet.withAlpha (0.28f), Palette::violet.withAlpha (0.02f));
+        glowStroke (fast, Palette::violet.brighter (0.4f), Colour (0xffd060ff), 2.0f);
+        fillUnder (avg, Palette::fireOrange.withAlpha (0.25f), Palette::fireOrange.withAlpha (0.0f));
+        glowStroke (avg, Palette::fireOrange, Palette::fireYellow, 2.6f);
+    }
+}
+
+int FxCard::kindFor (const String& n)
+{
+    const auto s = n.toLowerCase();
+    auto has = [&s] (std::initializer_list<const char*> ks) { for (auto* k : ks) if (s.contains (k)) return true; return false; };
+    if (has ({ "de-ess", "deess", "sibil" }))                                         return 3;
+    if (has ({ "eq", "equaliz", "apo", "voicedesign" }))                               return 1;
+    if (has ({ "compress", "dinamic", "dynamic", "limit", "pro-mb", "multiband", "multibanda", "maximiz", "banda", "low control" })) return 2;
+    if (has ({ "reverb", "riverber", "room", "space" }))                              return 4;
+    if (has ({ "delay", "echo", "eco" }))                                             return 5;
+    if (has ({ "tune", "intonaz", "pitch" }))                                         return 6;
+    if (has ({ "vocoder" }))                                                          return 7;
+    if (has ({ "noise", "rumore", "ns1", "restauro", "revive" }))                     return 8;
+    if (has ({ "deep", "profonda", "retro", "colore" }))                              return 9;
+    return 0;
+}
+
+void FxCard::paint (Graphics& g)
+{
+    auto r = getLocalBounds().toFloat().reduced (1.0f);
+    const bool hot = isMouseOver (true);
+    g.setGradientFill (ColourGradient (Colour (0xe01d1a29).brighter (hot ? 0.08f : 0.0f), 0.0f, r.getY(), Colour (0xe0110f19), 0.0f, r.getBottom(), false));
+    g.fillRoundedRectangle (r, 12.0f);
+    g.setColour (hot ? Palette::fireOrange.withAlpha (0.8f) : Colours::white.withAlpha (0.10f));
+    g.drawRoundedRectangle (r.reduced (0.5f), 12.0f, hot ? 1.4f : 1.0f);
+
+    // pallino di stato e nome
+    const auto dot = Point<float> (r.getX() + 18.0f, r.getY() + 22.0f);
+    const auto on = Colour (0xff3dd68c);
+    if (! bypassed) { g.setColour (on.withAlpha (0.3f)); g.fillEllipse (Rectangle<float> (16.0f, 16.0f).withCentre (dot)); }
+    g.setColour (bypassed ? Palette::outline.brighter (0.6f) : on);
+    if (bypassed) g.drawEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (dot), 1.6f);
+    else g.fillEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (dot));
+    g.setColour (bypassed ? Palette::textDim : Palette::text);
+    g.setFont (FontOptions (14.0f));
+    g.drawText (name, Rectangle<float> (r.getX() + 32.0f, r.getY() + 10.0f, r.getWidth() - 72.0f, 24.0f), Justification::centredLeft, true);
+    // accensione
+    {
+        auto pr = powerRect();
+        const bool ph = pr.contains (getMouseXYRelative().toFloat()) && hot;
+        g.setColour (Colours::white.withAlpha (ph ? 0.12f : 0.0f));
+        g.fillEllipse (pr);
+        g.setColour (Colours::white.withAlpha (0.25f));
+        g.drawEllipse (pr.reduced (1.0f), 1.0f);
+        Ui::drawIcon (g, "power", pr.reduced (6.0f), bypassed ? Palette::textDim : Palette::text);
+    }
+
+    // disegno dell'effetto
+    auto v = r.withTrimmedTop (40.0f).reduced (14.0f, 8.0f);
+    const float a = bypassed ? 0.35f : 1.0f;
+    const auto o1 = Palette::fireOrange.withMultipliedAlpha (a), v1 = Palette::violet.brighter (0.3f).withMultipliedAlpha (a);
+    auto glow = [&] (const Path& p, Colour c1, Colour c2)
+    {
+        ColourGradient cg (c1, v.getX(), 0.0f, c2, v.getRight(), 0.0f, false);
+        cg.multiplyOpacity (0.25f);
+        g.setGradientFill (cg);
+        g.strokePath (p, PathStrokeType (6.0f, PathStrokeType::curved, PathStrokeType::rounded));
+        g.setGradientFill (ColourGradient (c1, v.getX(), 0.0f, c2, v.getRight(), 0.0f, false));
+        g.strokePath (p, PathStrokeType (1.8f, PathStrokeType::curved, PathStrokeType::rounded));
+    };
+    auto fillBelow = [&] (Path p, Colour c)
+    {
+        p.lineTo (v.getRight(), v.getBottom()); p.lineTo (v.getX(), v.getBottom()); p.closeSubPath();
+        g.setGradientFill (ColourGradient (c.withMultipliedAlpha (0.35f), 0.0f, v.getY(), c.withAlpha (0.0f), 0.0f, v.getBottom(), false));
+        g.fillPath (p);
+    };
+    Path p;
+    const float cx = v.getCentreX(), cy = v.getCentreY(), w = v.getWidth(), h = v.getHeight();
+    switch (kind)
+    {
+        case 1:   // EQ: campane
+            p.startNewSubPath (v.getX(), cy + h * 0.25f);
+            for (int i = 1; i <= 60; ++i)
+            {
+                const float t = (float) i / 60.0f;
+                const float y = 0.25f - 0.55f * std::exp (-std::pow ((t - 0.42f) / 0.11f, 2.0f)) - 0.2f * std::exp (-std::pow ((t - 0.18f) / 0.07f, 2.0f)) + 0.15f * std::exp (-std::pow ((t - 0.78f) / 0.12f, 2.0f));
+                p.lineTo (v.getX() + w * t, cy + h * y);
+            }
+            fillBelow (p, o1); glow (p, o1, Palette::fireYellow.withMultipliedAlpha (a)); break;
+        case 2:   // dinamica: curva con ginocchio
+            p.startNewSubPath (v.getX(), v.getBottom());
+            p.lineTo (v.getX() + w * 0.45f, v.getY() + h * 0.35f);
+            p.quadraticTo (v.getX() + w * 0.55f, v.getY() + h * 0.18f, v.getRight(), v.getY() + h * 0.12f);
+            fillBelow (p, o1); glow (p, o1, Palette::fireYellow.withMultipliedAlpha (a)); break;
+        case 3: case 7:   // de-esser / vocoder: raffica di onda
+            for (int i = 0; i < 46; ++i)
+            {
+                const float t = (float) i / 45.0f, env = std::exp (-std::pow ((t - 0.5f) / 0.16f, 2.0f));
+                const float hh = h * 0.45f * (0.08f + env) * (0.6f + 0.4f * std::sin ((float) i * 2.3f));
+                p.startNewSubPath (v.getX() + w * t, cy - hh); p.lineTo (v.getX() + w * t, cy + hh);
+            }
+            g.setGradientFill (ColourGradient (v1, v.getX(), 0.0f, o1, v.getRight(), 0.0f, false));
+            g.strokePath (p, PathStrokeType (1.6f)); break;
+        case 4:   // riverbero: cubo
+        {
+            const float s = jmin (w, h) * 0.42f;
+            const Point<float> c (cx, cy);
+            Point<float> top (c.x, c.y - s), l (c.x - s * 0.9f, c.y - s * 0.45f), rr (c.x + s * 0.9f, c.y - s * 0.45f), mid (c.x, c.y), bl (c.x - s * 0.9f, c.y + s * 0.5f), br (c.x + s * 0.9f, c.y + s * 0.5f), bot (c.x, c.y + s);
+            p.startNewSubPath (top); p.lineTo (rr); p.lineTo (mid); p.lineTo (l); p.closeSubPath();
+            p.startNewSubPath (l); p.lineTo (bl); p.lineTo (bot); p.lineTo (br); p.lineTo (rr);
+            p.startNewSubPath (mid); p.lineTo (bot);
+            glow (p, v1, Palette::violet.withMultipliedAlpha (a)); break;
+        }
+        case 5:   // delay: anelli
+            for (int k = 0; k < 3; ++k) { const float rad = jmin (w, h) * (0.16f + 0.15f * (float) k); p.addEllipse (cx - rad, cy - rad, rad * 2.0f, rad * 2.0f); }
+            glow (p, v1, Colour (0xffd060ff).withMultipliedAlpha (a)); break;
+        case 6:   // intonazione: note a gradini
+        {
+            const float steps[] = { 0.6f, 0.6f, 0.3f, 0.3f, 0.45f, 0.45f, 0.15f, 0.15f, 0.35f };
+            p.startNewSubPath (v.getX(), v.getY() + h * steps[0]);
+            for (int i = 1; i < 9; ++i) p.lineTo (v.getX() + w * (float) i / 8.0f, v.getY() + h * steps[i]);
+            glow (p, o1, v1); break;
+        }
+        case 8:   // pulizia: puntini che si diradano
+        {
+            Random rng (3);
+            for (int i = 0; i < 70; ++i)
+            {
+                const float t = rng.nextFloat();
+                g.setColour ((t < 0.5f ? o1 : v1).withMultipliedAlpha (1.0f - t * 0.8f));
+                g.fillEllipse (v.getX() + w * t, v.getY() + h * rng.nextFloat(), 2.2f, 2.2f);
+            }
+            break;
+        }
+        case 9:   // voce profonda / colore: onda lenta
+        default:
+            p.startNewSubPath (v.getX(), cy);
+            for (int i = 1; i <= 60; ++i)
+            {
+                const float t = (float) i / 60.0f;
+                p.lineTo (v.getX() + w * t, cy + h * 0.32f * std::sin (t * (kind == 9 ? 7.0f : 16.0f)) * std::sin (t * MathConstants<float>::pi));
+            }
+            glow (p, o1, v1); break;
+    }
+}
+
+ChainStrip::ChainStrip (MainComponent& o) : owner (o)
+{
+    addAndMakeVisible (chainButton);
+    Ui::style (chainButton, "pill");
+    Ui::icon (chainButton, "chain");
+    chainButton.getProperties().set ("bq.tint", (juce::int64) Palette::violet.getARGB());
+    chainButton.setTooltip ("Preset della catena effetti di questa traccia (salva, carica, importa)");
+    chainButton.onClick = [this] { if (track != nullptr && owner.hasTrack (track)) owner.showChainPresetMenu (*track, chainButton); };
+    addAndMakeVisible (addCard);
+    Ui::style (addCard, "dashed");
+    Ui::icon (addCard, "plus");
+    addCard.setColour (TextButton::textColourOffId, Palette::textDim);
+    addCard.setTooltip ("Aggiungi un effetto a questa traccia");
+    addCard.onClick = [this] { if (track != nullptr && owner.hasTrack (track)) owner.showAddPluginMenu (*track, addCard); };
+}
+
+void ChainStrip::refresh (Track* t)
+{
+    String sig;
+    if (t != nullptr)
+    {
+        sig << t->uid << ":";
+        for (auto& s : t->plugins) sig << String::toHexString ((pointer_sized_int) s.get()) << (s->bypassed.load() || s->crashed.load() ? "-" : "+") << s->description.name << ";";
+    }
+    if (sig == signature && t == track) return;
+    signature = sig;
+    track = t;
+    cards.clear();
+    if (t != nullptr)
+        for (auto& s : t->plugins)
+        {
+            auto* slot = s.get();
+            auto* c = cards.add (new FxCard());
+            c->name = slot->description.name;
+            c->bypassed = slot->bypassed.load() || slot->crashed.load();
+            c->kind = FxCard::kindFor (c->name);
+            c->setTooltip (c->name + "\nClic: apri  -  Pulsante: accendi/spegni  -  Clic destro: opzioni");
+            auto valid = [this, slot] { if (track == nullptr || ! owner.hasTrack (track)) return false; for (auto& q : track->plugins) if (q.get() == slot) return true; return false; };
+            c->onOpen  = [this, slot, valid] { if (valid()) owner.openPluginWindow (*slot, track->name); };
+            c->onMenu  = [this, slot, valid, c] { if (valid()) owner.showSlotMenu (*track, *slot, *c); };
+            c->onPower = [this, slot, valid]
+            {
+                if (! valid() || slot->crashed.load()) return;
+                const bool before = slot->bypassed.load();
+                slot->bypassed = ! before;
+                owner.recordPower (*track, *slot, before);
+                owner.refreshTrackFx (*track);
+            };
+            addAndMakeVisible (c);
+        }
+    chainButton.setButtonText (t == nullptr ? "Catena effetti" : "Catena  -  " + (t->isMaster ? String ("Master") : t->name));
+    resized();
+    repaint();
+}
+
+void ChainStrip::resized()
+{
+    auto r = getLocalBounds().reduced (12, 10);
+    chainButton.setBounds (r.removeFromLeft (jmin (230, r.getWidth() / 4)).reduced (0, 8));
+    r.removeFromLeft (12);
+    cardsArea = r;
+    const int cw = 190, gap = 10;
+    contentW = (cards.size() + 1) * (cw + gap) - gap;
+    scrollX = jlimit (0, jmax (0, contentW - cardsArea.getWidth()), scrollX);
+    int x = cardsArea.getX() - scrollX;
+    for (auto* c : cards) { c->setBounds (x, r.getY(), cw, r.getHeight()); x += cw + gap; }
+    addCard.setBounds (x, r.getY(), cw, r.getHeight());
+}
+
+void ChainStrip::paint (Graphics& g)
+{
+    auto b = getLocalBounds().toFloat().reduced (1.0f);
+    g.setColour (Colour (0xa00d0b14));
+    g.fillRoundedRectangle (b, 14.0f);
+    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.7f), b.getX(), 0.0f, Palette::violet.withAlpha (0.7f), b.getRight(), 0.0f, false));
+    g.drawRoundedRectangle (b.reduced (0.5f), 14.0f, 1.2f);
+}
+
+void MainComponent::refreshTrackFx (Track& t)
+{
+    if (auto* r = rowFor (&t)) r->rebuildFx();
+}
+
+void MainComponent::showSourceMenu (Rectangle<int> screenArea)
+{
+    // sorgente dell'analizzatore = traccia selezionata
+    PopupMenu m;
+    int id = 1;
+    std::vector<Track*> list;
+    for (auto& t : engine.getTracks()) { list.push_back (t.get()); m.addItem (id++, t->name, true, selectedTrack == t.get()); }
+    m.addSeparator();
+    list.push_back (&engine.getMaster());
+    m.addItem (id++, "Master", true, selectedTrack == nullptr || selectedTrack == &engine.getMaster());
+    m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (screenArea), [this, list] (int r)
+    {
+        if (r <= 0 || r > (int) list.size()) return;
+        Track* t = list[(size_t) r - 1];
+        if (t == &engine.getMaster() || trackExists (t)) selectTrack (t);
+    });
+}
+
+void MainComponent::updateAnalysis()
+{
+    Track* t = (selectedTrack != nullptr && hasTrack (selectedTrack)) ? selectedTrack : &engine.getMaster();
+    AudioEngine::analysisTap.uid.store (t->uid, std::memory_order_relaxed);
+    if (chainStrip != nullptr && chainStrip->isVisible()) chainStrip->refresh (t);
+    if (! spectrum.isVisible() || (++analysisTick & 1) != 0) return;   // 30 aggiornamenti al secondo bastano all'occhio
+    spectrum.sourceName = t->isMaster ? String ("Master") : t->name;
+    std::array<float, SpectrumView::fftSize> buf;
+    double sr = engine.getSampleRate();
+    if (previewMode)
+    {
+        // anteprima senza audio: una voce sintetica (armoniche con formanti + fruscio), per vedere l'analizzatore vivo
+        sr = 48000.0;
+        Random rng (analysisTick);
+        for (int i = 0; i < SpectrumView::fftSize; ++i)
+        {
+            demoPhase += 2.0 * MathConstants<double>::pi * 165.0 / sr;
+            float v = 0.0f;
+            for (int h = 1; h < 40; ++h)
+            {
+                const float f = 165.0f * (float) h;
+                const float form = std::exp (-std::pow ((f - 600.0f) / 350.0f, 2.0f)) + 0.6f * std::exp (-std::pow ((f - 2400.0f) / 700.0f, 2.0f)) + 0.05f;
+                v += form * std::sin ((float) (demoPhase * h)) / (float) h;
+            }
+            buf[(size_t) i] = 0.25f * v + 0.004f * (rng.nextFloat() * 2.0f - 1.0f);
+        }
+    }
+    else AudioEngine::analysisTap.copyLatest (buf.data(), SpectrumView::fftSize);
+    spectrum.pushFrame (buf.data(), sr);
 }

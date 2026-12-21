@@ -457,6 +457,29 @@ struct Track
 };
 
 //==============================================================================
+/** Presa per l'analizzatore: il thread audio copia qui (in mono) l'uscita della traccia scelta dall'interfaccia.
+    Un solo scrittore (la traccia con uid uguale); l'interfaccia legge gli ultimi campioni senza lock (solo grafica). */
+struct AnalysisTap
+{
+    static constexpr int size = 16384, mask = size - 1;
+    float buf[size] {};
+    std::atomic<int> write { 0 };
+    std::atomic<int> uid { -1 };
+    void push (const juce::AudioBuffer<float>& b, int n) noexcept
+    {
+        int w = write.load (std::memory_order_relaxed);
+        const float* l = b.getReadPointer (0);
+        const float* r = b.getNumChannels() > 1 ? b.getReadPointer (1) : l;
+        for (int i = 0; i < n; ++i) buf[(w + i) & mask] = 0.5f * (l[i] + r[i]);
+        write.store (w + n, std::memory_order_release);
+    }
+    void copyLatest (float* dst, int count) const noexcept
+    {
+        const int w = write.load (std::memory_order_acquire);
+        for (int i = 0; i < count; ++i) dst[i] = buf[(w - count + i) & mask];
+    }
+};
+
 class AudioEngine : public juce::AudioIODeviceCallback
 {
 public:
@@ -1512,7 +1535,11 @@ private:
         t.energyL.fetch_add (rL * rL * (float) n, std::memory_order_relaxed);
         t.energyR.fetch_add (rR * rR * (float) n, std::memory_order_relaxed);
         t.energySamples.fetch_add (n, std::memory_order_relaxed);
+        if (t.uid == analysisTap.uid.load (std::memory_order_relaxed)) analysisTap.push (b, n);
     }
+public:
+    static inline AnalysisTap analysisTap;   // analizzatore dell'interfaccia
+private:
 
     void prepareTrack (Track& t) const
     {

@@ -1063,6 +1063,135 @@ private:
     }
 };
 
+
+//==============================================================================
+/** Analizzatore al centro: spettro (barre luminose + curva media), curva morbida o forma d'onda della traccia scelta. */
+class SpectrumView : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    static constexpr int fftOrder = 12, fftSize = 1 << fftOrder, numPoints = 220;
+    std::function<void (juce::Rectangle<int> screenArea)> onSourceMenu;
+    juce::String sourceName { "Master" };
+    int mode = 1;   // 0 = onda, 1 = spettro, 2 = curva
+
+    SpectrumView()
+    {
+        spec.assign (numPoints, -100.0f);
+        slow.assign (numPoints, -100.0f);
+        setTooltip ("Analizzatore della traccia selezionata (clic su una traccia per cambiarla)");
+    }
+
+    void pushFrame (const float* samples, double sr)
+    {
+        sampleRate = sr > 0.0 ? sr : 48000.0;
+        std::fill (fftData.begin(), fftData.end(), 0.0f);
+        std::copy (samples, samples + fftSize, fftData.begin());
+        // onda: ultimi 2048 campioni, agganciati a uno zero in salita (l'onda resta ferma)
+        int start = fftSize - 2048 - 1;
+        for (int i = fftSize - 1200; i > fftSize - 2048; --i)
+            if (samples[i - 1] < 0.0f && samples[i] >= 0.0f) { start = i - 1024; break; }
+        start = juce::jlimit (0, fftSize - 1024, start);
+        for (int i = 0; i < 1024; ++i) wave[(size_t) i] = samples[start + i];
+
+        window.multiplyWithWindowingTable (fftData.data(), (size_t) fftSize);
+        fft.performFrequencyOnlyForwardTransform (fftData.data(), true);
+        const float norm = 4.0f / (float) fftSize;
+        for (int i = 0; i < numPoints; ++i)
+        {
+            const float f0 = freqAt ((float) i - 0.5f), f1 = freqAt ((float) i + 0.5f);
+            int b0 = (int) (f0 / sampleRate * fftSize), b1 = (int) (f1 / sampleRate * fftSize);
+            b0 = juce::jlimit (1, fftSize / 2 - 1, b0); b1 = juce::jlimit (b0, fftSize / 2 - 1, b1);
+            float m = 0.0f;
+            for (int b = b0; b <= b1; ++b) m = juce::jmax (m, fftData[(size_t) b]);
+            // inclinazione +3 dB/ottava: la voce e la musica appaiono "piatte" come negli analizzatori da studio
+            const float db = juce::Decibels::gainToDecibels (m * norm, -120.0f) + 3.0f * std::log2 (freqAt ((float) i) / 1000.0f);
+            spec[(size_t) i] = juce::jmax (db, spec[(size_t) i] - 1.4f);            // sale subito, scende morbido
+            slow[(size_t) i] += 0.05f * (db - slow[(size_t) i]);                    // media lenta (curva arancio)
+        }
+        repaint();
+    }
+
+    void paint (juce::Graphics& g) override;
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        for (int k = 0; k < 3; ++k)
+            if (modeRect (k).contains (e.position)) { mode = k; repaint(); return; }
+        if (sourceRect.contains (e.position) && onSourceMenu)
+            onSourceMenu (localAreaToGlobal (sourceRect.toNearestInt()));
+    }
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        const bool over = sourceRect.contains (e.position) || modeRect (0).contains (e.position) || modeRect (1).contains (e.position) || modeRect (2).contains (e.position);
+        setMouseCursor (over ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+        hover = e.position;
+        repaint (getLocalBounds().removeFromTop (48));
+    }
+    void mouseExit (const juce::MouseEvent&) override { hover = { -1.0f, -1.0f }; repaint (getLocalBounds().removeFromTop (48)); }
+
+private:
+    juce::dsp::FFT fft { fftOrder };
+    juce::dsp::WindowingFunction<float> window { (size_t) fftSize, juce::dsp::WindowingFunction<float>::hann };
+    std::array<float, fftSize * 2> fftData {};
+    std::array<float, 1024> wave {};
+    std::vector<float> spec, slow;
+    double sampleRate = 48000.0;
+    juce::Rectangle<float> sourceRect;
+    juce::Point<float> hover { -1.0f, -1.0f };
+
+    static float freqAt (float i) { return 20.0f * std::pow (1000.0f, i / (float) (numPoints - 1)); }   // 20 Hz .. 20 kHz
+    juce::Rectangle<float> modeRect (int k) const
+    {
+        return { (float) getWidth() - 18.0f - (float) (3 - k) * 50.0f, 16.0f, 44.0f, 30.0f };
+    }
+};
+
+//==============================================================================
+class MainComponent;
+/** Riquadro di un effetto nella catena in basso: nome, accensione e un disegno che ricorda cosa fa. */
+class FxCard : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    juce::String name;
+    bool bypassed = false;
+    int kind = 0;
+    std::function<void()> onOpen, onPower, onMenu;
+    void paint (juce::Graphics& g) override;
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); return; }
+        if (! e.mouseWasClicked()) return;
+        if (powerRect().contains (e.position)) { if (onPower) onPower(); }
+        else if (onOpen) onOpen();
+    }
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override  { repaint(); }
+    juce::Rectangle<float> powerRect() const { return { (float) getWidth() - 36.0f, 8.0f, 28.0f, 28.0f }; }
+    static int kindFor (const juce::String& n);
+};
+
+/** Catena effetti della traccia selezionata, in orizzontale sotto le tracce. */
+class ChainStrip : public juce::Component
+{
+public:
+    explicit ChainStrip (MainComponent& o);
+    void refresh (Track* t);              // ricostruisce solo se la catena e' cambiata
+    void resized() override;
+    void paint (juce::Graphics& g) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
+    {
+        scrollX = juce::jlimit (0, juce::jmax (0, contentW - cardsArea.getWidth()), scrollX - juce::roundToInt ((w.deltaY + w.deltaX) * 200.0f));
+        resized();
+    }
+private:
+    MainComponent& owner;
+    Track* track = nullptr;
+    juce::String signature;
+    juce::TextButton chainButton { "Catena effetti" }, addCard { "Aggiungi effetto" };
+    juce::OwnedArray<FxCard> cards;
+    juce::Rectangle<int> cardsArea;
+    int scrollX = 0, contentW = 0;
+};
+
 class MainComponent : public juce::Component,
                       public juce::FileDragAndDropTarget,
                       private juce::ChangeListener,
@@ -1082,6 +1211,16 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void showProjectMenu (juce::Point<int> screenPos);
+    // usati dalla catena effetti in basso
+    bool hasTrack (const Track* t) { return t != nullptr && (t == &engine.getMaster() || trackExists (t)); }
+    void refreshTrackFx (Track& t);
+    void showSourceMenu (juce::Rectangle<int> screenArea);
+    SpectrumView spectrum;
+    std::unique_ptr<ChainStrip> chainStrip;
+    juce::Rectangle<int> chainArea;
+    int analysisTick = 0;
+    double demoPhase = 0.0;
+    void updateAnalysis();
     SparkOverlay sparkLayer;   // scintille ai clic e animazione d'apertura (sopra tutto, non prende i clic)
 
     // usati dalle TrackRow
