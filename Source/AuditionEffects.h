@@ -30,13 +30,13 @@ namespace AuditionFx
 {
     using namespace juce;
 
-    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener, dynamicBand, pitchCorrector, voiceRestore };
+    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener, dynamicBand, pitchCorrector, voiceRestore, autoVocoder };
     struct Info { Kind kind; const char* guid; const char* name; bool audition; };
 
-    inline const std::array<Info, 13>& infos()
+    inline const std::array<Info, 14>& infos()
     {
         // i primi 5 hanno indici fissi (usati altrove); i nuovi vanno sempre in fondo
-        static const std::array<Info, 13> list { {
+        static const std::array<Info, 14> list { {
             { Kind::dynamics,     "1eee85a7-3087-439e-906d-dc6204330e25", "Dinamiche", true },
             { Kind::parametricEQ, "8edcd326-33de-4a4d-985b-f1bf48ed1427", "Equalizzatore parametrico", true },
             { Kind::compressor,   "2da3e2bc-5005-481c-bbeb-7689d3169edf", "Compressore a banda singola", true },
@@ -49,7 +49,8 @@ namespace AuditionFx
             { Kind::deepener,     "bq-voice-deepener", "Voce profonda", false },
             { Kind::dynamicBand,  "bq-dynamic-band", "Compressore di banda", false },
             { Kind::pitchCorrector, "bq-pitch-corrector", "Correzione intonazione (autotune)", false },
-            { Kind::voiceRestore, "bq-voice-restore", "Restauro voce", false } } };
+            { Kind::voiceRestore, "bq-voice-restore", "Restauro voce", false },
+            { Kind::autoVocoder,  "bq-auto-vocoder", "Vocoder intelligente", false } } };
         return list;
     }
 
@@ -1282,6 +1283,7 @@ namespace AuditionFx
 #include "DynamicBand.h"
 #include "PitchCorrector.h"
 #include "VoiceRestore.h"
+#include "AutoVocoder.h"
 namespace AuditionFx
 {
 
@@ -1305,6 +1307,7 @@ namespace AuditionFx
             case Kind::dynamicBand:  return std::make_unique<DynamicBand> (*info);
             case Kind::pitchCorrector: return std::make_unique<PitchCorrector> (*info);
             case Kind::voiceRestore:   return std::make_unique<VoiceRestore> (*info);
+            case Kind::autoVocoder:    return std::make_unique<AutoVocoder> (*info);
         }
         return nullptr;
     }

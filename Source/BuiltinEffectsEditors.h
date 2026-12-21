@@ -893,6 +893,248 @@ namespace AuditionFx
 
     inline AudioProcessorEditor* PitchCorrector::createEditor()      { return new PitchCorrectorEditor (*this); }
 
+    class AutoVocoderEditor : public EditorBase, public TooltipClient
+    {
+    public:
+        explicit AutoVocoderEditor (AutoVocoder& a) : EditorBase (a, 960, 724), p (a)
+        {
+            keyBox = &combo (*a.key);      keyBox->setTooltip ("Tonalita' delle armonie. Auto = la capisce da sola da quello che canti (serve qualche secondo di voce).");
+            scaleBox = &combo (*a.scale);  scaleBox->setTooltip ("Scala su cui viene portata la melodia: la portante suona sempre note della scala.");
+            harmBox = &combo (*a.harmony); harmBox->setTooltip ("Che accordo costruire sopra/sotto la melodia cantata: le note dell'accordo seguono da sole la tua voce.");
+            waveBox = &combo (*a.wave);    waveBox->setTooltip ("Timbro del sintetizzatore interno che fa da portante (Supersaw = il classico suono pieno da vocoder).");
+            big = { &knob (*a.retune, "Retune"), &knob (*a.mix, "Mix"), &knob (*a.formant, "Formante") };
+            big[0]->setTooltip ("Quanto in fretta l'accordo segue la melodia: 0 = salto netto (robotico), 15-40 ms = scorrevole, oltre = glide.");
+            big[1]->setTooltip ("Quanto vocoder rispetto alla voce originale (100% = solo vocoder).");
+            big[2]->setTooltip ("Sposta le formanti del vocoder: negativo = voce piu' scura e grande, positivo = piu' chiara e piccola.");
+            big[0]->getProperties().set ("bq.big", true);
+            big[1]->getProperties().set ("bq.big", true);
+            row1 = { &knob (*a.octave, "Ottava"), &knob (*a.detune, "Detune"), &knob (*a.voices, "Voci per nota"), &knob (*a.width, "Larghezza"), &knob (*a.outGain, "Uscita") };
+            row2 = { &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante") };
+            row1[0]->setTooltip ("Sposta tutto l'accordo di ottave (-1 = piu' grave e profondo).");
+            row1[1]->setTooltip ("Quanto sono stonate tra loro le voci del Supersaw: piu' alto = suono piu' largo e corale.");
+            row1[2]->setTooltip ("Quanti oscillatori per ogni nota dell'accordo (piu' voci = piu' pieno, un po' piu' di CPU).");
+            row1[3]->setTooltip ("Apertura stereo delle note dell'accordo (solo tracce stereo).");
+            row1[4]->setTooltip ("Volume in uscita (0 dB = invariato).");
+            row2[0]->setTooltip ("Numero di bande del vocoder: poche = robotico e scuro, tante = piu' intelligibile.");
+            row2[1]->setTooltip ("Quanto in fretta le bande seguono la voce (attacco).");
+            row2[2]->setTooltip ("Quanto in fretta le bande si spengono: alto = scia piu' lunga e morbida.");
+            row2[3]->setTooltip ("Lascia passare le S e le consonanti della voce vera, per capire meglio le parole.");
+            row2[4]->setTooltip ("Rumore nella portante sulle consonanti (sulle parti non intonate).");
+            resized();
+        }
+        void resized() override
+        {
+            auto all = content();
+            auto top = all.removeFromTop (320);
+            auto r = splitOrb (top, 320);
+            auto bigR = r.removeFromTop (172);
+            const int bw = bigR.getWidth();
+            placeKnob (*big[0], bigR.removeFromLeft (bw * 38 / 100).withSizeKeepingCentre (166, 166));
+            placeKnob (*big[1], bigR.removeFromRight (bw * 38 / 100).withSizeKeepingCentre (166, 166));
+            placeKnob (*big[2], bigR.withSizeKeepingCentre (104, 104).translated (0, -24));
+            r.removeFromTop (2);
+            placeKnobs (row1, r.removeFromTop (110), 106);
+            all.removeFromTop (8);
+            auto strip = all.removeFromTop (54);
+            const int cw = strip.getWidth() / 4;
+            auto cell = [&] (ComboBox* c, Rectangle<int>& lab)
+            {
+                auto x = strip.removeFromLeft (cw).reduced (8, 0);
+                lab = x.removeFromTop (18);
+                c->setBounds (x.withHeight (32));
+            };
+            cell (keyBox, keyLab); cell (scaleBox, scaleLab); cell (harmBox, harmLab); cell (waveBox, waveLab);
+            all.removeFromTop (4);
+            placeKnobs (row2, all.removeFromTop (100), 100);
+            all.removeFromTop (10);
+            auto bottom = all.removeFromTop (150);
+            kbArea = bottom.removeFromLeft (bottom.getWidth() * 56 / 100).reduced (6, 0);
+            bottom.removeFromLeft (14);
+            barsArea = bottom.reduced (6, 0);
+            all.removeFromTop (8);
+            info = all.removeFromTop (20).reduced (6, 0);
+        }
+        // ---------------------------------------------------------- tastiera: 4 ottave, note dell'accordo accese
+        static bool isBlack (int k) { k = ((k % 12) + 12) % 12; return k == 1 || k == 3 || k == 6 || k == 8 || k == 10; }
+        static constexpr int kbLow = 36, kbHigh = 84;   // C2 .. C6
+        Rectangle<float> keyRect (int m) const
+        {
+            int whites = 0; for (int i = kbLow; i < kbHigh; ++i) if (! isBlack (i)) ++whites;
+            const float ww = (float) kbArea.getWidth() / (float) whites;
+            int wi = 0; for (int i = kbLow; i < m; ++i) if (! isBlack (i)) ++wi;
+            const float x0 = (float) kbArea.getX(), y0 = (float) kbArea.getY(), h = (float) kbArea.getHeight();
+            if (! isBlack (m)) return { x0 + wi * ww + 0.5f, y0, ww - 1.0f, h };
+            const float bw = ww * 0.6f;
+            return { x0 + wi * ww - bw * 0.5f, y0, bw, h * 0.6f };
+        }
+        void paintExtra (Graphics& g) override
+        {
+            using namespace Palette;
+            g.setColour (textDim);
+            g.setFont (uiFont (12.0f, Font::bold));
+            g.drawText ("TONALITA'", keyLab.withTrimmedLeft (10), Justification::centredLeft);
+            g.drawText ("SCALA", scaleLab.withTrimmedLeft (10), Justification::centredLeft);
+            g.drawText ("ARMONIA", harmLab.withTrimmedLeft (10), Justification::centredLeft);
+            g.drawText ("PORTANTE", waveLab.withTrimmedLeft (10), Justification::centredLeft);
+
+            // tastiera
+            PluginLook::panelBox (g, kbArea.toFloat().expanded (6.0f, 6.0f));
+            int chord[AutoVocoder::maxNotes]; int nc = 0;
+            for (auto& c : p.chordNotes) { const int v = c.load(); if (v >= 0) chord[nc++] = v; }
+            const bool voiced = p.voicing.load() > 0.3f;
+            const int mel = p.melodyNote.load();
+            const float gl = glow();
+            const int scaleMask = currentMask();
+            for (int pass = 0; pass < 2; ++pass)
+                for (int m = kbLow; m < kbHigh; ++m)
+                {
+                    const bool black = isBlack (m);
+                    if (black != (pass == 1)) continue;
+                    bool inChord = false; for (int i = 0; i < nc; ++i) inChord |= chord[i] == m;
+                    const bool inScale = ((scaleMask >> (m % 12)) & 1) != 0;
+                    const auto r = keyRect (m);
+                    Path key; key.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 3.0f, 3.0f, false, false, true, true);
+                    if (inChord && voiced)
+                    {
+                        g.setColour (accent.withAlpha (0.3f + 0.3f * gl)); g.fillRoundedRectangle (r.expanded (4.0f), 6.0f);
+                    }
+                    if (black)
+                        g.setGradientFill (inChord ? ColourGradient (Colour (0xffffa040), 0, r.getY(), Colour (0xff6a2206), 0, r.getBottom(), false)
+                                                   : ColourGradient (Colour (0xff2c2c30), 0, r.getY(), Colour (0xff0e0e10), 0, r.getBottom(), false));
+                    else
+                        g.setGradientFill (inChord ? ColourGradient (Colour (0xffffe0b8), 0, r.getY(), accent, 0, r.getBottom(), false)
+                                                   : ColourGradient (inScale ? Colour (0xff8a8a90) : Colour (0xff5a5a60), 0, r.getY(), Colour (0xff36363b), 0, r.getBottom(), false));
+                    g.fillPath (key);
+                    if (m == mel && voiced)
+                    {
+                        g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.9f), r.getCentreX(), r.getBottom() - 6.0f, accentLight.withAlpha (0.0f), r.getCentreX(), r.getY() + r.getHeight() * 0.3f, false));
+                        g.fillPath (key);
+                    }
+                    g.setColour (Colours::black.withAlpha (0.8f));
+                    g.strokePath (key, PathStrokeType (1.0f));
+                    if (! black && m % 12 == 0)
+                    {
+                        g.setColour (inChord ? Colour (0xff3a1204) : textDim);
+                        g.setFont (uiFont (10.0f, Font::bold));
+                        g.drawText ("C" + String (m / 12 - 1), r.withTrimmedBottom (4.0f).toNearestInt(), Justification::centredBottom);
+                    }
+                }
+            // nota cantata: segno sopra la tastiera nella posizione esatta (anche tra due tasti)
+            const float det = p.detectedNote.load();
+            if (det >= kbLow && det < kbHigh)
+            {
+                const int m0 = (int) std::floor (det);
+                const auto a = keyRect (m0), b = keyRect (jmin (kbHigh - 1, m0 + 1));
+                const float x = a.getCentreX() + (b.getCentreX() - a.getCentreX()) * (det - (float) m0);
+                g.setColour (Colours::white.withAlpha (0.9f));
+                Path tri; tri.addTriangle (x - 5.0f, (float) kbArea.getY() - 9.0f, x + 5.0f, (float) kbArea.getY() - 9.0f, x, (float) kbArea.getY() - 2.0f);
+                g.fillPath (tri);
+            }
+
+            // bande del vocoder: barre luminose che seguono la voce
+            PluginLook::panelBox (g, barsArea.toFloat().expanded (6.0f, 6.0f));
+            const int nb = jlimit (1, AutoVocoder::maxBands, p.activeBands.load());
+            const auto plot = barsArea.toFloat().reduced (4.0f, 6.0f);
+            const float bwid = plot.getWidth() / (float) nb;
+            const int segs = 18;
+            const float segH = plot.getHeight() / (float) segs;
+            for (int i = 0; i < nb; ++i)
+            {
+                const float v = bars[(size_t) i];
+                const int lit = (int) std::round (v * segs);
+                const auto col = plot.withX (plot.getX() + i * bwid).withWidth (bwid);
+                for (int s = 0; s < segs; ++s)
+                {
+                    const auto cell = Rectangle<float> (col.getX() + 1.0f, col.getBottom() - (s + 1) * segH + 1.0f, col.getWidth() - 2.0f, segH - 2.0f);
+                    const float t = (float) s / (float) (segs - 1);
+                    if (s < lit)
+                    {
+                        g.setColour (PluginLook::ledColour (t, 1.0f).withAlpha (0.25f));
+                        g.fillRoundedRectangle (cell.expanded (1.5f), 2.0f);
+                        g.setColour (PluginLook::ledColour (t, 1.0f));
+                    }
+                    else g.setColour (Colour (0xff26262a));
+                    g.fillRoundedRectangle (cell, 1.5f);
+                }
+                // picco che scende piano
+                const float pk = peaks[(size_t) i];
+                if (pk > 0.02f)
+                {
+                    g.setColour (Colours::white.withAlpha (0.85f));
+                    g.fillRect (col.getX() + 1.0f, col.getBottom() - pk * plot.getHeight() - 1.0f, col.getWidth() - 2.0f, 1.6f);
+                }
+            }
+            g.setColour (textDim);
+            g.setFont (uiFont (10.0f));
+            g.drawText ("BANDE", barsArea.withHeight (14).translated (4, 2), Justification::topLeft);
+
+            // riga informativa
+            g.setFont (uiFont (13.0f));
+            g.setColour (text);
+            String s = "Nota: " + (det >= 0.0f ? PitchCorrector::noteName (det) : String ("--"));
+            if (nc > 0 && voiced)
+            {
+                s << "   Accordo:";
+                for (int i = 0; i < nc; ++i) s << " " << PitchCorrector::noteName ((float) chord[i]);
+            }
+            const int ek = p.effectiveKey.load(), es = p.effectiveScale.load();
+            s << "   Tonalita': " << PitchCorrector::noteClass (ek) << " " << AutoVocoder::scaleNames()[es];
+            if (p.key->getIndex() == 0) s << (p.keyDetected.load() ? " (rilevata)" : " (in ascolto...)");
+            g.drawText (s, info, Justification::centredLeft);
+        }
+        int currentMask() const
+        {
+            const int k = p.effectiveKey.load(), sc = p.effectiveScale.load();
+            static const int masks[6] = { 0xAB5, 0x5AD, 0xFFF, 0x295, 0x4A9, 0x4E9 };   // relativi alla tonica (bit 0 = tonica)
+            const int m = masks[jlimit (0, 5, sc)];
+            return ((m << k) | (m >> (12 - k))) & 0xFFF;
+        }
+        void audioChanged() override
+        {
+            // le barre salgono subito e scendono morbide; il picco resta un attimo e poi cade
+            const int nb = jlimit (1, AutoVocoder::maxBands, p.activeBands.load());
+            for (int i = 0; i < nb; ++i)
+            {
+                const float lv = p.bandLevels[(size_t) i].load();
+                const float db = Decibels::gainToDecibels (lv * 4.0f, -60.0f);
+                const float v = jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f);
+                auto& b = bars[(size_t) i];
+                b = v > b ? b + (v - b) * 0.6f : b + (v - b) * 0.12f;
+                auto& pk = peaks[(size_t) i];
+                if (b >= pk) { pk = b; hold[(size_t) i] = 20; }
+                else if (hold[(size_t) i] > 0) --hold[(size_t) i];
+                else pk = jmax (0.0f, pk - 0.012f);
+            }
+            repaint (barsArea.expanded (2));
+            // tastiera e riga di testo solo quando cambia qualcosa
+            int sig = p.melodyNote.load() * 31 + (int) std::round (p.detectedNote.load() * 8.0f) + (p.voicing.load() > 0.3f ? 7777 : 0) + p.effectiveKey.load() * 131 + p.effectiveScale.load() * 1009;
+            for (auto& c : p.chordNotes) sig = sig * 7 + c.load();
+            if (sig != lastSig) { lastSig = sig; repaint (kbArea.expanded (2, 12)); repaint (info); }
+        }
+        String getTooltip() override
+        {
+            const auto m = getMouseXYRelative();
+            if (keyLab.contains (m))   return keyBox->getTooltip();
+            if (scaleLab.contains (m)) return scaleBox->getTooltip();
+            if (harmLab.contains (m))  return harmBox->getTooltip();
+            if (waveLab.contains (m))  return waveBox->getTooltip();
+            if (kbArea.expanded (4, 12).contains (m))
+                return "Le note accese sono quelle che il vocoder sta suonando: seguono da sole la melodia che canti. Il triangolo bianco indica l'intonazione esatta della voce; i tasti piu' chiari sono le note della scala.";
+            if (barsArea.expanded (4).contains (m)) return "Quanto suona ogni banda del vocoder, dai bassi (sinistra) agli acuti (destra).";
+            return {};
+        }
+    private:
+        AutoVocoder& p;
+        ComboBox *keyBox = nullptr, *scaleBox = nullptr, *harmBox = nullptr, *waveBox = nullptr;
+        std::vector<Slider*> big, row1, row2;
+        Rectangle<int> keyLab, scaleLab, harmLab, waveLab, kbArea, barsArea, info;
+        std::array<float, AutoVocoder::maxBands> bars {}, peaks {};
+        std::array<int, AutoVocoder::maxBands> hold {};
+        int lastSig = 0;
+    };
+    inline AudioProcessorEditor* AutoVocoder::createEditor()          { return new AutoVocoderEditor (*this); }
+
+
     inline AudioProcessorEditor* DynamicBand::createEditor()         { return new DynamicBandEditor (*this); }
     inline AudioProcessorEditor* VoiceDeepener::createEditor()       { return new VoiceDeepenerEditor (*this); }
     inline AudioProcessorEditor* StereoWider::createEditor()         { return new WiderEditor (*this); }
