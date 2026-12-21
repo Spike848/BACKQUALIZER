@@ -595,6 +595,13 @@ public:
             if (kv.contains ("=") && i >= 0 && i < params.size())
                 params[i]->setValueNotifyingHost (kv.fromFirstOccurrenceOf ("=", false, false).getFloatValue());
         }
+        // valori reali per id: BQ_SETREAL="attack=3;release=80"
+        for (auto& kv : juce::StringArray::fromTokens (juce::SystemStats::getEnvironmentVariable ("BQ_SETREAL", ""), ";", ""))
+            for (auto* q : params)
+                if (auto* rq = dynamic_cast<juce::RangedAudioParameter*> (q); rq != nullptr && rq->getParameterID() == kv.upToFirstOccurrenceOf ("=", false, false))
+                    rq->setValueNotifyingHost (rq->convertTo0to1 (kv.fromFirstOccurrenceOf ("=", false, false).getFloatValue()));
+        if (auto lp = juce::SystemStats::getEnvironmentVariable ("BQ_PCLOG", ""); lp.isNotEmpty())
+            _wfopen_s (&AuditionFx::PitchCorrector::debugLog, lp.toWideCharPointer(), L"w");
         juce::MemoryBlock data; in.loadFileAsData (data);
         const int frames = (int) (data.getSize() / 8);
         const auto* src = static_cast<const float*> (data.getData());

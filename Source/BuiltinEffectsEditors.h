@@ -931,7 +931,7 @@ namespace AuditionFx
             presetBox.onChange = [this] { p.setCurrentProgram (presetBox.getSelectedId() - 1); };
             addAndMakeVisible (presetBox);
             row2 = { &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante"),
-                     &knob (*a.lowCut, "Taglio bassi"), &knob (*a.presence, "Presenza") };
+                     &knob (*a.lowCut, "Taglio bassi"), &knob (*a.presence, "Presenza"), &knob (*a.chordHold, "Tieni accordo") };
             row1[0]->setTooltip ("Sposta tutto l'accordo di ottave (-1 = piu' grave e profondo).");
             row1[1]->setTooltip ("Quanto sono stonate tra loro le voci del Supersaw: piu' alto = suono piu' largo e corale.");
             row1[2]->setTooltip ("Quanti oscillatori per ogni nota dell'accordo (piu' voci = piu' pieno, un po' piu' di CPU).");
@@ -944,6 +944,7 @@ namespace AuditionFx
             row2[5]->setTooltip ("Toglie i bassi dall'effetto (non dalla voce): piu' alto = vocoder piu' leggero e in primo piano.");
             row2[6]->setTooltip ("Spinge (o toglie) la zona 1-4 kHz dell'effetto: piu' alto = vocoder piu' presente e tagliente nel mix.");
             row2[4]->setTooltip ("Rumore nella portante sulle consonanti (sulle parti non intonate).");
+            row2[7]->setTooltip ("Tiene fermo l'accordo finche' la melodia resta sulle sue note: armonia stabile, niente cambi a ogni sillaba.");
             resized();
         }
         void resized() override

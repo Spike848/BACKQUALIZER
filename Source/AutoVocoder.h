@@ -34,6 +34,7 @@ namespace AuditionFx
             outGain   = addFloat ("output", "Uscita", -24.0f, 12.0f, 0.0f, "dB", 1);
             lowCut    = addFloat ("lowcut", "Taglio bassi", 20.0f, 500.0f, 20.0f, "Hz", 0, 120.0f);
             presence  = addFloat ("presence", "Presenza", -12.0f, 12.0f, 0.0f, "dB", 1);
+            chordHold = addFloat ("hold", "Tieni accordo", 0.0f, 1000.0f, 0.0f, "ms", 0, 200.0f);
 
             for (auto& c : chordNotes) c.store (-1);
             for (auto& l : bandLevels) l.store (0.0f);
@@ -106,17 +107,18 @@ namespace AuditionFx
                 setF (octave, 0.0f); setF (retune, 0.0f); setF (detune, 28.0f); setF (voices, 5.0f); setF (bands, 32.0f);
                 setF (formant, 0.0f); setF (attack, 2.0f); setF (release, 45.0f); setF (sibilance, 60.0f); setF (noise, 20.0f);
                 setF (width, 80.0f); setF (mix, 55.0f); setF (outGain, 0.0f);
-                setF (lowCut, 20.0f); setF (presence, 0.0f);
+                setF (lowCut, 20.0f); setF (presence, 0.0f); setF (chordHold, 0.0f);
             }
             else if (program == 2)
             {
-                // Stan SB: accordi pieni e aperti sotto la melodia con basso profondo, saw singola e mono (centrata),
-                // inviluppi morbidi; la voce resta naturale, il vocoder le sta sopra
-                setC (scale, 0); setC (harmony, 7); setC (wave, 0);
-                setF (octave, 0.0f); setF (retune, 10.0f); setF (detune, 10.0f); setF (voices, 1.0f); setF (bands, 32.0f);
-                setF (formant, 0.0f); setF (attack, 4.0f); setF (release, 80.0f); setF (sibilance, 30.0f); setF (noise, 10.0f);
+                // Stan SB: ricavato sovrapponendo il nostro vocoder agli stem originali con la stessa voce dry (5 brani):
+                // inviluppi rapidissimi (parlato nitido), 40 bande, rumore e sibilanti abbondanti, portante Mix, mono,
+                // accordo aperto e tenuto sotto la melodia
+                setC (scale, 0); setC (harmony, 7); setC (wave, 3);
+                setF (octave, 0.0f); setF (retune, 0.0f); setF (detune, 10.0f); setF (voices, 1.0f); setF (bands, 40.0f);
+                setF (formant, 0.0f); setF (attack, 2.0f); setF (release, 20.0f); setF (sibilance, 70.0f); setF (noise, 10.0f);
                 setF (width, 0.0f); setF (mix, 65.0f); setF (outGain, 0.0f);
-                setF (lowCut, 250.0f); setF (presence, 7.0f);
+                setF (lowCut, 20.0f); setF (presence, 3.0f); setF (chordHold, 250.0f);
             }
             else
             {
@@ -124,7 +126,7 @@ namespace AuditionFx
                 setF (octave, 0.0f); setF (retune, 15.0f); setF (detune, 30.0f); setF (voices, 3.0f); setF (bands, 28.0f);
                 setF (formant, 0.0f); setF (attack, 3.0f); setF (release, 60.0f); setF (sibilance, 50.0f); setF (noise, 25.0f);
                 setF (width, 60.0f); setF (mix, 50.0f); setF (outGain, 0.0f);
-                setF (lowCut, 20.0f); setF (presence, 0.0f);
+                setF (lowCut, 20.0f); setF (presence, 0.0f); setF (chordHold, 0.0f);
             }
         }
 
@@ -144,6 +146,7 @@ namespace AuditionFx
             for (int c = 0; c < 2; ++c)
             {
                 hpA[(size_t) c].setHighPass (sr, 5000.0, 0.5412); hpB[(size_t) c].setHighPass (sr, 5000.0, 1.3066);
+                sibDet.setHighPass (sr, 5000.0, 0.7071);
                 hpA[(size_t) c].reset(); hpB[(size_t) c].reset();
             }
 
@@ -167,15 +170,26 @@ namespace AuditionFx
             vC   = (float) (1.0 - std::exp (-1.0 / (0.008 * sr)));
             ampC = (float) (1.0 - std::exp (-1.0 / (0.005 * sr)));
             pC   = (float) (1.0 - std::exp (-1.0 / (0.3 * sr)));
+            pC2  = (float) (1.0 - std::exp (-1.0 / (0.01 * sr)));
+            sibDet.reset(); sibHi = sibLo = 0.0f;
             agcC = (float) (1.0 - std::exp (-1.0 / (0.2 * sr)));
             gC   = (float) (1.0 - std::exp (-1.0 / (0.01 * sr)));
 
             for (auto& h : hist) h = 0.0;
             keyTimer = 0.0; keyKnown = false; autoKey = 0; autoMinor = false; pendKey = -1; pendCount = 0;
+            haveChord = false; chordMask = 0; pendMel = -1; pendTime = 0.0;
             melody = -1; phraseBreak = true; unvoicedTime = 1.0; haveNote = false; jumpCount = 0; lastNote = jumpNote = 0.0;
             detectedNote.store (-1.0f); melodyNote.store (-1); voicing.store (0.0f);
             computeKeyScale();
             prepared = true;
+        }
+
+        /** Protezione finale: trasparente fino a -1 dBFS, poi curva morbida verso 0 dBFS (mai uno squadrato). */
+        static float safeClip (float v) noexcept
+        {
+            const float a = std::abs (v), k = 0.891f;
+            if (a <= k) return v;
+            return std::copysign (k + (1.0f - k) * std::tanh ((a - k) / (1.0f - k)), v);
         }
 
         void processFx (AudioBuffer<float>& b, MidiBuffer&) override
@@ -285,8 +299,12 @@ namespace AuditionFx
                     {
                         if (! bandOn[k]) continue;
                         const float a = std::abs (modB[(size_t) k].process (modA[(size_t) k].process (m)));
+                        float& e1 = env1[k];
+                        e1 = a > e1 ? a + atkC[k] * (e1 - a) : a + relC[k] * (e1 - a);
+                        // secondo stadio: toglie l'ondulazione del raddrizzamento (a 2x la frequenza della banda), che
+                        // modulava la portante e la faceva gracchiare
                         float& e = env[k];
-                        e = a > e ? a + atkC[k] * (e - a) : a + relC[k] * (e - a);
+                        e = e1 + smC[k] * (e - e1);
                         const float yl = carB[0][(size_t) k].process (carA[0][(size_t) k].process (cl));
                         float& c0 = ce[0][k];
                         c0 = std::abs (yl) + ceC[k] * (c0 - std::abs (yl));
@@ -307,7 +325,14 @@ namespace AuditionFx
                     agc += (agcT - agc) * agcC;
                     gainNow += (outT - gainNow) * gC;
 
-                    const float uv = sib * (1.0f - vSm);
+                    // sibilanti dalla voce originale solo quando sono davvero sibilanti (energia acuta dominante):
+                    // su una voce graffiata non intonata passava la grana grezza della voce
+                    {
+                        const float hm = sibDet.process (m);
+                        sibHi += (hm * hm - sibHi) * pC2; sibLo += (m * m - sibLo) * pC2;
+                    }
+                    const float sGate = jlimit (0.0f, 1.0f, (sibHi / (sibLo + 1.0e-12f) - 0.25f) * 2.5f);
+                    const float uv = sib * (1.0f - vSm) * sGate;
                     for (int c = 0; c < np; ++c)
                     {
                         const float h = hpB[(size_t) c].process (hpA[(size_t) c].process (x[c]));
@@ -315,7 +340,7 @@ namespace AuditionFx
                         if (lcOn) wet = eqB[c].process (eqA[c].process (wet));
                         if (prOn) wet = eqS[c].process (wet);
                         wet += h * uv;
-                        b.setSample (c, i, (x[c] * (1.0f - mx) + wet * mx) * gainNow);
+                        b.setSample (c, i, safeClip ((x[c] * (1.0f - mx) + wet * mx) * gainNow));
                     }
                 }
                 if (pIn > 1.0e-6f && pOut > 1.0e-10f) agcT = jlimit (0.5f, 4.0f, std::sqrt (pIn / pOut));
@@ -334,9 +359,11 @@ namespace AuditionFx
         AudioParameterChoice *key = nullptr, *scale = nullptr, *harmony = nullptr, *wave = nullptr;
         AudioParameterFloat *octave = nullptr, *retune = nullptr, *detune = nullptr, *voices = nullptr, *bands = nullptr,
                             *formant = nullptr, *attack = nullptr, *release = nullptr, *sibilance = nullptr, *noise = nullptr,
-                            *width = nullptr, *mix = nullptr, *outGain = nullptr, *lowCut = nullptr, *presence = nullptr;
+                            *width = nullptr, *mix = nullptr, *outGain = nullptr, *lowCut = nullptr, *presence = nullptr, *chordHold = nullptr;
     private:
-        int program = 0;
+        int program = 0, chordMask = 0, pendMel = -1;
+        bool haveChord = false;
+        double pendTime = 0.0;
         float curLc = -1.0f, curPr = -100.0f;
     public:
 
@@ -437,7 +464,7 @@ namespace AuditionFx
                 {
                     modA[(size_t) k].reset(); modB[(size_t) k].reset();
                     for (int c = 0; c < 2; ++c) { carA[(size_t) c][(size_t) k].reset(); carB[(size_t) c][(size_t) k].reset(); ce[c][k] = 0.0f; }
-                    env[k] = 0.0f;
+                    env[k] = 0.0f; env1[k] = 0.0f;
                 }
                 activeBands.store (nb);
             }
@@ -456,6 +483,7 @@ namespace AuditionFx
                 atkC[k] = (float) std::exp (-1.0 / (a * 0.001 * sampleRate));
                 relC[k] = (float) std::exp (-1.0 / (rl * 0.001 * sampleRate));
                 ceC[k]  = (float) std::exp (-1.0 / (cm * 0.001 * sampleRate));
+                smC[k]  = (float) std::exp (-1.0 / (jmax (0.6, 600.0 / fc) * 0.001 * sampleRate));
             }
             curAtk = atkMs; curRel = relMs;
         }
@@ -560,12 +588,18 @@ namespace AuditionFx
                     break;
                 }
             }
+            bool rough = false;
             if (found < 0)
             {
-                if (bestT < 0 || bestV > 0.3) { noVoice (dt); return; }
+                // voce graffiata/ruvida: periodicita' debole ma sulla nota appena seguita. Si continua a seguirla
+                // (accendere e spegnere le note a ogni analisi era il gracchio sulle note sporche)
+                rough = bestT > 0 && bestV <= 0.5 && haveNote && unvoicedTime < 0.06
+                        && std::abs (69.0 + 12.0 * std::log2 (fsD / bestT / 440.0) - lastNote) < 1.5;
+                if (bestT < 0 || (bestV > 0.3 && ! rough)) { noVoice (dt); return; }
                 found = bestT;
             }
-            const double conf = jlimit (0.0, 1.0, 1.0 - dif[(size_t) found]);
+            double conf = jlimit (0.0, 1.0, 1.0 - dif[(size_t) found]);
+            if (rough) conf = jmax (conf, 0.8);   // voce sporca ma intonata: resta "voce", non diventa rumore
             double tauF = (double) found;
             if (found > tauMin && found < tauMax)
             {
@@ -633,9 +667,24 @@ namespace AuditionFx
             melodyNote.store (melody, std::memory_order_relaxed);
             meterC = (float) melody;
 
+            // Tieni accordo: finche' la melodia resta su una nota dell'accordo, l'accordo non cambia (righe ferme come un pad
+            // suonato su una tastiera); una nota fuori accordo lo cambia solo se dura almeno il tempo scelto
+            const double holdS = chordHold->get() * 0.001;
+            if (holdS > 0.0 && haveChord && ! phraseBreak)
+            {
+                if (((chordMask >> (((melody % 12) + 12) % 12)) & 1) != 0) { pendMel = -1; return; }
+                if (melody != pendMel) { pendMel = melody; pendTime = 0.0; }
+                pendTime += dt;
+                if (pendTime < holdS) return;
+            }
+            pendMel = -1;
+
             int nts[maxNotes];
             const int cnt = buildChord (melody, harmony->getIndex(), harmMask, nts);
             const int oct = 12 * roundToInt (octave->get());
+            chordMask = 0;
+            for (int s = 0; s < cnt; ++s) chordMask |= 1 << (((nts[s] % 12) + 12) % 12);
+            haveChord = cnt > 0;
             for (int s = 0; s < maxNotes; ++s)
             {
                 if (s < cnt)
@@ -673,9 +722,9 @@ namespace AuditionFx
                 case 6: { const int root = st (mel, -4);
                           out[c++] = root; out[c++] = st (mel, -2) - 12; out[c++] = mel - 12; out[c++] = root - 12; } break;
                 // Ampio (misurato sugli stem di Stan SB): melodia in cima, accordo aperto su quasi tre ottave
-                // (quinta sotto, terza un'ottava e mezza sotto, fondamentale) e un basso profondo due ottave sotto la fondamentale
+                // (quinta sotto, terza un'ottava sotto, fondamentale un'ottava sotto)
                 case 7: { const int root = st (mel, -4);
-                          out[c++] = root; out[c++] = st (mel, -2) - 12; out[c++] = root - 12; out[c++] = root - 24; } break;
+                          out[c++] = root; out[c++] = st (mel, -2) - 12; out[c++] = root - 12; } break;
                 default: break;
             }
             for (int i = 0; i < c; ++i) out[i] = jlimit (12, 115, out[i]);
@@ -764,7 +813,9 @@ namespace AuditionFx
         std::array<std::array<Biquad, maxBands>, 2> carA, carB;
         double fcBand[maxBands] {};
         bool bandOn[maxBands] {};
-        float env[maxBands] {}, ce[2][maxBands] {}, atkC[maxBands] {}, relC[maxBands] {}, ceC[maxBands] {};
+        float env[maxBands] {}, env1[maxBands] {}, ce[2][maxBands] {}, atkC[maxBands] {}, relC[maxBands] {}, ceC[maxBands] {}, smC[maxBands] {};
+        float sibHi = 0.0f, sibLo = 0.0f, pC2 = 0.002f;
+        Biquad sibDet;   // energia sopra 5 kHz / totale della voce: le sibilanti vere
         int curBands = -1;
         float curFormant = 0.0f, curAtk = -1.0f, curRel = -1.0f;
 

@@ -116,7 +116,7 @@ namespace AuditionFx
 
             latency.update();
             centre = latency.get();
-            dA = dB = (double) centre; fadePos = -1;
+            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f;
             r = rTarget = 1.0; rStep = 0.0;
             period = 0.0; voiced = false; unvoicedTime = 1.0;
             corr = over = 0.0; curTarget = -1; heldTime = 0.0;
@@ -180,6 +180,8 @@ namespace AuditionFx
                 if (dMix > 0.0f) doubler (y, np, dMix, dWid);
                 // mai piu' vicino di 3 campioni alla scrittura (la lettura cubica guarda 2 campioni avanti)
                 dA = jmax (3.0, dA + 1.0 - r);
+                if (drift && fadePos < 0) dA += jlimit (-0.02, 0.02, (double) centre - dA);   // +-2 %: inudibile, niente salti
+                inLevel += 0.002f * (m * m - inLevel);
                 if (fadePos >= 0)
                 {
                     dB = jmax (3.0, dB + 1.0 - r);
@@ -273,10 +275,15 @@ namespace AuditionFx
         bool wasVoiced = false;
     public:
         static inline bool resetOnChange = true;   // solo per i test di confronto
+        static inline std::FILE* debugLog = nullptr; // solo per i test (--test-render con BQ_PCLOG)
+        void dbg (const char* what, double a = 0, double b = 0, double c = 0, double d = 0)
+        { if (debugLog != nullptr) std::fprintf (debugLog, "%.4f %s %.2f %.2f %.3f %.2f\n", (double) w / sampleRate, what, a, b, c, d); }
     private:
         int curTarget = -1, pendingTarget = -1;
         double hist[2] {}; int histN = 0; int jumpCount = 0; double rawPrev = 0.0;
         float gainNow = 1.0f;
+        float inLevel = 0.0f;   // potenza media dell'ingresso (~10 ms)
+        bool drift = false;     // senza voce: la testina rientra al centro scorrendo, senza sfumature
         std::vector<float> dbl; int64 dw = 0; double lfo[2] {}, lfoInc[2] {}; float dTone[2] {};
 
         /** Campione di "d" campioni fa (d = 0: quello appena scritto; w e' gia' avanzato). */
@@ -301,13 +308,14 @@ namespace AuditionFx
         /** Quando la testina si allontana dal centro di mezzo periodo, salta di un periodo dove il segnale combacia. */
         void maybeSplice()
         {
+            drift = false;
             const double c = (double) centre;
             const double tMax = tMaxForCentre();
             if (period > 0.0 && period <= tMax && unvoicedTime < 0.03)
             {
                 const double T = period;
                 // centro cambiato (gamma della voce): un solo passaggio sfumato, niente giunte in serie
-                if (std::abs (dA - c) > 1.5 * T + upShift (T)) { startFade (dA, c, fadeMaxFor (sampleRate)); return; }
+                if (std::abs (dA - c) > 1.5 * T + upShift (T)) { dbg ("centro", dA, c, T); startFade (dA, c, fadeMaxFor (sampleRate)); return; }
                 // correzioni ampie verso l'alto: la testina scende in fretta, la giunta parte prima cosi' durante la
                 // sfumatura resta sempre lontana dalla scrittura
                 if (dA < jmax (c - 0.5 * T, 4.0 + upShift (T))) { splice (+1, T); return; }
@@ -316,11 +324,14 @@ namespace AuditionFx
             else if (std::abs (dA - c) > 2.0 && unvoicedTime >= 0.03)
             {
                 // senza voce (consonanti, silenzio): si torna al centro con una sfumatura, nessun periodo da rispettare
-                startFade (dA, c, 0.005 * sampleRate);
+                // nel silenzio vero una sfumatura breve; su consonanti e voce sporca nessuna giunta (due punti qualsiasi
+                // sfumati tra loro gracchiano): la testina torna al centro scorrendo appena piu' veloce o piu' lenta
+                if (inLevel < 1.0e-5) { dbg ("senzavoce", dA, c); startFade (dA, c, 0.005 * sampleRate); return; }
+                drift = true;
                 return;
             }
             // sicurezza: mai troppo vicino alla scrittura ne' oltre il tratto previsto
-            if (dA < 4.0 || dA > c + 1.2 * tMax + upShift (tMax)) startFade (dA, c, 0.003 * sampleRate);
+            if (dA < 4.0 || dA > c + 1.2 * tMax + upShift (tMax)) { dbg ("sicurezza", dA, c, period); startFade (dA, c, 0.003 * sampleRate); }
         }
 
         /** Durata desiderata di una giunta: un periodo (1,5-6 ms), piu' corta solo per spostamenti molto ampi verso l'alto. */
@@ -341,7 +352,7 @@ namespace AuditionFx
             if (dir < 0) lMax = jmin (lMax, (int) std::floor (dA - 4.0));
             else         lMax = jmin (lMax, (int) std::floor (c + 1.2 * tMaxForCentre() + upShift (T) - dA));
             lMin = jmax (2, jmin (lMin, lMax));
-            if (lMax < 2) { startFade (dA, c, 0.003 * sampleRate); return; }
+            if (lMax < 2) { dbg ("nolmax", dA, c, T); startFade (dA, c, 0.003 * sampleRate); return; }
 
             // confronto sul periodo appena letto (all'indietro: nessun campione futuro, nessuna latenza in piu')
             const int win = jlimit (32, (int) fadeMaxFor (sampleRate), (int) std::round (T));
@@ -384,6 +395,7 @@ namespace AuditionFx
             if (r > 1.0) len = jmin (len, (jmin (dA, dA + dir * L) - 4.0) / (r - 1.0));
             // nessun punto davvero simile (es. periodo sbagliato): giunta piu' lunga, si sente meno
             if (bestS < 0.4) len = jmax (len, fadeMaxFor (sampleRate));
+            dbg (dir > 0 ? "giunta+" : "giunta-", L, T, bestS, len);
             startFade (dA, dA + dir * L, jmax (16.0, len));
         }
 
@@ -434,7 +446,11 @@ namespace AuditionFx
             }
             if (found < 0)
             {
-                if (bestT < 0 || bestV > 0.22) { noVoice (dt); return; }
+                // voce graffiata/ruvida: periodicita' piu' debole ma ancora vicina al periodo appena seguito.
+                // Si continua a seguirla invece di spegnere e riaccendere la correzione (era il gracchio sulle note sporche)
+                const bool rough = bestT > 0 && bestV <= 0.45 && period > 0.0 && unvoicedTime < 0.06
+                                   && std::abs (std::log2 (bestT * dec / period)) < 1.5 / 12.0;
+                if (bestT < 0 || (bestV > 0.22 && ! rough)) { noVoice (dt); return; }
                 found = bestT;
             }
             double tauF = (double) found;
