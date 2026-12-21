@@ -536,6 +536,48 @@ public:
 };
 
 //==============================================================================
+/** Elenco degli effetti di una traccia: scorre con la rotella quando non ci sta tutto (barra sottile a destra). */
+class FxScrollList : public juce::Component
+{
+public:
+    int scroll = 0, contentH = 0;
+    std::function<void()> onScroll;
+    FxScrollList() { setInterceptsMouseClicks (false, true); }
+    bool canScroll() const { return contentH > getHeight(); }
+    void scrollBy (int dy)
+    {
+        const int s = juce::jlimit (0, juce::jmax (0, contentH - getHeight()), scroll + dy);
+        if (s != scroll) { scroll = s; if (onScroll) onScroll(); repaint(); }
+    }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (! canScroll() || std::abs (w.deltaY) < 1.0e-4f) { Component::mouseWheelMove (e, w); return; }   // niente da scorrere: passa oltre
+        scrollBy (juce::roundToInt (-w.deltaY * 120.0f));
+    }
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        if (! canScroll()) return;
+        // barra di scorrimento sottile e sfumature ai bordi: si capisce che c'e' altro sopra o sotto
+        const float h = (float) getHeight(), frac = h / (float) contentH;
+        const float th = juce::jmax (16.0f, h * frac), ty = (h - th) * (float) scroll / (float) juce::jmax (1, contentH - getHeight());
+        g.setColour (juce::Colours::white.withAlpha (0.06f));
+        g.fillRoundedRectangle (juce::Rectangle<float> ((float) getWidth() - 3.0f, 0.0f, 3.0f, h), 1.5f);
+        g.setGradientFill (juce::ColourGradient (Palette::fireOrange, 0.0f, ty, Palette::violet, 0.0f, ty + th, false));
+        g.fillRoundedRectangle (juce::Rectangle<float> ((float) getWidth() - 3.0f, ty, 3.0f, th), 1.5f);
+        if (scroll > 0)
+        {
+            g.setGradientFill (juce::ColourGradient (Palette::fireOrange.withAlpha (0.35f), 0.0f, 0.0f, Palette::fireOrange.withAlpha (0.0f), 0.0f, 8.0f, false));
+            g.fillRect (0.0f, 0.0f, (float) getWidth() - 4.0f, 8.0f);
+        }
+        if (scroll < contentH - getHeight())
+        {
+            g.setGradientFill (juce::ColourGradient (Palette::violet.withAlpha (0.0f), 0.0f, h - 8.0f, Palette::violet.withAlpha (0.4f), 0.0f, h, false));
+            g.fillRect (0.0f, h - 8.0f, (float) getWidth() - 4.0f, 8.0f);
+        }
+    }
+};
+
+//==============================================================================
 class TrackRow : public juce::Component
 {
 public:
@@ -554,6 +596,8 @@ public:
 
     void refreshRouting();
     void rebuildFx();
+    void layoutFx();          // posiziona gli effetti nell'elenco scorrevole
+    FxScrollList fxList;
     void applyLock();
     /** Trascinamento di un effetto: posizione d'inserimento (0..numero di effetti) per il punto p (coordinate
         della riga), calcolata dalle righe reali dell'elenco. line = linea d'inserimento; header = intestazione

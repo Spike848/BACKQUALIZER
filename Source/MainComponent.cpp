@@ -180,6 +180,8 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     moreChip.setTooltip ("Mostra tutti gli effetti");
     moreChip.onLeftClick = moreChip.onRightClick = [this] { fxToggle.triggerClick(); };
     addChildComponent (moreChip);
+    addAndMakeVisible (fxList);
+    fxList.onScroll = [this] { layoutFx(); };
     setRepaintsOnMouseActivity (true);
     fxToggle.onClick = [this]
     {
@@ -354,7 +356,7 @@ void TrackRow::rebuildFx()
                 });
             };
             for (auto* ch : row->getChildren()) ch->setMouseClickGrabsKeyboardFocus (false);
-            addAndMakeVisible (row);
+            fxList.addAndMakeVisible (row);
         }
         else
         {
@@ -371,7 +373,7 @@ void TrackRow::rebuildFx()
             chip->onDotClick = [togglePower, slot] { togglePower (slot); };
             makeDraggable (*chip, slot, *chip);
             chip->setMouseClickGrabsKeyboardFocus (false);
-            addChildComponent (chip);
+            fxList.addAndMakeVisible (chip);
         }
     }
     resized();
@@ -535,12 +537,14 @@ int TrackRow::dropTargetAt (Point<int> p, Rectangle<int>& line, Rectangle<int>& 
 
     // posizione dalle righe reali (quelle visibili: le altre sono nel "+N")
     int lastVisible = -1;
+    const auto lp = fxList.getPosition();
     for (int i = 0; i < fxRows.size(); ++i)
     {
-        const auto* row = fxRows[i];
-        if (! row->isVisible()) break;
+        const auto rb = fxRows[i]->getBounds();
+        if (rb.getBottom() <= 0) continue;                 // scorso via in alto
+        if (rb.getY() >= fxList.getHeight()) break;        // sotto l'area visibile
         lastVisible = i;
-        const auto b = row->getBounds();
+        const auto b = rb + lp;
         if (p.y < b.getCentreY())
         {
             line = { b.getX(), b.getY() - 2, b.getWidth(), 2 };   // nello spazio tra due righe
@@ -548,7 +552,7 @@ int TrackRow::dropTargetAt (Point<int> p, Rectangle<int>& line, Rectangle<int>& 
         }
     }
     if (lastVisible < 0) return atEnd();
-    const auto b = fxRows[lastVisible]->getBounds();
+    const auto b = fxRows[lastVisible]->getBounds() + lp;
     line = { b.getX(), b.getBottom(), b.getWidth(), 2 };
     return jmin (lastVisible + 1, n);
 }
@@ -635,36 +639,26 @@ void TrackRow::resized()
     panKnob.setBounds (pan);
     r.removeFromBottom (4);
 
-    // effetti: uno per riga finche' c'e' spazio, quelli in piu' diventano "+N"
-    auto col = r;
-    for (auto* c : chips) c->setVisible (false);
+    // effetti: elenco scorrevole con la rotella (tutti raggiungibili, niente "+N")
     moreChip.setVisible (false);
-    auto place = [&] (Component& c, int i, int count, int h, int gap)
+    fxList.setBounds (r);
+    layoutFx();
+}
+
+void TrackRow::layoutFx()
+{
+    const int h = track.fxExpanded ? 22 : 20, gap = 2;
+    const int count = track.fxExpanded ? fxRows.size() : chips.size();
+    fxList.contentH = count > 0 ? count * (h + gap) - gap : 0;
+    fxList.scroll = jlimit (0, jmax (0, fxList.contentH - fxList.getHeight()), fxList.scroll);
+    const int w = fxList.getWidth() - (fxList.canScroll() ? 6 : 0);   // spazio per la barra di scorrimento
+    for (int i = 0; i < count; ++i)
     {
-        const int reserve = i < count - 1 ? h + gap : 0;
-        if (h + reserve > col.getHeight())
-        {
-            moreChip.setButtonText ("+" + String (count - i) + " effetti");
-            moreChip.setBounds (col.removeFromTop (jmin (h, col.getHeight())));
-            moreChip.setVisible (moreChip.getHeight() > 0);
-            return false;
-        }
-        c.setBounds (col.removeFromTop (h));
-        c.setVisible (true);
-        col.removeFromTop (gap);
-        return true;
-    };
-    if (! track.fxExpanded)
-    {
-        for (int i = 0; i < chips.size(); ++i)
-            if (! place (*chips[i], i, chips.size(), 20, 2)) break;
+        Component* c = track.fxExpanded ? (Component*) fxRows[i] : (Component*) chips[i];
+        c->setBounds (0, i * (h + gap) - fxList.scroll, w, h);
+        c->setVisible (true);
     }
-    else
-    {
-        for (auto* row : fxRows) row->setVisible (false);
-        for (int i = 0; i < fxRows.size(); ++i)
-            if (! place (*fxRows[i], i, fxRows.size(), 22, 2)) break;
-    }
+    fxList.repaint();
 }
 
 //==============================================================================
