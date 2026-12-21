@@ -1,4 +1,5 @@
 #include <JuceHeader.h>
+bool captureWindowToPng (void* nativeHandle, const juce::File& png);   // in fondo al file (serve windows.h)
 #if JUCE_WINDOWS
  extern "C" __declspec(dllimport) long __stdcall SetCurrentProcessExplicitAppUserModelID (const wchar_t*);
  #pragma comment(lib, "shell32.lib")
@@ -153,6 +154,12 @@ public:
             // codice d'uscita 1 se un controllo con soglia e' fallito (righe segnate "<--" o protezione crash non scattata)
             setApplicationReturnValue (log.contains ("<--") || log.contains ("NON rilevato") ? 1 : 0);
             quit();
+            return;
+        }
+        if (args[0] == "--test-plugin-window" && args.size() >= 3)
+        {
+            // finestra di un plugin esterno (VST3/VST2) fotografata in un PNG: per studiare le interfacce
+            pluginWindowShot (args[1].unquoted(), juce::File (args[2].unquoted()));
             return;
         }
         if (args[0] == "--test-plugin")
@@ -468,6 +475,39 @@ public:
     };
     std::unique_ptr<TestState> test;
 
+    void pluginWindowShot (const juce::String& path, const juce::File& png)
+    {
+        shotFm = std::make_unique<juce::AudioPluginFormatManager>();
+        juce::addDefaultFormatsToManager (*shotFm);
+        juce::OwnedArray<juce::PluginDescription> found;
+        for (auto* f : shotFm->getFormats())
+            if (f->fileMightContainThisPluginType (path))
+                f->findAllTypesForFile (found, path);
+        juce::String err;
+        if (! found.isEmpty()) shotPlugin = shotFm->createPluginInstance (*found[0], 48000.0, 256, err);
+        if (shotPlugin == nullptr) { setApplicationReturnValue (1); quit(); return; }
+        shotPlugin->prepareToPlay (48000.0, 256);
+        auto* ed = shotPlugin->createEditorAndMakeActive();
+        if (ed == nullptr) { setApplicationReturnValue (2); quit(); return; }
+        shotWin = std::make_unique<juce::DocumentWindow> ("prova", juce::Colours::black, 0);
+        shotWin->setUsingNativeTitleBar (true);
+        shotWin->setContentNonOwned (ed, true);
+        shotWin->setTopLeftPosition (40, 40);
+        shotWin->setVisible (true);
+        juce::Timer::callAfterDelay (4000, [this, png]
+        {
+            if (auto* peer = shotWin->getContentComponent()->getPeer())
+                captureWindowToPng (peer->getNativeHandle(), png);
+            shotWin->clearContentComponent();
+            shotWin = nullptr;
+            shotPlugin = nullptr;
+            quit();
+        });
+    }
+    std::unique_ptr<juce::AudioPluginFormatManager> shotFm;
+    std::unique_ptr<juce::AudioPluginInstance> shotPlugin;
+    std::unique_ptr<juce::DocumentWindow> shotWin;
+
     void runPluginTest (const juce::String& path, const juce::File& logFile)
     {
         test = std::make_unique<TestState>();
@@ -668,3 +708,49 @@ private:
 };
 
 START_JUCE_APPLICATION (BackqualizerApp)
+
+#if JUCE_WINDOWS
+// poche funzioni Win32 dichiarate a mano (windows.h qui andrebbe in conflitto con JUCE)
+#pragma comment (lib, "gdi32.lib")
+#pragma comment (lib, "user32.lib")
+namespace bqwin
+{
+    struct Rect { long l, t, r, b; };
+    struct BmpHeader { unsigned long size; long w, h; unsigned short planes, bits; unsigned long compr, sizeImg; long xppm, yppm; unsigned long used, important; };
+    struct BmpInfo { BmpHeader h; unsigned long colors[1]; };
+}
+extern "C"
+{
+    __declspec(dllimport) int __stdcall GetClientRect (void*, bqwin::Rect*);
+    __declspec(dllimport) void* __stdcall GetDC (void*);
+    __declspec(dllimport) int __stdcall ReleaseDC (void*, void*);
+    __declspec(dllimport) int __stdcall PrintWindow (void*, void*, unsigned int);
+    __declspec(dllimport) void* __stdcall CreateCompatibleDC (void*);
+    __declspec(dllimport) void* __stdcall CreateCompatibleBitmap (void*, int, int);
+    __declspec(dllimport) void* __stdcall SelectObject (void*, void*);
+    __declspec(dllimport) int __stdcall DeleteObject (void*);
+    __declspec(dllimport) int __stdcall DeleteDC (void*);
+    __declspec(dllimport) int __stdcall GetDIBits (void*, void*, unsigned int, unsigned int, void*, bqwin::BmpInfo*, unsigned int);
+}
+bool captureWindowToPng (void* hwnd, const juce::File& png)
+{
+    bqwin::Rect rc {}; GetClientRect (hwnd, &rc);
+    const int w = (int) (rc.r - rc.l), h = (int) (rc.b - rc.t);
+    if (w <= 0 || h <= 0) return false;
+    void* wdc = GetDC (hwnd); void* mdc = CreateCompatibleDC (wdc);
+    void* bmp = CreateCompatibleBitmap (wdc, w, h);
+    void* old = SelectObject (mdc, bmp);
+    PrintWindow (hwnd, mdc, 1 | 2);   // solo l'area interna, anche il contenuto disegnato dalla GPU
+    bqwin::BmpInfo bi {}; bi.h.size = sizeof (bi.h); bi.h.w = w; bi.h.h = -h; bi.h.planes = 1; bi.h.bits = 32; bi.h.compr = 0;
+    std::vector<juce::uint32> px ((size_t) (w * h));
+    GetDIBits (mdc, bmp, 0, (unsigned int) h, px.data(), &bi, 0);
+    SelectObject (mdc, old); DeleteObject (bmp); DeleteDC (mdc); ReleaseDC (hwnd, wdc);
+    juce::Image img (juce::Image::ARGB, w, h, false);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) img.setPixelAt (x, y, juce::Colour (px[(size_t) (y * w + x)] | 0xff000000u));
+    png.deleteFile();
+    juce::FileOutputStream os (png);
+    return juce::PNGImageFormat().writeImageToStream (img, os);
+}
+#else
+bool captureWindowToPng (void*, const juce::File&) { return false; }
+#endif

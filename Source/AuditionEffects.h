@@ -1245,5 +1245,6 @@ namespace AuditionFx
     }
 }
 
+#include "PluginLook.h"
 #include "AuditionEffectsEditors.h"
 #include "BuiltinEffectsEditors.h"

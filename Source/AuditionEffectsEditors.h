@@ -7,26 +7,72 @@ namespace AuditionFx
     class EditorBase : public AudioProcessorEditor, private Timer
     {
     public:
+        static constexpr int headerH = 64;
+
         EditorBase (EffectBase& p, int w, int h) : AudioProcessorEditor (p), fx (p)
         {
-            setOpaque (true);   // paint() riempie tutto lo sfondo con Palette::panel
-            setSize (w, h);
+            setLookAndFeel (&PluginLook::get());
+            setOpaque (true);   // paint() riempie tutto lo sfondo
+            setSize (w, h + headerH);
             startTimerHz (20);
         }
+        ~EditorBase() override { setLookAndFeel (nullptr); }
 
         void paint (Graphics& g) override
         {
-            g.fillAll (Palette::panel);
-            g.setColour (Palette::outline);
-            for (auto& r : sections) g.drawRect (r.toFloat(), 1.0f);
+            const auto b = getLocalBounds().toFloat();
+            // fondo: grigio molto scuro che sfuma nel nero, piu' chiaro al centro
+            g.setGradientFill (ColourGradient (Colour (0xff1a1a1a), b.getCentreX(), b.getY() + headerH, Colour (0xff070707), b.getX(), b.getBottom(), true));
+            g.fillAll();
+            // testata
+            auto head = b.withHeight ((float) headerH);
+            g.setGradientFill (ColourGradient (Colour (0xff1f1f1f), 0, head.getY(), Colour (0xff0c0c0c), 0, head.getBottom(), false));
+            g.fillRect (head);
+            g.setColour (Colour (0xff2c2c2c));
+            g.drawHorizontalLine (headerH - 1, 0.0f, b.getWidth());
+            auto logoR = Rectangle<float> (50.0f, 50.0f).withPosition (10.0f, 7.0f);
+            g.setColour (Colours::black);
+            g.fillEllipse (logoR);
+            static const Image logo = ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+            {
+                Graphics::ScopedSaveState s (g);
+                Path clip; clip.addEllipse (logoR.reduced (2.0f));
+                g.reduceClipRegion (clip);
+                g.drawImage (logo, logoR.reduced (3.0f), RectanglePlacement::centred);
+            }
+            g.setColour (Palette::accent);
+            g.drawEllipse (logoR.reduced (1.0f), 1.6f);
+            g.setColour (Palette::text);
+            g.setFont (uiFont (25.0f, Font::bold));
+            g.drawText (fx.info.name, Rectangle<float> (70.0f, 0.0f, b.getWidth() * 0.62f, (float) headerH).translated (0, 1), Justification::centredLeft);
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (13.0f));
+            g.setFont (uiFont (12.0f));
+            g.drawText ("BACKQUALIZER", head.reduced (14.0f, 0.0f), Justification::centredRight);
+            // sezioni: riquadri arrotondati con bordo grigio
+            for (auto& r : sections)
+            {
+                g.setColour (Colour (0x30ffffff & 0x14ffffff));
+                g.fillRoundedRectangle (r.toFloat(), 6.0f);
+                g.setColour (Colour (0xff4a4a4a));
+                g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 6.0f, 1.0f);
+            }
+            // barra in basso
+            auto foot = b.withTop (b.getBottom() - 22.0f);
+            g.setColour (Colour (0xff060606));
+            g.fillRect (foot);
+            g.setColour (Colour (0xff222222));
+            g.drawHorizontalLine ((int) foot.getY(), 0.0f, b.getWidth());
+            g.setColour (Palette::textDim);
+            g.setFont (uiFont (12.0f));
             g.drawText (fx.info.audition ? "Compatibile con Adobe Audition: \"" + String (fx.info.name) + "\""
                                           : fx.info.kind == Kind::apoEQ ? String ("Compatibile con i file di Equalizer APO (.txt)")
-                                                                         : String ("Effetto integrato di BACKQUALIZER"), getLocalBounds().removeFromBottom (22).reduced (10, 0),
+                                                                         : String ("Effetto integrato di BACKQUALIZER"), foot.reduced (10.0f, 0.0f),
                         Justification::centredLeft);
             paintExtra (g);
         }
+
+        /** Zona sotto la testata, dove ogni effetto mette i suoi comandi. */
+        Rectangle<int> body() const { return getLocalBounds().withTrimmedTop (headerH); }
 
     protected:
         virtual void paintExtra (Graphics&) {}
@@ -44,17 +90,19 @@ namespace AuditionFx
         Slider& knob (AudioParameterFloat& p, const String& label, bool rotary = true)
         {
             auto* s = sliders.add (new Slider (rotary ? Slider::RotaryHorizontalVerticalDrag : Slider::LinearHorizontal,
-                                               rotary ? Slider::TextBoxBelow : Slider::TextBoxRight));
-            s->setTextBoxStyle (rotary ? Slider::TextBoxBelow : Slider::TextBoxRight, false, rotary ? 76 : 84, 20);
+                                               rotary ? Slider::NoTextBox : Slider::TextBoxRight));
+            s->setTextBoxStyle (rotary ? Slider::NoTextBox : Slider::TextBoxRight, false, rotary ? 76 : 84, 20);
+            s->setRotaryParameters (MathConstants<float>::pi * 1.25f, MathConstants<float>::pi * 2.75f, true);
+            s->setDoubleClickReturnValue (true, p.convertFrom0to1 (static_cast<AudioProcessorParameter&> (p).getDefaultValue()));
             s->setColour (Slider::textBoxTextColourId, Palette::text);
             s->setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
             attachments.add (new SliderParameterAttachment (p, *s));
             s->setTitle (label.trimCharactersAtEnd (": "));   // nome letto dai lettori di schermo
             addAndMakeVisible (s);
-            auto* l = labels.add (new Label ({}, label));
+            auto* l = labels.add (new Label ({}, rotary ? label.trimCharactersAtEnd (": ") : label));
             l->setJustificationType (rotary ? Justification::centred : Justification::centredRight);
             l->setColour (Label::textColourId, Palette::text);
-            l->setFont (FontOptions (13.0f));
+            l->setFont (uiFont (13.0f));
             addAndMakeVisible (l);
             labelFor[s] = l;
             return *s;
@@ -79,12 +127,20 @@ namespace AuditionFx
             return *c;
         }
 
-        /** Posiziona una manopola con l'etichetta sotto. */
+        /** Posiziona una manopola con l'etichetta sopra (il valore e' scritto dentro l'anello). */
         void placeKnob (Slider& s, Rectangle<int> r)
         {
             auto* l = labelFor[&s];
-            l->setBounds (r.removeFromBottom (18));
+            l->setBounds (r.removeFromTop (20));
             s.setBounds (r);
+        }
+        /** Una fila di manopole distribuite in parti uguali. */
+        void placeKnobs (const std::vector<Slider*>& ks, Rectangle<int> r, int maxW = 110)
+        {
+            if (ks.empty()) return;
+            const int w = jmin (maxW, r.getWidth() / (int) ks.size());
+            auto row = r.withSizeKeepingCentre (w * (int) ks.size(), r.getHeight());
+            for (auto* s : ks) placeKnob (*s, row.removeFromLeft (w).reduced (6, 0));
         }
 
         /** Posiziona uno slider orizzontale con l'etichetta a sinistra. */
@@ -98,14 +154,16 @@ namespace AuditionFx
 
         static void drawGrMeter (Graphics& g, Rectangle<float> r, float grDb, float rangeDb = 30.0f)
         {
-            g.setColour (Colour (0xff050304));
+            g.setColour (Colours::black);
             g.fillRect (r);
             const float frac = jlimit (0.0f, 1.0f, -grDb / rangeDb);
             auto lit = r.withTrimmedLeft (r.getWidth() * (1.0f - frac));
-            g.setGradientFill (ColourGradient (Palette::fireYellow, r.getX(), 0, Palette::fireRed, r.getRight(), 0, false));
+            g.setGradientFill (ColourGradient (Palette::accentLight, r.getX(), 0, Palette::accent.darker (0.2f), r.getRight(), 0, false));
             g.fillRect (lit);
+            g.setColour (Colour (0xff3a3a3a));
+            g.drawRect (r, 1.0f);
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             g.drawText ("riduzione " + String (grDb, 1) + " dB", r.translated (0, r.getHeight() + 1).withHeight (12), Justification::centred);
         }
 
@@ -155,18 +213,18 @@ namespace AuditionFx
     class CompressorEditor : public EditorBase
     {
     public:
-        explicit CompressorEditor (Compressor& c) : EditorBase (c, 560, 280), p (c)
+        explicit CompressorEditor (Compressor& c) : EditorBase (c, 600, 220), p (c)
         {
-            rows = { &knob (*c.threshold, "Soglia:", false), &knob (*c.ratio, "Rapporto:", false), &knob (*c.attack, "Attacco:", false),
-                     &knob (*c.release, "Rilascio:", false), &knob (*c.outGain, "Guadagno di output:", false) };
+            rows = { &knob (*c.threshold, "Soglia"), &knob (*c.ratio, "Rapporto"), &knob (*c.attack, "Attacco"),
+                     &knob (*c.release, "Rilascio"), &knob (*c.outGain, "Guadagno di output") };
             resized();
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
-            r.removeFromBottom (18);
-            meter = r.removeFromBottom (26).withTrimmedLeft (150).reduced (6, 4).toFloat();
-            for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
+            auto r = body().reduced (14);
+            r.removeFromBottom (22);
+            meter = r.removeFromBottom (30).reduced (40, 8).withHeight (12).toFloat();
+            placeKnobs (rows, r.withSizeKeepingCentre (r.getWidth(), 112));
         }
         void paintExtra (Graphics& g) override { drawGrMeter (g, meter.withHeight (10), p.meterA.load()); }
         void repaintChanged() override
@@ -185,7 +243,7 @@ namespace AuditionFx
     class LimiterEditor : public EditorBase
     {
     public:
-        explicit LimiterEditor (HardLimiter& l) : EditorBase (l, 560, 362), p (l)
+        explicit LimiterEditor (HardLimiter& l) : EditorBase (l, 560, 290), p (l)
         {
             peakBtn.setRadioGroupId (77); tpBtn.setRadioGroupId (77);
             for (auto* b : { &peakBtn, &tpBtn })
@@ -195,8 +253,8 @@ namespace AuditionFx
             }
             peakBtn.onClick = [this] { if (peakBtn.getToggleState()) *p.truePeak = false; };
             tpBtn.onClick   = [this] { if (tpBtn.getToggleState())   *p.truePeak = true; };
-            rows = { &knob (*l.ceiling, "Ampiezza massima:", false), &knob (*l.boost, "Incrementa input:", false),
-                     &knob (*l.lookahead, "Tempo look-ahead:", false), &knob (*l.release, "Tempo di rilascio:", false) };
+            rows = { &knob (*l.ceiling, "Ampiezza massima"), &knob (*l.boost, "Incrementa input"),
+                     &knob (*l.lookahead, "Look-ahead"), &knob (*l.release, "Rilascio") };
             linkBtn = &toggle (*l.link, "Collega canali");
             zeroBtn = &toggle (*l.zeroLat, "Latenza zero");
             zeroBtn->setTooltip ("Senza look-ahead: nessun ritardo sulla voce.\nIl picco resta sotto il massimo, ma sui colpi molto forti il suono e' un po' piu' duro.");
@@ -212,17 +270,18 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
-            r.removeFromBottom (18);
-            auto top = r.removeFromTop (28).withSizeKeepingCentre (260, 28);
+            auto r = body().reduced (14);
+            r.removeFromBottom (22);
+            auto top = r.removeFromTop (28).withSizeKeepingCentre (280, 28);
             peakBtn.setBounds (top.removeFromLeft (110));
             tpBtn.setBounds (top);
-            for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
-            auto bottom = r.removeFromTop (30);
-            auto toggleArea = bottom.removeFromLeft (bottom.getWidth() / 2).withTrimmedLeft (150);
-            linkBtn->setBounds (toggleArea.removeFromTop (30));
-            meter = bottom.reduced (6, 8).toFloat();
-            zeroBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (150).withWidth (200));
+            r.removeFromTop (8);
+            placeKnobs (rows, r.removeFromTop (112));
+            r.removeFromTop (8);
+            auto opts = r.removeFromTop (28).withSizeKeepingCentre (340, 28);
+            linkBtn->setBounds (opts.removeFromLeft (170));
+            zeroBtn->setBounds (opts);
+            meter = r.removeFromTop (32).reduced (40, 8).withHeight (12).toFloat();
         }
         void paintExtra (Graphics& g) override { drawGrMeter (g, meter.withHeight (10), p.meterA.load(), 20.0f); }
         void repaintChanged() override
@@ -263,7 +322,7 @@ namespace AuditionFx
         void resized() override
         {
             sections.clear();
-            auto r = getLocalBounds().reduced (10);
+            auto r = body().reduced (10);
             r.removeFromBottom (18);
             const int colW = r.getWidth() / 3;
             auto c1 = r.removeFromLeft (colW).reduced (4);
@@ -314,7 +373,7 @@ namespace AuditionFx
             drawLed (g, l.removeFromLeft (w).reduced (2, 0), gOn && st == 2, Palette::fireOrange);   // attacco
             drawLed (g, l.reduced (2, 0), gOn && st == 3, Palette::fireRed);                         // rilascio
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             g.drawText ("aperto  attacco  rilascio", leds.translated (0, 14).withHeight (12).expanded (20, 0), Justification::centred);
             drawGrMeter (g, compMeter, p.meterB.load());
             drawGrMeter (g, expMeter, p.meterC.load(), 60.0f);
@@ -411,7 +470,7 @@ namespace AuditionFx
 
         void resized() override
         {
-            auto r = getLocalBounds().reduced (10);
+            auto r = body().reduced (10);
             r.removeFromBottom (18);
             auto bottom = r.removeFromBottom (30);
             auto rest = bottom;
@@ -455,7 +514,7 @@ namespace AuditionFx
             g.drawRect (gr);
 
             const float range = p.range30->get() ? 15.0f : 48.0f;
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             for (double f : { 30.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0 })
             {
                 const float x = xFor (f);
@@ -508,7 +567,7 @@ namespace AuditionFx
             g.strokePath (curve, PathStrokeType (2.0f));
 
             // punti trascinabili
-            g.setFont (FontOptions (11.0f, Font::bold));
+            g.setFont (uiFont (11.0f, Font::bold));
             usedLabels.clear();
             for (int i = 0; i < (int) columns.size(); ++i)
             {
@@ -541,7 +600,7 @@ namespace AuditionFx
             std::swap (timerSnap, lastTimerSnap);
             // grafico + punti (quadrati 7x7) + etichette, che possono salire fino a ~54 px sopra il grafico
             repaint (Rectangle<int> (graph.getX() - 14, graph.getY() - 62, graph.getWidth() + 28, graph.getHeight() + 66)
-                         .getIntersection (getLocalBounds()));
+                         .getIntersection (body()));
         }
 
         void mouseDown (const MouseEvent& e) override
@@ -811,7 +870,7 @@ namespace AuditionFx
 
         void resized() override
         {
-            auto r = getLocalBounds().reduced (10);
+            auto r = body().reduced (10);
             r.removeFromBottom (18);
             graph = r.removeFromTop (230);
             r.removeFromTop (8);
@@ -835,7 +894,7 @@ namespace AuditionFx
             curves.update (prog, (double) p.outGain->get(), graph);
             paintedCurves = paintedCurves.getUnion (curves.drawBounds());
             const double lo = curves.lo, hi = curves.hi;
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
             {
                 const float x = (float) jmap (std::log10 (f), std::log10 (20.0), std::log10 (20000.0), (double) gr.getX(), (double) gr.getRight());
@@ -872,7 +931,7 @@ namespace AuditionFx
                 area = area.getUnion (curves.drawBounds());
             }
             paintedCurves = {};
-            repaint (area.getIntersection (getLocalBounds()));
+            repaint (area.getIntersection (body()));
         }
 
         void refresh() override

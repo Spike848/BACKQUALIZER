@@ -7,10 +7,10 @@ namespace AuditionFx
     class WiderEditor : public EditorBase
     {
     public:
-        explicit WiderEditor (StereoWider& w) : EditorBase (w, 560, 270), p (w)
+        explicit WiderEditor (StereoWider& w) : EditorBase (w, 560, 240), p (w)
         {
-            rows = { &knob (*w.width, "Larghezza:", false), &knob (*w.bassFreq, "Bassi in mono sotto:", false),
-                     &knob (*w.outGain, "Guadagno di output:", false) };
+            rows = { &knob (*w.width, "Larghezza"), &knob (*w.bassFreq, "Bassi in mono sotto"),
+                     &knob (*w.outGain, "Guadagno di output") };
             monoBtn = &toggle (*w.bassMono, "Bassi in mono (consigliato: tiene compatti i bassi)");
             rows[0]->setTooltip ("100% = invariato, 0% = mono, oltre 100% = piu' largo");
             resized();
@@ -18,13 +18,12 @@ namespace AuditionFx
         void refresh() override { rows[1]->setEnabled (p.bassMono->get()); }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
-            r.removeFromBottom (18);
-            placeRow (*rows[0], r.removeFromTop (40));
-            monoBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (150));
-            placeRow (*rows[1], r.removeFromTop (40));
-            placeRow (*rows[2], r.removeFromTop (40));
-            meter = r.removeFromTop (34).withTrimmedLeft (150).reduced (6, 10).toFloat();
+            auto r = body().reduced (14);
+            r.removeFromBottom (22);
+            placeKnobs (rows, r.removeFromTop (112), 140);
+            r.removeFromTop (6);
+            monoBtn->setBounds (r.removeFromTop (28).withSizeKeepingCentre (380, 28));
+            meter = r.removeFromTop (36).reduced (40, 10).toFloat();
         }
         void paintExtra (Graphics& g) override
         {
@@ -40,7 +39,7 @@ namespace AuditionFx
             g.setColour (c < 0.0f ? Palette::danger : Palette::text);
             g.fillRect (Rectangle<float> (x - 2.0f, meter.getY(), 4.0f, meter.getHeight()));
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             g.drawText ("correlazione " + String (c, 2) + (c < 0.0f ? "  (attenzione: fase)" : ""),
                         meter.translated (0, meter.getHeight() + 1).withHeight (12), Justification::centred);
         }
@@ -61,13 +60,13 @@ namespace AuditionFx
     class MultibandEditor : public EditorBase
     {
     public:
-        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 760, 546), p (m)
+        explicit MultibandEditor (MultibandCompressor& m) : EditorBase (m, 760, 460), p (m)
         {
-            xl = &knob (*m.xLow, "Incrocio basse/medie:", false);
-            xh = &knob (*m.xHigh, "Incrocio medie/alte:", false);
-            out = &knob (*m.outGain, "Guadagno di output:", false);
-            kn = &knob (*m.knee, "Ginocchio (knee):", false);
-            la = &knob (*m.lookahead, "Look-ahead:", false);
+            xl = &knob (*m.xLow, "Incrocio basse/medie");
+            xh = &knob (*m.xHigh, "Incrocio medie/alte");
+            out = &knob (*m.outGain, "Guadagno di output");
+            kn = &knob (*m.knee, "Ginocchio (knee)");
+            la = &knob (*m.lookahead, "Look-ahead");
             kn->setTooltip ("0 = compressione netta; valori alti = la compressione entra gradualmente attorno alla soglia (piu' naturale)");
             la->setTooltip ("Il compressore 'vede' i picchi in anticipo e li prende senza farli passare.\nAggiunge lo stesso ritardo all'audio (0 = nessun ritardo).");
             const char* names[] = { "Basse", "Medie", "Alte" };
@@ -84,14 +83,9 @@ namespace AuditionFx
         void resized() override
         {
             sections.clear();
-            auto r = getLocalBounds().reduced (10);
+            auto r = body().reduced (10);
             r.removeFromBottom (18);
-            auto top = r.removeFromTop (196);
-            placeRow (*xl, top.removeFromTop (38));
-            placeRow (*xh, top.removeFromTop (38));
-            placeRow (*kn, top.removeFromTop (38));
-            placeRow (*la, top.removeFromTop (38));
-            placeRow (*out, top.removeFromTop (38));
+            placeKnobs ({ xl, xh, kn, la, out }, r.removeFromTop (108), 140);
             r.removeFromTop (6);
             const int w = r.getWidth() / MultibandCompressor::numBands;
             for (int k = 0; k < MultibandCompressor::numBands; ++k)
@@ -114,7 +108,7 @@ namespace AuditionFx
             for (int k = 0; k < MultibandCompressor::numBands; ++k)
             {
                 g.setColour (Palette::text);
-                g.setFont (FontOptions (14.0f, Font::bold));
+                g.setFont (uiFont (14.0f, Font::bold));
                 g.drawText (col[k].title, col[k].titleArea, Justification::centredLeft);
                 drawGrMeter (g, col[k].meter, v[k], 24.0f);
             }
@@ -143,13 +137,13 @@ namespace AuditionFx
     class DeEsserEditor : public EditorBase
     {
     public:
-        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 600, 440), p (d)
+        explicit DeEsserEditor (DeEsser& d) : EditorBase (d, 620, 370), p (d)
         {
             detectBox = &combo (*d.detect);
             modeBox = &combo (*d.mode);
-            rows = { &knob (*d.freq, "Inizio banda:", false), &knob (*d.freqHi, "Fine banda:", false),
-                     &knob (*d.sens, "Sensibilita':", false), &knob (*d.threshold, "Soglia (classica):", false),
-                     &knob (*d.range, "Riduzione massima:", false) };
+            rows = { &knob (*d.freq, "Inizio banda"), &knob (*d.freqHi, "Fine banda"),
+                     &knob (*d.sens, "Sensibilita'"), &knob (*d.threshold, "Soglia (classica)"),
+                     &knob (*d.range, "Riduzione massima") };
             listenBtn = &toggle (*d.listen, "Ascolta cosa viene tolto (per trovare la banda)");
             detectBox->setTooltip ("Intelligente: interviene quando le \"s\" dominano sul resto della voce,\n"
                                    "qualunque sia il volume (sussurro o urlo): non serve regolare la soglia.\n"
@@ -164,7 +158,7 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
+            auto r = body().reduced (14);
             r.removeFromBottom (18);
             auto m = r.removeFromTop (34);
             detectLabel = m.removeFromLeft (150);
@@ -172,8 +166,9 @@ namespace AuditionFx
             m = r.removeFromTop (34);
             modeLabel = m.removeFromLeft (150);
             modeBox->setBounds (m.reduced (6, 4).withWidth (400));
-            for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
-            listenBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (150));
+            r.removeFromTop (6);
+            placeKnobs (rows, r.removeFromTop (112), 120);
+            listenBtn->setBounds (r.removeFromTop (30).withSizeKeepingCentre (380, 30));
             auto ml = r.removeFromTop (26);
             meterLabel = ml.removeFromLeft (150);
             meter = ml.reduced (6, 8).withHeight (10).toFloat();
@@ -184,7 +179,7 @@ namespace AuditionFx
         void paintExtra (Graphics& g) override
         {
             g.setColour (Palette::text);
-            g.setFont (FontOptions (13.0f));
+            g.setFont (uiFont (13.0f));
             g.drawText ("Rilevamento:", detectLabel, Justification::centredRight);
             g.drawText ("Modo:", modeLabel, Justification::centredRight);
             g.setColour (Palette::textDim);
@@ -221,14 +216,14 @@ namespace AuditionFx
     class NoiseReductionEditor : public EditorBase
     {
     public:
-        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 600, 380), p (n)
+        explicit NoiseReductionEditor (NoiseReduction& n) : EditorBase (n, 600, 420), p (n)
         {
             modeBox = &combo (*n.mode);
             levelBox = &combo (*n.intensity);
             chBox = &combo (*n.channels);
             chBox->setTooltip ("Mono: un solo calcolo per entrambi i lati (meta' CPU), adatto a un microfono");
-            mix = &knob (*n.outGain, "Guadagno di output:", false);
-            gateKnob = &knob (*n.gate, "Silenzio pause:", false);
+            mix = &knob (*n.outGain, "Guadagno di output");
+            gateKnob = &knob (*n.gate, "Silenzio pause");
             gateKnob->setTooltip ("Abbassa ancora il fondo che resta quando non parli (fino a -30 dB).\nPer la voce parlata: con canto o strumenti lascialo a 0.");
             postBtn = &toggle (*n.postFilter, "Pulizia extra (solo DeepFilterNet: meno rumore residuo)");
             modeBox->setTooltip ("DeepFilterNet: qualita' migliore, usa piu' CPU (circa 15% di un core in stereo).\n"
@@ -241,28 +236,28 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
+            auto r = body().reduced (14);
             r.removeFromBottom (18);
             auto row = [&r] (Rectangle<int>& label) { auto x = r.removeFromTop (38); label = x.removeFromLeft (150); return x.reduced (6, 5); };
             modeBox->setBounds (row (modeLabel).withWidth (370));
             levelBox->setBounds (row (levelLabel).withWidth (370));
             chBox->setBounds (row (chLabel).withWidth (370));
-            postBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (150));
-            placeRow (*gateKnob, r.removeFromTop (40));
-            placeRow (*mix, r.removeFromTop (40));
-            meter = r.removeFromTop (30).withTrimmedLeft (150).reduced (6, 8).withHeight (10).toFloat();
-            info = r.removeFromTop (40).withTrimmedLeft (156);
+            postBtn->setBounds (r.removeFromTop (30).withTrimmedLeft (156));
+            r.removeFromTop (6);
+            placeKnobs ({ gateKnob, mix }, r.removeFromTop (112), 140);
+            meter = r.removeFromTop (30).reduced (60, 8).withHeight (12).toFloat();
+            info = r.removeFromTop (40).reduced (60, 0);
         }
         void paintExtra (Graphics& g) override
         {
             g.setColour (Palette::text);
-            g.setFont (FontOptions (13.0f));
+            g.setFont (uiFont (13.0f));
             g.drawText ("Motore:", modeLabel, Justification::centredRight);
             g.drawText ("Intensita':", levelLabel, Justification::centredRight);
             g.drawText ("Canali:", chLabel, Justification::centredRight);
             drawGrMeter (g, meter, p.meterA.load(), 40.0f);
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             g.drawFittedText (p.statusText(), info, Justification::topLeft, 3);
         }
         void repaintChanged() override
@@ -286,32 +281,32 @@ namespace AuditionFx
     class VoiceDeepenerEditor : public EditorBase
     {
     public:
-        explicit VoiceDeepenerEditor (VoiceDeepener& v) : EditorBase (v, 560, 270), p (v)
+        explicit VoiceDeepenerEditor (VoiceDeepener& v) : EditorBase (v, 520, 250), p (v)
         {
-            amt = &knob (*v.amount, "Intensita':", false);
+            amt = &knob (*v.amount, "Intensita'");
             amt->setTooltip ("0% = invariato. 50% = mezzo semitono sotto, bassi piu' pieni, voce piu' costante; 100% = un semitono sotto.");
             modeBox = &combo (*v.mode);
             modeBox->setTooltip ("Normale: naturale. Incisiva: circa il doppio dei bassi e del livellamento.");
-            gain = &knob (*v.outGain, "Guadagno di output:", false);
+            gain = &knob (*v.outGain, "Guadagno di output");
             resized();
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
+            auto r = body().reduced (14);
             r.removeFromBottom (18);
-            placeRow (*amt, r.removeFromTop (40));
-            auto x = r.removeFromTop (38); modeLabel = x.removeFromLeft (150); modeBox->setBounds (x.reduced (6, 5).withWidth (370));
-            placeRow (*gain, r.removeFromTop (40));
-            r.removeFromTop (12);
-            info = r.removeFromTop (36).withTrimmedLeft (156);
+            auto x = r.removeFromTop (38); modeLabel = x.removeFromLeft (150); modeBox->setBounds (x.reduced (6, 5).withWidth (300));
+            r.removeFromTop (6);
+            placeKnobs ({ amt, gain }, r.removeFromTop (112), 150);
+            r.removeFromTop (6);
+            info = r.removeFromTop (36);
         }
         void paintExtra (Graphics& g) override
         {
             g.setColour (Palette::text);
-            g.setFont (FontOptions (13.0f));
+            g.setFont (uiFont (13.0f));
             g.drawText ("Modalita':", modeLabel, Justification::centredRight);
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             const double st = -p.amount->get() * 0.01;
             g.drawFittedText ("Intonazione " + String (st, 2) + " semitoni, voce " + (p.meterA.load() >= 0 ? "+" : "") + String (p.meterA.load(), 1)
                               + " dB. Latenza " + String (p.getLatencySamples() * 1000.0 / jmax (1.0, p.getSampleRate()), 1) + " ms.", info, Justification::topLeft, 2);
@@ -336,13 +331,13 @@ namespace AuditionFx
     class DynamicBandEditor : public EditorBase
     {
     public:
-        explicit DynamicBandEditor (DynamicBand& d) : EditorBase (d, 600, 506), p (d)
+        explicit DynamicBandEditor (DynamicBand& d) : EditorBase (d, 600, 330), p (d)
         {
-            rows = { &knob (*d.lowF, "Inizio banda:", false), &knob (*d.highF, "Fine banda:", false),
-                     &knob (*d.threshold, "Soglia:", false), &knob (*d.range, "Range:", false),
-                     &knob (*d.ratio, "Rapporto:", false), &knob (*d.knee, "Ginocchio (knee):", false),
-                     &knob (*d.attack, "Attacco:", false), &knob (*d.release, "Rilascio:", false),
-                     &knob (*d.lookahead, "Look-ahead:", false), &knob (*d.outGain, "Guadagno di output:", false) };
+            rows = { &knob (*d.lowF, "Inizio banda"), &knob (*d.highF, "Fine banda"),
+                     &knob (*d.threshold, "Soglia"), &knob (*d.range, "Range"),
+                     &knob (*d.ratio, "Rapporto"), &knob (*d.knee, "Ginocchio (knee)"),
+                     &knob (*d.attack, "Attacco"), &knob (*d.release, "Rilascio"),
+                     &knob (*d.lookahead, "Look-ahead"), &knob (*d.outGain, "Guadagno di output") };
             rows[0]->setTooltip ("Banda compressa: passa-alto Linkwitz-Riley 24 dB/ottava a questa frequenza.");
             rows[1]->setTooltip ("Banda compressa: passa-basso Linkwitz-Riley 24 dB/ottava a questa frequenza.");
             rows[3]->setTooltip ("Riduzione massima della banda.");
@@ -351,16 +346,18 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
+            auto r = body().reduced (14);
             r.removeFromBottom (18);
-            for (auto* s : rows) placeRow (*s, r.removeFromTop (40));
+            placeKnobs ({ rows.begin(), rows.begin() + 5 }, r.removeFromTop (112), 112);
             r.removeFromTop (8);
-            info = r.removeFromTop (36).withTrimmedLeft (156);
+            placeKnobs ({ rows.begin() + 5, rows.end() }, r.removeFromTop (112), 112);
+            r.removeFromTop (8);
+            info = r.removeFromTop (36);
         }
         void paintExtra (Graphics& g) override
         {
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             g.drawFittedText ("Riduzione " + String (p.meterA.load(), 1) + " dB. Latenza " + String (p.getLatencySamples() * 1000.0 / jmax (1.0, p.getSampleRate()), 2)
                               + " ms. A riposo il segnale passa intatto: la fase cambia solo mentre comprime.", info, Justification::topLeft, 2);
         }
@@ -383,7 +380,7 @@ namespace AuditionFx
     class PitchCorrectorEditor : public EditorBase, public TooltipClient
     {
     public:
-        explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 640, 610), p (a)
+        explicit PitchCorrectorEditor (PitchCorrector& a) : EditorBase (a, 640, 540), p (a)
         {
             keyBox = &combo (*a.key);
             scaleBox = &combo (*a.scale);
@@ -392,10 +389,10 @@ namespace AuditionFx
             rangeBox->setTooltip ("Nota piu' grave della voce. Piu' e' alta, piu' bassa e' la latenza (Grave ~11 ms, Media ~9 ms, Acuta ~6 ms a 48 kHz).");
             stabBox = &combo (*a.stabilizer);
             stabBox->setTooltip ("Una nota nuova viene presa solo se la voce ci resta per un po': niente salti quando la voce oscilla tra due note.");
-            rows = { &knob (*a.speed, "Retune speed:", false), &knob (*a.sustain, "Sustain:", false), &knob (*a.amount, "Amount:", false),
-                     &knob (*a.tolerance, "Tolleranza (flex):", false), &knob (*a.refA, "Riferimento La:", false),
-                     &knob (*a.dblMix, "Doubler - Mix:", false), &knob (*a.dblWidth, "Doubler - Ampiezza:", false),
-                     &knob (*a.outGain, "Guadagno di output:", false) };
+            rows = { &knob (*a.speed, "Retune speed"), &knob (*a.sustain, "Sustain"), &knob (*a.amount, "Amount"),
+                     &knob (*a.tolerance, "Tolleranza (flex)"), &knob (*a.refA, "Riferimento La"),
+                     &knob (*a.dblMix, "Doubler Mix"), &knob (*a.dblWidth, "Doubler ampiezza"),
+                     &knob (*a.outGain, "Guadagno di output") };
             rows[5]->setTooltip ("Aggiunge due copie della voce corretta, leggermente sfasate e stonate come due riprese cantate (0% = spento).");
             rows[6]->setTooltip ("Quanto le due copie del doubler sono aperte a sinistra e a destra (solo tracce stereo).");
             rows[0]->setTooltip ("Quanto in fretta la voce va sulla nota (costante di tempo). 0 = istantaneo (effetto robotico), 10-50 ms = naturale ma intonato, oltre = leggero.\n"
@@ -410,7 +407,7 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
+            auto r = body().reduced (14);
             r.removeFromBottom (18);
             auto comboRow = [&] (ComboBox* c, Rectangle<int>& lab)
             {
@@ -422,7 +419,10 @@ namespace AuditionFx
                 notesArea = x.reduced (6, 4).withWidth (12 * 34);
             }
             comboRow (stabBox, stabLab); comboRow (rangeBox, rangeLab);
-            for (auto* s : rows) placeRow (*s, r.removeFromTop (36));
+            r.removeFromTop (6);
+            placeKnobs ({ rows.begin(), rows.begin() + 4 }, r.removeFromTop (108), 130);
+            r.removeFromTop (4);
+            placeKnobs ({ rows.begin() + 4, rows.end() }, r.removeFromTop (108), 130);
             r.removeFromTop (6);
             noteArea = r.removeFromTop (30).withTrimmedLeft (156);
             meter = r.removeFromTop (16).withTrimmedLeft (156).withWidth (370).reduced (6, 2).toFloat();
@@ -431,7 +431,7 @@ namespace AuditionFx
         void paintExtra (Graphics& g) override
         {
             g.setColour (Palette::text);
-            g.setFont (FontOptions (13.0f));
+            g.setFont (uiFont (13.0f));
             g.drawText ("Tonalita':", keyLab, Justification::centredRight);
             g.drawText ("Scala:", scaleLab, Justification::centredRight);
             g.drawText ("Note stabilizer:", stabLab, Justification::centredRight);
@@ -443,23 +443,23 @@ namespace AuditionFx
             {
                 const auto cell = noteCell (k).toFloat();
                 const bool on = ((act >> k) & 1) != 0;
-                g.setColour (on ? Palette::text : Colour (0xff050304)); g.fillRect (cell);
-                g.setColour (Palette::outline.brighter (0.4f)); g.drawRect (cell, 1.0f);
-                g.setColour (on ? Palette::panel : Palette::textDim);
-                g.setFont (FontOptions (12.0f, Font::bold));
+                g.setColour (on ? Palette::accent : Colour (0xff0a0a0a)); g.fillRoundedRectangle (cell.reduced (1.0f), 3.0f);
+                g.setColour (on ? Palette::accentLight : Colour (0xff4a4a4a)); g.drawRoundedRectangle (cell.reduced (1.0f), 3.0f, 1.0f);
+                g.setColour (on ? Colours::black : Palette::textDim);
+                g.setFont (uiFont (12.0f, Font::bold));
                 g.drawText (PitchCorrector::noteClass (k), cell.toNearestInt(), Justification::centred);
-                if (k == heard) { g.setColour (on ? Palette::panel : Palette::text); g.fillRect (cell.reduced (5.0f, 0.0f).removeFromBottom (3.0f).translated (0.0f, -2.0f)); }
+                if (k == heard) { g.setColour (on ? Colours::black : Palette::text); g.fillRect (cell.reduced (5.0f, 0.0f).removeFromBottom (3.0f).translated (0.0f, -2.0f)); }
             }
             g.setColour (Palette::text);
-            g.setFont (FontOptions (13.0f));
+            g.setFont (uiFont (13.0f));
             g.drawText ("Voce:", rangeLab, Justification::centredRight);
 
             g.setColour (Palette::text);
-            g.setFont (FontOptions (13.0f));
+            g.setFont (uiFont (13.0f));
             g.drawText ("Nota:", noteArea.withX (14).withWidth (136), Justification::centredRight);
             g.drawText ("Correzione:", meter.toNearestInt().withX (14).withWidth (136).withSizeKeepingCentre (136, 18), Justification::centredRight);
             const float note = p.meterA.load(), target = p.meterC.load(), cents = p.meterB.load();
-            g.setFont (FontOptions (20.0f, Font::bold));
+            g.setFont (uiFont (20.0f, Font::bold));
             String s = "--";
             if (note >= 0.0f)
             {
@@ -469,15 +469,15 @@ namespace AuditionFx
             }
             g.drawText (s, noteArea, Justification::centredLeft);
             // correzione applicata: -100 ... +100 cent
-            g.setColour (Colour (0xff050304)); g.fillRect (meter);
-            g.setColour (Palette::outline); g.drawRect (meter, 1.0f);
-            g.setColour (Palette::outline.brighter (0.5f)); g.drawVerticalLine ((int) meter.getCentreX(), meter.getY(), meter.getBottom());
+            g.setColour (Colours::black); g.fillRect (meter);
+            g.setColour (Colour (0xff3a3a3a)); g.drawRect (meter, 1.0f);
+            g.setColour (Palette::textDim); g.drawVerticalLine ((int) meter.getCentreX(), meter.getY(), meter.getBottom());
             const float c = jlimit (-100.0f, 100.0f, cents);
             const float x0 = meter.getCentreX(), x1 = meter.getCentreX() + c / 100.0f * meter.getWidth() * 0.5f;
-            g.setColour (Palette::text);
+            g.setColour (Palette::accent);
             g.fillRect (Rectangle<float> (jmin (x0, x1), meter.getY() + 2.0f, jmax (2.0f, std::abs (x1 - x0)), meter.getHeight() - 4.0f));
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             g.drawText ("Correzione " + String (roundToInt (cents)) + " cent. Latenza " + String (p.getLatencySamples() * 1000.0 / jmax (1.0, p.getSampleRate()), 1) + " ms.",
                         info, Justification::centredLeft);
         }
@@ -553,13 +553,14 @@ namespace AuditionFx
     class VoiceRestoreEditor : public EditorBase, public TooltipClient
     {
     public:
-        explicit VoiceRestoreEditor (VoiceRestore& v) : EditorBase (v, 640, 560), p (v)
+        explicit VoiceRestoreEditor (VoiceRestore& v) : EditorBase (v, 660, 560), p (v)
         {
             algoBox = &combo (*v.algo);
             algoBox->setTooltip (tipAlgo);
-            rows = { &knob (*v.mix, "Mix:", false), &knob (*v.mixLow, "Mix bassi:", false), &knob (*v.mixMid, "Mix medi:", false),
-                     &knob (*v.mixHigh, "Mix alti:", false), &knob (*v.xLow, "Incrocio bassi/medi:", false), &knob (*v.xHigh, "Incrocio medi/alti:", false),
-                     &knob (*v.inGain, "Guadagno di input:", false), &knob (*v.outGain, "Guadagno di output:", false) };
+            rows = { &knob (*v.mix, "Mix"), &knob (*v.mixLow, "Mix bassi"), &knob (*v.mixMid, "Mix medi"),
+                     &knob (*v.mixHigh, "Mix alti"), &knob (*v.xLow, "Incrocio bassi/medi"), &knob (*v.xHigh, "Incrocio medi/alti"),
+                     &knob (*v.inGain, "In"), &knob (*v.outGain, "Out") };
+            rows[0]->getProperties().set ("bq.big", true);
             rows[0]->setTooltip ("Quanto restauro: 0% = voce originale, 100% = tutta restaurata. Se senti artefatti, abbassalo un po'.");
             rows[1]->setTooltip ("Quanto restauro nei bassi (sotto l'incrocio bassi/medi), in proporzione al Mix: qui finiscono i bassi ricostruiti.");
             rows[2]->setTooltip ("Quanto restauro nei medi (tra i due incroci), in proporzione al Mix.");
@@ -572,39 +573,49 @@ namespace AuditionFx
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (14);
+            auto r = body().reduced (14);
             r.removeFromBottom (18);
-            auto x = r.removeFromTop (38); algoLab = x.removeFromLeft (150); algoBox->setBounds (x.reduced (6, 5).withWidth (400));
-            for (auto* s : rows) placeRow (*s, r.removeFromTop (32));
-            r.removeFromTop (6);
-            info = r.removeFromTop (36).withTrimmedLeft (6);
+            graph = r.removeFromTop (230);
             r.removeFromTop (4);
-            graph = r.reduced (6, 0);
+            info = r.removeFromTop (34);
+            // come nei restauratori da studio: algoritmo a sinistra, Mix grande al centro, guadagni a destra
+            auto row1 = r.removeFromTop (130);
+            auto left = row1.removeFromLeft (190).withSizeKeepingCentre (180, 56);
+            algoLab = left.removeFromTop (22);
+            algoBox->setBounds (left.withHeight (28));
+            auto right = row1.removeFromRight (190);
+            placeKnobs ({ rows[6], rows[7] }, right.withSizeKeepingCentre (right.getWidth(), 100), 90);
+            placeKnob (*rows[0], row1.withSizeKeepingCentre (130, 130));
+            r.removeFromTop (6);
+            placeKnobs ({ rows[1], rows[2], rows[3], rows[4], rows[5] }, r.removeFromTop (100), 120);
         }
         void paintExtra (Graphics& g) override
         {
             g.setColour (Palette::text);
-            g.setFont (FontOptions (13.0f));
-            g.drawText ("Algoritmo:", algoLab, Justification::centredRight);
+            g.setFont (uiFont (13.0f));
+            g.drawText ("Algoritmo attivo", algoLab, Justification::centred);
             g.setColour (Palette::textDim);
-            g.setFont (FontOptions (12.0f));
+            g.setFont (uiFont (12.0f));
             g.drawFittedText (p.statusText(), info, Justification::topLeft, 2);
             // spettro: originale pieno, restaurato come linea
             auto gr = graph.toFloat();
-            g.setColour (Colour (0xff050304));
-            g.fillRect (gr);
-            g.setColour (Palette::outline);
-            g.drawRect (gr);
+            PluginLook::panelBox (g, gr);
             const float top = -20.0f, bottom = -100.0f;
+            for (float db = -30.0f; db > bottom; db -= 15.0f)
+            {
+                g.setColour (Palette::grid);
+                g.drawHorizontalLine ((int) (gr.getY() + gr.getHeight() * (top - db) / (top - bottom)), gr.getX() + 1, gr.getRight() - 1);
+            }
             auto xOf = [&] (float hz) { return gr.getX() + gr.getWidth() * (float) (std::log2 (hz / 40.0f) / std::log2 (22000.0f / 40.0f)); };
             auto yOf = [&] (float db) { return gr.getY() + gr.getHeight() * jlimit (0.0f, 1.0f, (top - db) / (top - bottom)); };
-            g.setFont (FontOptions (10.0f));
-            for (float hz : { 100.0f, 300.0f, 1000.0f, 3000.0f, 10000.0f })
+            g.setFont (uiFont (10.0f));
+            g.setFont (uiFont (12.0f, Font::bold));
+            for (float hz : { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 15000.0f })
             {
-                g.setColour (Palette::outline.withAlpha (0.6f));
-                g.drawVerticalLine ((int) xOf (hz), gr.getY(), gr.getBottom());
+                g.setColour (Palette::grid);
+                g.drawVerticalLine ((int) xOf (hz), gr.getY() + 1, gr.getBottom() - 1);
                 g.setColour (Palette::textDim);
-                g.drawText (hz >= 1000 ? String ((int) (hz / 1000)) + "k" : String ((int) hz), Rectangle<float> (xOf (hz) + 2, gr.getBottom() - 13, 30, 12), Justification::left);
+                g.drawText (hz >= 1000 ? String ((int) (hz / 1000)) + " k" : String ((int) hz), Rectangle<float> (xOf (hz) - 20, gr.getY() + 4, 40, 14), Justification::centred);
             }
             Path in, out;
             in.startNewSubPath (gr.getX(), gr.getBottom());
@@ -617,12 +628,16 @@ namespace AuditionFx
             }
             in.lineTo (xOf (VoiceRestore::bandHz[VoiceRestore::numBands - 1]), gr.getBottom());
             in.closeSubPath();
-            g.setColour (Palette::textDim.withAlpha (0.35f));
+            g.setGradientFill (ColourGradient (Colour (0x55ffffff), 0, gr.getY(), Colour (0x14ffffff), 0, gr.getBottom(), false));
             g.fillPath (in);
-            g.setColour (Palette::text);
-            g.strokePath (out, PathStrokeType (1.5f));
+            {
+                Graphics::ScopedSaveState s (g);
+                g.reduceClipRegion (gr.reduced (1.0f).toNearestInt());
+                PluginLook::glowCurve (g, out, 2.2f);
+            }
             g.setColour (Palette::textDim);
-            g.drawText ("pieno = originale, linea = restaurata", gr.reduced (6, 4), Justification::topRight);
+            g.setFont (uiFont (11.0f));
+            g.drawText ("grigio = originale, arancio = restaurata", gr.reduced (8, 4), Justification::bottomRight);
         }
         void repaintChanged() override { repaint (graph); repaint (info); }
         String getTooltip() override
