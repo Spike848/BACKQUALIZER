@@ -607,14 +607,29 @@ public:
             auto root = juce::XmlDocument::parse (juce::File (juce::SystemStats::getEnvironmentVariable ("BQ_SESSION", "")));
             if (root != nullptr)
                 for (auto* t : root->getChildWithTagNameIterator ("TRACK"))
+                {
+                    // BQ_TRACK: solo la traccia con questo nome (lo stesso effetto puo' stare in piu' tracce)
+                    const auto onlyTrack = juce::SystemStats::getEnvironmentVariable ("BQ_TRACK", "");
+                    if (onlyTrack.isNotEmpty() && t->getStringAttribute ("name") != onlyTrack) continue;
                     for (auto* sl : t->getChildWithTagNameIterator ("SLOT"))
                         if (auto* d = sl->getChildByName ("PLUGIN"); d != nullptr && d->getStringAttribute ("name") == spec.substring (9) && p == nullptr)
                         {
-                            juce::PluginDescription desc;
-                            juce::String err;
-                            if (desc.loadFromXml (*d)) p = fm.createPluginInstance (desc, sr, bs, err);
+                            const auto fileId = d->getStringAttribute ("file");
+                            if (fileId.startsWith ("audition:"))
+                            {
+                                // effetto integrato: si crea direttamente, lo stato e' quello salvato nella sessione
+                                for (auto& inf : AuditionFx::infos())
+                                    if (juce::String (inf.guid) == fileId.substring (9)) p = AuditionFx::create (AuditionFx::describe (inf));
+                            }
+                            else
+                            {
+                                juce::PluginDescription desc;
+                                juce::String err;
+                                if (desc.loadFromXml (*d)) p = fm.createPluginInstance (desc, sr, bs, err);
+                            }
                             sessionState.fromBase64Encoding (sl->getStringAttribute ("state"));
                         }
+                }
             if (p != nullptr && sessionState.getSize() > 0) p->setStateInformation (sessionState.getData(), (int) sessionState.getSize());
         }
         else if (spec.startsWith ("interno:"))

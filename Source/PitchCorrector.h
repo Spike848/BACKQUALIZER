@@ -116,7 +116,7 @@ namespace AuditionFx
 
             latency.update();
             centre = latency.get();
-            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f; spliceWait = spliceTries = 0;
+            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f; spliceWait = spliceTries = 0; voiceRef = inRef = 0.0;
             r = rTarget = 1.0; rStep = 0.0;
             period = 0.0; voiced = false; unvoicedTime = 1.0;
             corr = over = 0.0; curTarget = -1; heldTime = 0.0;
@@ -285,6 +285,7 @@ namespace AuditionFx
         double hist[2] {}; int histN = 0; int jumpCount = 0; double rawPrev = 0.0;
         float gainNow = 1.0f;
         float inLevel = 0.0f;   // potenza media dell'ingresso (~10 ms)
+        double voiceRef = 0.0, inRef = 0.0;   // massimi recenti (decadono in ~4 s): soglie relative al livello della voce
         bool drift = false;     // senza voce: la testina rientra al centro scorrendo, senza sfumature
         std::vector<float> dbl; int64 dw = 0; double lfo[2] {}, lfoInc[2] {}; float dTone[2] {};
 
@@ -339,7 +340,8 @@ namespace AuditionFx
                 // senza voce (consonanti, silenzio): si torna al centro con una sfumatura, nessun periodo da rispettare
                 // nel silenzio vero una sfumatura breve; su consonanti e voce sporca nessuna giunta (due punti qualsiasi
                 // sfumati tra loro gracchiano): la testina torna al centro scorrendo appena piu' veloce o piu' lenta
-                if (inLevel < 1.0e-5) { dbg ("senzavoce", dA, c); startFade (dA, c, 0.005 * sampleRate); return; }
+                // silenzio vero: 50 dB sotto il livello recente (mai oltre -50 dBFS), non un calo dentro la frase
+                if (inLevel < jlimit (1.0e-10, 1.0e-5, inRef * 1.0e-5)) { dbg ("senzavoce", dA, c); startFade (dA, c, 0.005 * sampleRate); return; }
                 drift = true;
                 return;
             }
@@ -446,8 +448,14 @@ namespace AuditionFx
                 yinBuf[(size_t) k] = v;
                 energy += (double) v * v;
             }
-            // sotto -55 dBFS (dopo il filtro) non si cerca la voce
-            if (energy / N < 3.2e-6) { noVoice (dt); return; }
+            // soglia di presenza relativa al livello recente della voce (45 dB sotto il suo massimo degli ultimi secondi),
+            // mai oltre -55 dBFS e mai sotto -85: con un microfono a livello basso (prima di compressori che alzano
+            // tutto) la voce veniva persa a meta' frase e la correzione si accendeva e spegneva di continuo
+            const double eNow = energy / N;
+            const double fall = std::exp (-dt / 4.0);
+            voiceRef = jmax (eNow, voiceRef * fall);
+            inRef = jmax ((double) inLevel, inRef * fall);
+            if (eNow < jlimit (3.2e-9, 3.2e-6, voiceRef * 3.2e-5)) { noVoice (dt); return; }
 
             const float* x = yinBuf.data();
             double run = 0.0;
