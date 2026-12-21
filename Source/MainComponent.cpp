@@ -3820,13 +3820,20 @@ void SpectrumView::paint (Graphics& g)
     g.reduceClipRegion (plot.expanded (2.0f).toNearestInt());
     auto curvePath = [&] (const std::vector<float>& v, int smoothN)
     {
-        Path p;
+        // punti (eventualmente mediati) uniti da curve di Bezier (Catmull-Rom): linea morbida, senza spigoli
+        std::vector<Point<float>> pts ((size_t) numPoints);
         for (int i = 0; i < numPoints; ++i)
         {
             float s = 0.0f; int c = 0;
             for (int k = -smoothN; k <= smoothN; ++k) { const int j = jlimit (0, numPoints - 1, i + k); s += v[(size_t) j]; ++c; }
-            const Point<float> pt (xAt ((float) i), yAt (s / (float) c));
-            if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+            pts[(size_t) i] = { xAt ((float) i), yAt (s / (float) c) };
+        }
+        Path p;
+        p.startNewSubPath (pts[0]);
+        for (int i = 0; i < numPoints - 1; ++i)
+        {
+            const auto p0 = pts[(size_t) jmax (0, i - 1)], p1 = pts[(size_t) i], p2 = pts[(size_t) i + 1], p3 = pts[(size_t) jmin (numPoints - 1, i + 2)];
+            p.cubicTo (p1 + (p2 - p0) / 6.0f, p2 - (p3 - p1) / 6.0f, p2);
         }
         return p;
     };
@@ -3867,8 +3874,8 @@ void SpectrumView::paint (Graphics& g)
         glowStroke (p, Palette::fireOrange, Palette::violet, 2.0f);
         return;
     }
-    const auto fast = curvePath (spec, mode == 2 ? 4 : 0);
-    const auto avg  = curvePath (slow, 3);
+    const auto fast = curvePath (spec, mode == 2 ? 3 : 1);
+    const auto avg  = curvePath (slow, 4);
     if (mode == 1)
     {
         fillUnder (fast, Palette::violet.withAlpha (0.55f), Palette::violet.withAlpha (0.04f));

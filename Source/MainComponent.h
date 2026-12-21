@@ -1095,18 +1095,44 @@ public:
 
         window.multiplyWithWindowingTable (fftData.data(), (size_t) fftSize);
         fft.performFrequencyOnlyForwardTransform (fftData.data(), true);
+        // potenza per bin (con inclinazione +3 dB/ottava: voce e musica appaiono "piatte" come negli analizzatori da studio)
         const float norm = 4.0f / (float) fftSize;
+        const int half = fftSize / 2;
+        for (int k = 1; k < half; ++k)
+        {
+            const float hz = (float) k * (float) sampleRate / (float) fftSize;
+            const float m = fftData[(size_t) k] * norm;
+            power[(size_t) k] = m * m * std::pow (10.0f, 0.3f * std::log2 (hz / 1000.0f));   // +3 dB per ottava
+        }
+        power[0] = power[1];
+        // media su una banda in frazioni d'ottava; sotto i due bin si interpola tra i bin vicini (niente gradini nei bassi)
+        auto bandDb = [&] (float hz, float octaves)
+        {
+            const float binHz = (float) sampleRate / (float) fftSize;
+            const float lo = hz * std::pow (2.0f, -octaves * 0.5f) / binHz, hi = hz * std::pow (2.0f, octaves * 0.5f) / binHz;
+            float p = 0.0f;
+            if (hi - lo < 2.0f)
+            {
+                const float x = juce::jlimit (1.0f, (float) half - 2.0f, hz / binHz);
+                const int k = (int) x; const float t = x - (float) k;
+                p = power[(size_t) k] * (1.0f - t) + power[(size_t) k + 1] * t;
+            }
+            else
+            {
+                const int k0 = juce::jlimit (1, half - 1, (int) std::ceil (lo)), k1 = juce::jlimit (k0, half - 1, (int) std::floor (hi));
+                for (int k = k0; k <= k1; ++k) p += power[(size_t) k];
+                p /= (float) (k1 - k0 + 1);
+            }
+            return juce::jmax (-110.0f, 10.0f * std::log10 (p + 1.0e-14f));
+        };
         for (int i = 0; i < numPoints; ++i)
         {
-            const float f0 = freqAt ((float) i - 0.5f), f1 = freqAt ((float) i + 0.5f);
-            int b0 = (int) (f0 / sampleRate * fftSize), b1 = (int) (f1 / sampleRate * fftSize);
-            b0 = juce::jlimit (1, fftSize / 2 - 1, b0); b1 = juce::jlimit (b0, fftSize / 2 - 1, b1);
-            float m = 0.0f;
-            for (int b = b0; b <= b1; ++b) m = juce::jmax (m, fftData[(size_t) b]);
-            // inclinazione +3 dB/ottava: la voce e la musica appaiono "piatte" come negli analizzatori da studio
-            const float db = juce::Decibels::gainToDecibels (m * norm, -120.0f) + 3.0f * std::log2 (freqAt ((float) i) / 1000.0f);
-            spec[(size_t) i] = juce::jmax (db, spec[(size_t) i] - 1.4f);            // sale subito, scende morbido
-            slow[(size_t) i] += 0.05f * (db - slow[(size_t) i]);                    // media lenta (curva arancio)
+            const float hz = freqAt ((float) i);
+            const float fastT = bandDb (hz, 1.0f / 6.0f), slowT = bandDb (hz, 1.0f);
+            auto& s = spec[(size_t) i];
+            s += (fastT - s) * (fastT > s ? 0.55f : 0.16f);      // sale svelto, scende morbido
+            auto& w = slow[(size_t) i];
+            w += (slowT - w) * (w < -105.0f ? 1.0f : 0.07f);       // media lenta (curva arancio)
         }
         repaint();
     }
@@ -1134,6 +1160,7 @@ private:
     std::array<float, fftSize * 2> fftData {};
     std::array<float, 1024> wave {};
     std::vector<float> spec, slow;
+    std::array<float, fftSize / 2> power {};
     double sampleRate = 48000.0;
     juce::Rectangle<float> sourceRect;
     juce::Point<float> hover { -1.0f, -1.0f };
