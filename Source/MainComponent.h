@@ -76,8 +76,19 @@ private:
             auto c = t < 0.5f ? Palette::fireYellow.interpolatedWith (Palette::fireOrange, t * 2.0f)
                               : Palette::fireOrange.interpolatedWith (Palette::fireRed, (t - 0.5f) * 2.0f);
             auto seg = juce::Rectangle<float> (r.getX(), r.getBottom() - (float) (i + 1) * (segH + gap) + gap, r.getWidth(), segH);
-            g.setColour (i < lit ? c : c.withAlpha (0.10f));
-            g.fillRect (seg);
+            if (i < lit)
+            {
+                // segmento acceso: colore pieno con nucleo piu' chiaro (effetto LED)
+                g.setColour (c);
+                g.fillRoundedRectangle (seg, 1.0f);
+                g.setColour (c.brighter (0.6f).withAlpha (i == lit - 1 ? 0.9f : 0.35f));
+                g.fillRect (seg.reduced (seg.getWidth() * 0.25f, 1.0f));
+            }
+            else
+            {
+                g.setColour (c.withAlpha (0.09f));
+                g.fillRoundedRectangle (seg, 1.0f);
+            }
         }
     }
 
@@ -924,6 +935,110 @@ private:
 };
 
 //==============================================================================
+
+//==============================================================================
+/** Strato sopra tutta l'app (non prende i clic): scintille e onde d'urto quando si clicca o si trascina,
+    animazione d'apertura (dissolvenza dal nero e lama di luce). Lavora a 60 fps solo mentre c'e' qualcosa da animare. */
+class SparkOverlay : public juce::Component, private juce::Timer
+{
+public:
+    SparkOverlay() { setInterceptsMouseClicks (false, false); setAlwaysOnTop (true); }
+
+    void startIntro() { introT = 0.0f; introOn = true; wake(); }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (! isShowing()) return;
+        const auto p = e.getEventRelativeTo (this).position;
+        const bool big = dynamic_cast<juce::Button*> (e.eventComponent) != nullptr || dynamic_cast<juce::Slider*> (e.eventComponent) != nullptr
+                         || dynamic_cast<juce::ComboBox*> (e.eventComponent) != nullptr;
+        burst (p, big ? 16 : 6, big ? 150.0f : 90.0f);
+        rings.push_back ({ p, 0.0f, big ? 0.45f : 0.3f, big ? 34.0f : 20.0f });
+        wake();
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (! isShowing() || dynamic_cast<juce::Slider*> (e.eventComponent) == nullptr) return;
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        if (now - lastDrag < 35.0) return;
+        lastDrag = now;
+        burst (e.getEventRelativeTo (this).position, 3, 70.0f);
+        wake();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        for (auto& r : rings)
+        {
+            const float u = r.t / r.life, rad = 4.0f + r.maxR * (1.0f - (1.0f - u) * (1.0f - u));
+            g.setColour (Palette::fireYellow.withAlpha (0.7f * (1.0f - u)));
+            g.drawEllipse (juce::Rectangle<float> (rad * 2.0f, rad * 2.0f).withCentre (r.p), 2.0f * (1.0f - u) + 0.6f);
+        }
+        for (auto& s : sparks)
+        {
+            const float u = s.t / s.life, a = 1.0f - u;
+            const auto tail = s.p - s.v * 0.035f;
+            g.setColour (Palette::fireOrange.withAlpha (0.55f * a));
+            g.drawLine ({ tail, s.p }, 2.2f * a + 0.4f);
+            g.setColour (Palette::fireYellow.withAlpha (0.25f * a));
+            g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (s.p));
+            g.setColour (juce::Colour (0xfffff2c8).withAlpha (a));
+            g.fillEllipse (juce::Rectangle<float> (2.4f, 2.4f).withCentre (s.p));
+        }
+        if (introOn)
+        {
+            const auto b = getLocalBounds().toFloat();
+            // dissolvenza dal nero nei primi 0,5 s
+            if (introT < 0.5f) { g.setColour (juce::Colours::black.withAlpha (1.0f - introT / 0.5f)); g.fillRect (b); }
+            // lama di luce diagonale che attraversa tutto
+            const float u = juce::jlimit (0.0f, 1.0f, (introT - 0.15f) / 1.0f);
+            if (u > 0.0f && u < 1.0f)
+            {
+                const float x = -b.getWidth() * 0.3f + u * b.getWidth() * 1.6f, w = b.getWidth() * 0.18f;
+                juce::ColourGradient lg (juce::Colours::transparentWhite, x - w, 0.0f, juce::Colours::transparentWhite, x + w, 0.0f, false);
+                lg.addColour (0.5, juce::Colour (0xffffd9a0).withAlpha (0.16f * std::sin (u * juce::MathConstants<float>::pi)));
+                g.setGradientFill (lg);
+                juce::Path p;
+                p.addQuadrilateral (x - w, 0.0f, x + w, 0.0f, x + w - b.getHeight() * 0.35f, b.getHeight(), x - w - b.getHeight() * 0.35f, b.getHeight());
+                g.fillPath (p);
+            }
+        }
+    }
+
+private:
+    struct Spark { juce::Point<float> p, v; float t, life; };
+    struct Ring { juce::Point<float> p; float t, life, maxR; };
+    std::vector<Spark> sparks;
+    std::vector<Ring> rings;
+    juce::Random rng;
+    double lastT = 0.0, lastDrag = 0.0;
+    float introT = 0.0f;
+    bool introOn = false;
+
+    void burst (juce::Point<float> p, int n, float speed)
+    {
+        for (int i = 0; i < n && sparks.size() < 300; ++i)
+        {
+            const float a = rng.nextFloat() * juce::MathConstants<float>::twoPi, sp = speed * (0.4f + 0.8f * rng.nextFloat());
+            sparks.push_back ({ p, { std::cos (a) * sp, std::sin (a) * sp - 40.0f }, 0.0f, 0.35f + 0.35f * rng.nextFloat() });
+        }
+    }
+    void wake() { if (! isTimerRunning()) { lastT = juce::Time::getMillisecondCounterHiRes(); startTimerHz (60); } }
+    void timerCallback() override
+    {
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        const float dt = (float) juce::jmin (0.05, (now - lastT) * 0.001);
+        lastT = now;
+        for (auto& s : sparks) { s.t += dt; s.p += s.v * dt; s.v.y += 260.0f * dt; s.v *= 0.97f; }
+        for (auto& r : rings) r.t += dt;
+        sparks.erase (std::remove_if (sparks.begin(), sparks.end(), [] (const Spark& s) { return s.t >= s.life; }), sparks.end());
+        rings.erase (std::remove_if (rings.begin(), rings.end(), [] (const Ring& r) { return r.t >= r.life; }), rings.end());
+        if (introOn) { introT += dt; if (introT > 1.3f) introOn = false; }
+        repaint();
+        if (sparks.empty() && rings.empty() && ! introOn) stopTimer();
+    }
+};
+
 class MainComponent : public juce::Component,
                       public juce::FileDragAndDropTarget,
                       private juce::ChangeListener,
@@ -942,6 +1057,7 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    SparkOverlay sparkLayer;   // scintille ai clic e animazione d'apertura (sopra tutto, non prende i clic)
 
     // usati dalle TrackRow
     AudioEngine& getEngine()  { return engine; }

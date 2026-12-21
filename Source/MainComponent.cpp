@@ -411,15 +411,37 @@ void TrackRow::paint (Graphics& g)
 {
     auto r = getLocalBounds().toFloat().reduced (2.0f, 1.0f);
     const bool hover = isMouseOver (true);
-    g.setColour (track.isMaster ? Palette::panelLight : Palette::panel);
-    g.fillRect (r);
     const bool selected = owner.isSelected (&track);
-    g.setColour (selected ? Palette::text : (hover ? Palette::textDim : (track.isMaster ? Palette::outline.brighter (0.5f) : Palette::outline)));
-    g.drawRect (r, selected ? 2.0f : 1.0f);
-
-    // striscia sottile col colore della traccia (bianca per il master)
-    g.setColour (track.isMaster ? Palette::text : track.colour);
-    g.fillRect (r.removeFromTop (3.0f));
+    const auto tc = track.isMaster ? Palette::fireYellow : track.colour;
+    // pannello lucido con angoli arrotondati
+    const auto base = track.isMaster ? Palette::panelLight : Palette::panel;
+    g.setGradientFill (ColourGradient (base.brighter (0.12f), r.getX(), r.getY(), base.darker (0.25f), r.getX(), r.getBottom(), false));
+    g.fillRoundedRectangle (r, 8.0f);
+    // luce del colore della traccia che scende dall'alto
+    g.setGradientFill (ColourGradient (tc.withAlpha (hover || selected ? 0.22f : 0.13f), r.getX(), r.getY(), tc.withAlpha (0.0f), r.getX(), r.getY() + 90.0f, false));
+    g.fillRoundedRectangle (r, 8.0f);
+    // bordo: selezionato = fuoco luminoso, al passaggio piu' chiaro
+    if (selected)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            g.setColour (Palette::fireYellow.withAlpha (0.55f - 0.17f * (float) i));
+            g.drawRoundedRectangle (r.reduced (0.5f + (float) i), 8.0f - (float) i, i == 0 ? 1.6f : 1.0f);
+        }
+    }
+    else
+    {
+        g.setColour (hover ? tc.withAlpha (0.7f) : (track.isMaster ? Palette::outline.brighter (0.6f) : Palette::outline.brighter (0.2f)));
+        g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f);
+    }
+    // striscia del colore della traccia con riflesso
+    {
+        auto strip = r.removeFromTop (4.0f).reduced (6.0f, 0.0f).translated (0.0f, 1.0f);
+        g.setGradientFill (ColourGradient (tc.brighter (0.5f), strip.getX(), 0.0f, tc, strip.getRight(), 0.0f, false));
+        g.fillRoundedRectangle (strip, 2.0f);
+        g.setColour (tc.withAlpha (0.35f));
+        g.fillRoundedRectangle (strip.expanded (2.0f, 1.5f), 3.0f);
+    }
 
     // etichette piccole delle colonne
     g.setFont (FontOptions (11.0f));
@@ -819,6 +841,9 @@ MainComponent::MainComponent()
     changeListenerCallback (&deviceManager);
     setSize (1280, 720);
     startTimerHz (60);   // meter fluidi: 60 aggiornamenti al secondo (si ridisegna solo cio' che cambia)
+    addAndMakeVisible (sparkLayer);
+    addMouseListener (&sparkLayer, true);
+    if (! previewMode) sparkLayer.startIntro();
     showWatcher = std::make_unique<ShowWatcher> (this, [this] { if (isShowing()) startTimerHz (60); });
 
     if (knownPlugins.getNumTypes() == 0 && ! previewMode)
@@ -830,6 +855,7 @@ MainComponent::MainComponent()
 
 MainComponent::~MainComponent()
 {
+    removeMouseListener (&sparkLayer);
     stopTimer();
     pendingLoader.stopTimer();
     pluginWindows.clear();
@@ -874,6 +900,16 @@ bool MainComponent::saveSessionOnExit()
 void MainComponent::paint (Graphics& g)
 {
     g.fillAll (Palette::background);
+    {
+        // fondo caldo: bagliore arancio dall'alto e rosso in basso a sinistra, appena accennati
+        const auto b = getLocalBounds().toFloat();
+        g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.09f), b.getCentreX(), (float) toolbarHeight,
+                                           Palette::fireOrange.withAlpha (0.0f), b.getCentreX(), b.getHeight() * 0.9f, true));
+        g.fillRect (b);
+        g.setGradientFill (ColourGradient (Palette::fireRed.withAlpha (0.06f), 0.0f, b.getBottom(),
+                                           Palette::fireRed.withAlpha (0.0f), b.getWidth() * 0.45f, b.getBottom(), true));
+        g.fillRect (b);
+    }
 
     // filigrana del logo nell'area tracce (gia' ridimensionata in resized: qui solo una copia)
     // pixel fisici reali (zoom, DPI del monitor): se cambiano si rifa' l'immagine alla nuova risoluzione
@@ -887,10 +923,19 @@ void MainComponent::paint (Graphics& g)
     }
 
     auto top = getLocalBounds().removeFromTop (toolbarHeight);
-    g.setColour (Palette::background);
+    g.setGradientFill (ColourGradient (Colour (0xff1a161d), 0.0f, 0.0f, Colour (0xff0c0b0e), 0.0f, (float) top.getBottom(), false));
     g.fillRect (top);
-    g.setColour (Palette::outline);
-    g.fillRect (top.withTop (top.getBottom() - 1));
+    {
+        // linea di fuoco sotto la barra, con alone
+        auto line = top.toFloat().withTop ((float) top.getBottom() - 2.0f);
+        ColourGradient fg (Palette::fireRed.withAlpha (0.0f), line.getX(), 0.0f, Palette::fireRed.withAlpha (0.0f), line.getRight(), 0.0f, false);
+        fg.addColour (0.2, Palette::fireRed); fg.addColour (0.5, Palette::fireYellow); fg.addColour (0.8, Palette::fireOrange);
+        g.setGradientFill (fg);
+        g.fillRect (line);
+        g.setOpacity (0.25f);
+        g.fillRect (line.translated (0.0f, 2.0f).withHeight (3.0f));
+        g.setOpacity (1.0f);
+    }
 
     if (logo.isValid())
         g.drawImage (logo, Rectangle<float> (6.0f, 4.0f, 30.0f, 30.0f), RectanglePlacement::centred);
@@ -912,15 +957,21 @@ void MainComponent::paint (Graphics& g)
     if (! noDeviceArea.isEmpty())
     {
         auto b = noDeviceArea.toFloat();
+        g.setColour (Palette::fireYellow.withAlpha (0.10f));
+        g.fillRoundedRectangle (b, 6.0f);
         g.setColour (Palette::fireYellow);
-        g.drawRect (b, 1.0f);
+        g.drawRoundedRectangle (b.reduced (0.5f), 6.0f, 1.2f);
         g.setFont (FontOptions (13.0f, Font::bold));
         g.drawText ("! Nessuna scheda audio attiva: l'audio e' fermo.", b.withTrimmedLeft (10.0f).withTrimmedRight (150.0f), Justification::centredLeft, true);
     }
-    g.setColour (Palette::panel);
+    g.setGradientFill (ColourGradient (Colour (0xff141117), 0.0f, (float) statusBarArea.getY(), Colour (0xff09080a), 0.0f, (float) statusBarArea.getBottom(), false));
     g.fillRect (statusBarArea);
-    g.setColour (Palette::outline);
-    g.drawHorizontalLine (statusBarArea.getY(), 0.0f, (float) getWidth());
+    {
+        ColourGradient fg (Palette::fireOrange.withAlpha (0.0f), 0.0f, 0.0f, Palette::fireOrange.withAlpha (0.0f), (float) getWidth(), 0.0f, false);
+        fg.addColour (0.5, Palette::fireOrange.withAlpha (0.6f));
+        g.setGradientFill (fg);
+        g.fillRect (Rectangle<float> (0.0f, (float) statusBarArea.getY(), (float) getWidth(), 1.0f));
+    }
 
     if (engine.getTracks().empty())
     {
@@ -1019,6 +1070,8 @@ void MainComponent::resized()
     }
     addRowButton.setBounds (x + 3, 2, addW - 6, contentH - 4);
     trackList.setSize (x + addW + 4, contentH);
+    sparkLayer.setBounds (getLocalBounds());
+    sparkLayer.toFront (false);
 }
 
 //==============================================================================

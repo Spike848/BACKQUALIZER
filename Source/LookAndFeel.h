@@ -7,10 +7,10 @@ namespace Palette
 {
     // contrasti pensati per la leggibilita' (testo secondario >= 7:1 sul fondo)
     // stile "terminale": nero, testo bianco, bordi sottili grigi, angoli vivi
-    const juce::Colour background   { 0xff000000 };
-    const juce::Colour panel        { 0xff050505 };
-    const juce::Colour panelLight   { 0xff141414 };
-    const juce::Colour outline      { 0xff303030 };
+    const juce::Colour background   { 0xff09080a };
+    const juce::Colour panel        { 0xff121014 };
+    const juce::Colour panelLight   { 0xff1d1a20 };
+    const juce::Colour outline      { 0xff2e2a31 };
     const juce::Colour text         { 0xffffffff };
     const juce::Colour textDim      { 0xffa0a0a0 };
     const juce::Colour focus        { 0xffffd34d };   // anello di focus da tastiera
@@ -150,7 +150,7 @@ public:
               Palette::background, Palette::panel, Palette::panelLight, Palette::outline,
               Palette::text, Palette::accent, juce::Colours::white, Palette::accent, Palette::text))
     {
-        setDefaultSansSerifTypefaceName ("Consolas");   // monospazio, come un terminale
+        setDefaultSansSerifTypefaceName ("Segoe UI");   // stesso carattere degli effetti
         setColour (juce::TextButton::buttonColourId, Palette::panelLight);
         setColour (juce::TextButton::buttonOnColourId, Palette::accent);
         setColour (juce::TextButton::textColourOffId, Palette::text);
@@ -166,8 +166,8 @@ public:
         setColour (juce::Slider::textBoxTextColourId, Palette::text);
         setColour (juce::Label::textColourId, Palette::text);
         setColour (juce::PopupMenu::backgroundColourId, Palette::panel);
-        setColour (juce::PopupMenu::highlightedBackgroundColourId, Palette::text);
-        setColour (juce::PopupMenu::highlightedTextColourId, Palette::background);
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, Palette::fireOrange);
+        setColour (juce::PopupMenu::highlightedTextColourId, juce::Colours::black);
         setColour (juce::PopupMenu::textColourId, Palette::text);
         setColour (juce::ScrollBar::thumbColourId, Palette::outline.brighter (0.5f));
         setColour (juce::ResizableWindow::backgroundColourId, Palette::background);
@@ -218,10 +218,10 @@ public:
     void drawTooltip (juce::Graphics& g, const juce::String& text, int width, int height) override
     {
         auto r = juce::Rectangle<float> ((float) width, (float) height);
-        g.setColour (Palette::panelLight);
-        g.fillRect (r);
-        g.setColour (Palette::fireOrange.withAlpha (0.7f));
-        g.drawRect (r.reduced (0.5f), 1.0f);
+        g.setGradientFill (juce::ColourGradient (Palette::panelLight.brighter (0.1f), 0.0f, 0.0f, Palette::panel, 0.0f, r.getBottom(), false));
+        g.fillRoundedRectangle (r, 6.0f);
+        g.setColour (Palette::fireOrange.withAlpha (0.85f));
+        g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.2f);
         layoutTooltipText (text, Palette::text).draw (g, r.reduced (10.0f, 7.0f));
     }
 
@@ -234,7 +234,7 @@ public:
     static void drawFocusRing (juce::Graphics& g, juce::Rectangle<float> r, float /*radius*/)
     {
         g.setColour (Palette::focus.withAlpha (0.85f));
-        g.drawRect (r.reduced (1.0f), 2.0f);
+        g.drawRoundedRectangle (r.reduced (1.0f), 6.0f, 2.0f);
     }
 
     void drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bool highlighted, bool) override
@@ -243,11 +243,11 @@ public:
         const float box = juce::jmin (18.0f, h - 6.0f);
         auto tick = juce::Rectangle<float> (4.0f, (h - box) * 0.5f, box, box);
         const bool on = b.getToggleState();
-        g.setColour (on ? b.findColour (juce::ToggleButton::tickColourId) : juce::Colour (0xff0d0a0b));
-        g.fillRect (tick);
+        if (on) { g.setGradientFill (Palette::fireGradient (tick, true)); g.fillRoundedRectangle (tick, 4.0f); }
+        else    { g.setColour (juce::Colour (0xff0d0a0b)); g.fillRoundedRectangle (tick, 4.0f); }
         g.setColour (on ? b.findColour (juce::ToggleButton::tickColourId).brighter (0.2f)
                         : (highlighted ? Palette::textDim : Palette::outline.brighter (0.4f)));
-        g.drawRect (tick, 1.5f);
+        g.drawRoundedRectangle (tick, 4.0f, 1.5f);
         if (on)
         {
             juce::Path p;
@@ -271,70 +271,108 @@ public:
         auto thumb = vertical ? juce::Rectangle<float> ((float) x, (float) (y + thumbStart), (float) width, (float) thumbSize)
                               : juce::Rectangle<float> ((float) (x + thumbStart), (float) y, (float) thumbSize, (float) height);
         thumb = thumb.reduced (vertical ? 3.0f : 1.0f, vertical ? 1.0f : 3.0f);
-        g.setColour (Palette::outline.brighter (over || down ? 0.9f : 0.5f));
-        g.fillRect (thumb);
+        g.setColour (over || down ? Palette::fireOrange.withAlpha (0.8f) : Palette::outline.brighter (0.6f));
+        g.fillRoundedRectangle (thumb, juce::jmin (thumb.getWidth(), thumb.getHeight()) * 0.5f);
+    }
+
+    /** Riempimento "lucido": sfumatura verticale, riflesso in alto, bordo sottile. */
+    static void glossyFill (juce::Graphics& g, juce::Rectangle<float> r, float radius, juce::Colour c, bool hover, bool down)
+    {
+        auto top = c.brighter (down ? 0.05f : (hover ? 0.32f : 0.18f)), bot = c.darker (down ? 0.05f : 0.35f);
+        g.setGradientFill (juce::ColourGradient (top, r.getX(), r.getY(), bot, r.getX(), r.getBottom(), false));
+        g.fillRoundedRectangle (r, radius);
+        // riflesso: mezza luna chiara nella meta' alta
+        g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (down ? 0.03f : 0.10f), r.getX(), r.getY(),
+                                                 juce::Colours::white.withAlpha (0.0f), r.getX(), r.getCentreY(), false));
+        g.fillRoundedRectangle (r.withHeight (r.getHeight() * 0.55f), radius);
+    }
+    /** Alone interno (il componente non puo' disegnare fuori dai suoi bordi): luce che parte dal bordo. */
+    static void innerGlow (juce::Graphics& g, juce::Rectangle<float> r, float radius, juce::Colour c, float strength)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            g.setColour (c.withAlpha (strength * (0.55f - 0.17f * (float) i)));
+            g.drawRoundedRectangle (r.reduced (0.5f + (float) i), juce::jmax (1.0f, radius - (float) i), 1.0f);
+        }
     }
 
     void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& bg,
                                bool highlighted, bool down) override
     {
-        // stile piatto e moderno: angoli arrotondati, stato chiaro al passaggio del mouse
+        // stile "dopamina": angoli arrotondati, superfici lucide, aloni arancio al passaggio e colori accesi quando e' attivo
         const auto style = Ui::styleOf (b);
-        auto r = b.getLocalBounds().toFloat().reduced (0.5f);
-        float radius = juce::jmin (7.0f, r.getHeight() * 0.3f);
+        auto r = b.getLocalBounds().toFloat().reduced (1.0f);
+        float radius = juce::jmin (7.0f, r.getHeight() * 0.32f);
         const bool on = b.getToggleState();
-        auto c = bg;
-        if (! b.isEnabled())  c = c.withMultipliedAlpha (0.5f);
-        else if (down)        c = c.brighter (0.28f);
-        else if (highlighted) c = c.brighter (0.14f);
+        const bool en = b.isEnabled();
+        const auto onCol = b.findColour (juce::TextButton::buttonOnColourId);
 
         if (style == "primary")
         {
-            // azione principale: invertita (bianco su nero), come una selezione nel terminale
-            g.setColour (down ? Palette::textDim : (highlighted ? juce::Colour (0xffe0e0e0) : Palette::text));
-            g.fillRect (r);
+            // azione principale: fuoco (giallo -> arancio -> rosso) con riflesso e bordo luminoso
+            juce::ColourGradient fg (Palette::fireYellow.brighter (highlighted ? 0.25f : 0.0f), r.getX(), r.getY(),
+                                     Palette::fireRed.brighter (highlighted ? 0.2f : 0.0f), r.getRight(), r.getBottom(), false);
+            fg.addColour (0.5, Palette::fireOrange.brighter (highlighted ? 0.25f : 0.0f));
+            g.setGradientFill (fg);
+            g.fillRoundedRectangle (r, radius);
+            g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (down ? 0.05f : 0.35f), r.getX(), r.getY(),
+                                                     juce::Colours::white.withAlpha (0.0f), r.getX(), r.getCentreY(), false));
+            g.fillRoundedRectangle (r.withHeight (r.getHeight() * 0.5f), radius);
+            g.setColour (juce::Colour (0xffffe2a8).withAlpha (highlighted ? 0.95f : 0.6f));
+            g.drawRoundedRectangle (r.reduced (0.5f), radius, 1.0f);
+            if (down) { g.setColour (juce::Colours::black.withAlpha (0.15f)); g.fillRoundedRectangle (r, radius); }
         }
         else if (style == "ghost")
         {
-            if (on)                        { g.setColour (c); g.fillRect (r); }
-            else if (highlighted || down)  { g.setColour (Palette::panelLight.brighter (down ? 0.3f : 0.1f)); g.fillRect (r); }
-        }
-        else if (style == "pill")
-        {
-            radius = r.getHeight() * 0.5f;
-            g.setColour (on ? c : Palette::panelLight.brighter (highlighted ? 0.12f : 0.0f));
-            g.fillRect (r);
-            if (! on)
+            if (on)
             {
-                g.setColour (highlighted ? Palette::text : Palette::outline.brighter (0.3f));
-                g.drawRect (r, 1.0f);
+                glossyFill (g, r, radius, bg, highlighted, down);
+            }
+            else if (highlighted || down)
+            {
+                glossyFill (g, r, radius, Palette::panelLight.brighter (0.15f), true, down);
+                innerGlow (g, r, radius, Palette::fireOrange, down ? 0.9f : 0.6f);
             }
         }
-        else if (style == "dashed")
+        else if (style == "pill" || style == "chip" || style.isEmpty() || style == "dashed")
         {
-            juce::Path outline;
-            outline.addRectangle (r.reduced (1.0f));
-            juce::Path dashed;
-            const float dashes[] = { 6.0f, 5.0f };
-            juce::PathStrokeType (1.2f).createDashedStroke (dashed, outline, dashes, 2);
-            if (highlighted || down) { g.setColour (Palette::panel.brighter (down ? 0.2f : 0.08f)); g.fillRect (r.reduced (1.0f)); }
-            g.setColour (highlighted ? Palette::text : Palette::outline.brighter (0.5f));
-            g.fillPath (dashed);
-        }
-        else if (style == "chip")
-        {
-            radius = juce::jmin (6.0f, r.getHeight() * 0.3f);
-            g.setColour (c);
-            g.fillRect (r);
-            g.setColour (highlighted ? Palette::text : Palette::outline.brighter (0.3f));
-            g.drawRect (r, 1.0f);
-        }
-        else
-        {
-            g.setColour (c);
-            g.fillRect (r);
-            g.setColour (highlighted ? Palette::text : Palette::outline.brighter (0.35f));
-            g.drawRect (r, 1.0f);
+            if (style == "dashed")
+            {
+                juce::Path outline;
+                outline.addRoundedRectangle (r.reduced (1.0f), 8.0f);
+                juce::Path dashed;
+                const float dashes[] = { 6.0f, 5.0f };
+                juce::PathStrokeType (1.2f).createDashedStroke (dashed, outline, dashes, 2);
+                if (highlighted || down)
+                {
+                    g.setGradientFill (juce::ColourGradient (Palette::fireOrange.withAlpha (down ? 0.18f : 0.10f), r.getCentreX(), r.getCentreY(),
+                                                             Palette::fireOrange.withAlpha (0.0f), r.getRight(), r.getBottom(), true));
+                    g.fillRoundedRectangle (r.reduced (1.0f), 8.0f);
+                }
+                g.setColour (highlighted ? Palette::fireOrange : Palette::outline.brighter (0.6f));
+                g.fillPath (dashed);
+            }
+            else
+            {
+                auto base = on ? onCol : (style == "chip" ? bg.interpolatedWith (Palette::panelLight, 0.6f) : Palette::panelLight);
+                if (! en) base = base.withMultipliedAlpha (0.5f);
+                glossyFill (g, r, radius, base, highlighted && en, down);
+                if (on)
+                {
+                    // acceso: colore pieno con alone interno chiaro, si vede da lontano
+                    g.setGradientFill (juce::ColourGradient (onCol.brighter (0.6f).withAlpha (0.55f), r.getCentreX(), r.getCentreY(),
+                                                             onCol.withAlpha (0.0f), r.getX(), r.getY(), true));
+                    g.fillRoundedRectangle (r, radius);
+                    g.setColour (onCol.brighter (0.7f).withAlpha (0.9f));
+                    g.drawRoundedRectangle (r.reduced (0.5f), radius, 1.0f);
+                }
+                else
+                {
+                    g.setColour (highlighted && en ? Palette::fireOrange.withAlpha (0.9f) : Palette::outline.brighter (0.35f));
+                    g.drawRoundedRectangle (r.reduced (0.5f), radius, 1.0f);
+                    if (highlighted && en) innerGlow (g, r, radius, Palette::fireOrange, 0.45f);
+                }
+            }
         }
         if (b.hasKeyboardFocus (false))
             drawFocusRing (g, r, radius);
@@ -359,8 +397,12 @@ public:
                     g.setColour (dot.brighter (0.4f));
                     g.drawRect (juce::Rectangle<float> (14.0f, 14.0f).withCentre (c), 1.0f);
                 }
+                g.setColour (dot.withAlpha (0.28f));
+                g.fillEllipse (juce::Rectangle<float> (12.0f, 12.0f).withCentre (c));
                 g.setColour (dot);
-                g.fillRect (juce::Rectangle<float> (6.0f, 6.0f).withCentre (c));
+                g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (c));
+                g.setColour (juce::Colours::white.withAlpha (0.6f));
+                g.fillEllipse (juce::Rectangle<float> (2.5f, 2.5f).withCentre (c.translated (-1.0f, -1.0f)));
                 area.removeFromLeft (14.0f);
             }
             g.setFont (juce::FontOptions (juce::jmin (13.0f, (float) b.getHeight() * 0.62f)));
@@ -402,28 +444,45 @@ public:
     {
         if (style == juce::Slider::LinearVertical)
         {
-            // fader verticale: stessa grafica di quello orizzontale, ruotata
+            // fader: scanalatura incassata, colonna di fuoco luminosa fino al cursore, cursore metallico con riga arancio
             auto bounds = juce::Rectangle<float> ((float) x, (float) y, (float) width, (float) height);
-            auto track = bounds.withSizeKeepingCentre (4.0f, bounds.getHeight());
-            g.setColour (Palette::panelLight);
-            g.fillRect (track);
-            g.setColour (Palette::outline);
-            g.drawRect (track, 1.0f);
-            g.setColour (Palette::textDim);
-            g.fillRect (track.withTop (sliderPos));
+            auto track = bounds.withSizeKeepingCentre (6.0f, bounds.getHeight());
+            g.setColour (juce::Colour (0xff050406));
+            g.fillRoundedRectangle (track, 3.0f);
+            g.setColour (Palette::outline.brighter (0.2f));
+            g.drawRoundedRectangle (track, 3.0f, 1.0f);
+            const bool hot = s.isMouseOverOrDragging();
+            auto fill = track.withTop (sliderPos).reduced (1.0f, 0.0f);
+            if (fill.getHeight() > 0.5f)
+            {
+                g.setGradientFill (Palette::fireGradient (track, true));
+                g.fillRoundedRectangle (fill, 2.0f);
+                // alone attorno alla colonna
+                g.setColour (Palette::fireOrange.withAlpha (hot ? 0.30f : 0.16f));
+                g.fillRoundedRectangle (fill.expanded (3.0f, 0.0f), 4.0f);
+            }
             if (s.getMinimum() < 0.0 && s.getMaximum() > 0.0)   // marker 0 dB solo se lo 0 e' nel range
             {
                 const auto zeroY = (float) s.getPositionOfValue (0.0);
-                g.setColour (Palette::textDim.withAlpha (0.6f));
-                g.drawHorizontalLine ((int) zeroY, track.getX() - 6.0f, track.getRight() + 6.0f);
+                g.setColour (Palette::fireYellow.withAlpha (0.55f));
+                g.drawHorizontalLine ((int) zeroY, track.getX() - 7.0f, track.getRight() + 7.0f);
             }
-            auto thumb = juce::Rectangle<float> (22.0f, 8.0f).withCentre ({ track.getCentreX(), sliderPos });
-            g.setColour (Palette::text);
-            g.fillRect (thumb);
+            auto thumb = juce::Rectangle<float> (26.0f, 12.0f).withCentre ({ track.getCentreX(), sliderPos });
+            if (hot)
+            {
+                g.setColour (Palette::fireOrange.withAlpha (0.25f));
+                g.fillRoundedRectangle (thumb.expanded (4.0f, 3.0f), 6.0f);
+            }
+            g.setGradientFill (juce::ColourGradient (juce::Colour (0xfff4f0ec), thumb.getX(), thumb.getY(), juce::Colour (0xff8d8790), thumb.getX(), thumb.getBottom(), false));
+            g.fillRoundedRectangle (thumb, 3.0f);
+            g.setColour (juce::Colours::black.withAlpha (0.5f));
+            g.drawRoundedRectangle (thumb, 3.0f, 1.0f);
+            g.setColour (hot ? Palette::fireYellow : Palette::fireOrange);
+            g.fillRect (thumb.withSizeKeepingCentre (thumb.getWidth() - 6.0f, 2.0f));
             if (s.hasKeyboardFocus (false))
             {
                 g.setColour (Palette::focus);
-                g.drawRect (thumb.expanded (3.0f), 2.0f);
+                g.drawRoundedRectangle (thumb.expanded (3.0f), 4.0f, 2.0f);
             }
             return;
         }
@@ -465,35 +524,44 @@ public:
     void drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height, float pos,
                            float startAngle, float endAngle, juce::Slider& slider) override
     {
-        auto bounds = juce::Rectangle<int> (x, y, width, height).toFloat().reduced (4.0f);
+        // manopola come negli effetti: corpo scuro con riflesso, arco di fuoco luminoso, punto indicatore
+        auto bounds = juce::Rectangle<int> (x, y, width, height).toFloat().reduced (3.0f);
         auto radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) / 2.0f;
         auto centre = bounds.getCentre();
         auto angle = startAngle + pos * (endAngle - startAngle);
         auto midAngle = (startAngle + endAngle) * 0.5f;
+        const bool hot = slider.isMouseOverOrDragging();
         const float lw = 3.5f;
         auto arcR = radius - lw * 0.5f;
 
         juce::Path bg;
         bg.addCentredArc (centre.x, centre.y, arcR, arcR, 0.0f, startAngle, endAngle, true);
-        g.setColour (Palette::panelLight.brighter (0.15f));
-        g.strokePath (bg, juce::PathStrokeType (lw, juce::PathStrokeType::curved, juce::PathStrokeType::butt));
+        g.setColour (juce::Colour (0xff060507));
+        g.strokePath (bg, juce::PathStrokeType (lw, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
         juce::Path val;
         val.addCentredArc (centre.x, centre.y, arcR, arcR, 0.0f, juce::jmin (midAngle, angle), juce::jmax (midAngle, angle), true);
-        g.setColour (Palette::text);
-        g.strokePath (val, juce::PathStrokeType (lw, juce::PathStrokeType::curved, juce::PathStrokeType::butt));
+        g.setColour (Palette::fireOrange.withAlpha (hot ? 0.45f : 0.25f));
+        g.strokePath (val, juce::PathStrokeType (lw + 4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setGradientFill (juce::ColourGradient (Palette::fireYellow, centre.x, centre.y - radius, Palette::fireRed, centre.x, centre.y + radius, false));
+        g.strokePath (val, juce::PathStrokeType (lw, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
         auto knobR = radius - lw - 3.0f;
-        g.setColour (Palette::panelLight);
-        g.fillEllipse (juce::Rectangle<float> (knobR * 2.0f, knobR * 2.0f).withCentre (centre));
+        auto kb = juce::Rectangle<float> (knobR * 2.0f, knobR * 2.0f).withCentre (centre);
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff3a353d), kb.getX(), kb.getY(), juce::Colour (0xff141216), kb.getRight(), kb.getBottom(), false));
+        g.fillEllipse (kb);
+        g.setColour (juce::Colours::white.withAlpha (0.10f));
+        g.drawEllipse (kb.reduced (0.5f), 1.0f);
 
-        juce::Point<float> tip (centre.x + knobR * 0.85f * std::sin (angle), centre.y - knobR * 0.85f * std::cos (angle));
-        g.setColour (Palette::text);
-        g.drawLine ({ centre, tip }, 2.0f);
+        juce::Point<float> tip (centre.x + knobR * 0.62f * std::sin (angle), centre.y - knobR * 0.62f * std::cos (angle));
+        g.setColour (Palette::fireYellow.withAlpha (0.35f));
+        g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (tip));
+        g.setColour (hot ? juce::Colours::white : Palette::fireYellow);
+        g.fillEllipse (juce::Rectangle<float> (3.6f, 3.6f).withCentre (tip));
         if (slider.hasKeyboardFocus (false))
         {
             g.setColour (Palette::focus);
-            g.drawEllipse (juce::Rectangle<float> (radius * 2.0f + 4.0f, radius * 2.0f + 4.0f).withCentre (centre), 2.0f);
+            g.drawEllipse (juce::Rectangle<float> (radius * 2.0f + 2.0f, radius * 2.0f + 2.0f).withCentre (centre), 2.0f);
         }
     }
 
@@ -507,18 +575,25 @@ public:
     void drawComboBox (juce::Graphics& g, int width, int height, bool, int, int, int, int, juce::ComboBox& box) override
     {
         auto r = juce::Rectangle<int> (0, 0, width, height).toFloat().reduced (0.5f);
-        g.setColour (box.findColour (juce::ComboBox::backgroundColourId));
-        g.fillRect (r);
-        g.setColour (box.isMouseOver (true) ? Palette::text : Palette::outline.brighter (0.35f));
-        g.drawRect (r, 1.0f);
+        const bool hot = box.isMouseOver (true) && box.isEnabled();
+        const float rad = juce::jmin (6.0f, r.getHeight() * 0.3f);
+        g.setGradientFill (juce::ColourGradient (Palette::panelLight.brighter (hot ? 0.18f : 0.08f), r.getX(), r.getY(),
+                                                 juce::Colour (0xff0b0a0c), r.getX(), r.getBottom(), false));
+        g.fillRoundedRectangle (r, rad);
+        g.setColour (hot ? Palette::fireOrange.withAlpha (0.9f) : Palette::outline.brighter (0.4f));
+        g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
+        if (hot) innerGlow (g, r, rad, Palette::fireOrange, 0.4f);
         if (box.hasKeyboardFocus (true))
             drawFocusRing (g, r, 6.0f);
 
+        // freccia a V arancio
         juce::Path arrow;
         auto ax = (float) width - 14.0f, ay = (float) height * 0.5f;
-        arrow.addTriangle (ax - 4.0f, ay - 2.0f, ax + 4.0f, ay - 2.0f, ax, ay + 3.0f);
-        g.setColour (box.findColour (juce::ComboBox::arrowColourId));
-        g.fillPath (arrow);
+        arrow.startNewSubPath (ax - 4.0f, ay - 2.0f);
+        arrow.lineTo (ax, ay + 2.5f);
+        arrow.lineTo (ax + 4.0f, ay - 2.0f);
+        g.setColour (hot ? Palette::fireYellow : Palette::fireOrange);
+        g.strokePath (arrow, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
     void drawProgressBar (juce::Graphics& g, juce::ProgressBar&, int width, int height, double progress, const juce::String& text) override
