@@ -32,6 +32,10 @@ namespace AuditionFx
             width     = addFloat ("width", "Larghezza", 0.0f, 100.0f, 60.0f, "%", 0);
             mix       = addFloat ("mix", "Dry/Wet", 0.0f, 100.0f, 50.0f, "%", 0);
             outGain   = addFloat ("output", "Uscita", -24.0f, 12.0f, 0.0f, "dB", 1);
+            tuneVoice = addFloat ("tune", "Intona la voce", 0.0f, 100.0f, 0.0f, "%", 0);
+            // autotune interno per la voce secca (stessa tonalita' del vocoder, correzione a scatto)
+            for (auto& inf : infos()) if (inf.kind == Kind::pitchCorrector) tuner = std::make_unique<PitchCorrector> (inf);
+            latency.watch (tuneVoice);
             for (auto& c : chordNotes) c.store (-1);
             for (auto& l : bandLevels) l.store (0.0f);
             for (auto& f : bandHz) f.store (0.0f);
@@ -85,10 +89,49 @@ namespace AuditionFx
         std::array<std::atomic<float>, maxBands> bandHz;       // frequenza centrale (analisi) di ogni banda
         std::atomic<int> activeBands { 28 };
 
-        void prepareToPlay (double sr, int) override
+        // ------------------------------------------------------------------ preset
+        int getNumPrograms() override { return 2; }
+        int getCurrentProgram() override { return program; }
+        const String getProgramName (int i) override { return i == 1 ? "Headlights" : "Predefinito"; }
+        void setCurrentProgram (int i) override
+        {
+            program = jlimit (0, 1, i);
+            auto setF = [] (AudioParameterFloat* p, float v) { p->beginChangeGesture(); p->setValueNotifyingHost (p->convertTo0to1 (v)); p->endChangeGesture(); };
+            auto setC = [] (AudioParameterChoice* p, int v) { p->beginChangeGesture(); p->setValueNotifyingHost (p->convertTo0to1 ((float) v)); p->endChangeGesture(); };
+            // la tonalita' non si tocca: si sceglie dal menu
+            if (program == 1)
+            {
+                // Headlights: voce intonata a scatto + coro di armonie sotto la melodia, supersaw largo, mescolato alla voce
+                setC (scale, 0); setC (harmony, 6); setC (wave, 1);
+                setF (octave, 0.0f); setF (retune, 0.0f); setF (detune, 28.0f); setF (voices, 5.0f); setF (bands, 32.0f);
+                setF (formant, 0.0f); setF (attack, 2.0f); setF (release, 45.0f); setF (sibilance, 60.0f); setF (noise, 20.0f);
+                setF (width, 80.0f); setF (mix, 55.0f); setF (outGain, 0.0f); setF (tuneVoice, 100.0f);
+            }
+            else
+            {
+                setC (scale, 0); setC (harmony, 4); setC (wave, 1);
+                setF (octave, 0.0f); setF (retune, 15.0f); setF (detune, 30.0f); setF (voices, 3.0f); setF (bands, 28.0f);
+                setF (formant, 0.0f); setF (attack, 3.0f); setF (release, 60.0f); setF (sibilance, 50.0f); setF (noise, 25.0f);
+                setF (width, 60.0f); setF (mix, 50.0f); setF (outGain, 0.0f); setF (tuneVoice, 0.0f);
+            }
+        }
+
+        void prepareToPlay (double sr, int bs) override
         {
             sampleRate = sr;
-            setLatencySamples (0);
+            tunerLat = 0;
+            if (tuner != nullptr)
+            {
+                tuner->setPlayConfigDetails (2, 2, sr, jmax (bs, 32));
+                tuner->prepareToPlay (sr, jmax (bs, 32));
+                tuner->speed->setValueNotifyingHost (tuner->speed->convertTo0to1 (0.0f));   // a scatto
+                tunerLat = tuner->getLatencySamples();
+            }
+            tbuf.setSize (2, jmax (bs, 4096));
+            int rs = 1; while (rs < tunerLat + 8) rs <<= 1;
+            for (int c = 0; c < 2; ++c) { wRing[(size_t) c].assign ((size_t) rs, 0.0f); xRing[(size_t) c].assign ((size_t) rs, 0.0f); }
+            rMask = rs - 1; rW = 0;
+            latency.update();
 
             // rilevatore: passa-basso 4 poli a 1,5 kHz, poi decimazione a circa 8 kHz
             dec = jmax (1, (int) std::floor (sr / 8000.0));
@@ -154,10 +197,27 @@ namespace AuditionFx
             if (nv != curNv || det != curDet || wid != curWid || wv != curWave || np != curNp) updateVoices (nv, det, wid, wv, np);
             const float nAmt = noise->get() * 0.01f, sib = sibilance->get() * 0.01f, mx = mix->get() * 0.01f;
             const float outT = (float) fromDb (outGain->get());
+            // voce secca intonata: stessa tonalita'/scala effettiva del vocoder; l'effetto viene ritardato della stessa latenza
+            const float tv = tuneVoice->get() * 0.01f;
+            const int L = latency.get();
+            if (L != (tv > 0.0f ? tunerLat : 0)) latency.requestUpdate();
+            const bool useT = tuner != nullptr && tv > 0.0f && tunerLat > 0 && L == tunerLat;
             const double rt = retune->get();
             const double glideK = rt <= 0.0 ? 1.0 : 1.0 - std::exp (-(double) chunk / (rt * 0.001 * sampleRate));
             const float invCap = 1.0f / 8.0f;   // guadagno massimo di una banda della portante: +18 dB
             computeKeyScale();                  // tonalita'/scala aggiornate anche durante le pause
+            if (useT)
+            {
+                static const int scaleMap[6] = { 1, 2, 0, 6, 7, 8 };
+                const int k = effectiveKey.load(), sc = scaleMap[jlimit (0, 5, effectiveScale.load())];
+                if (tuner->key->getIndex() != k)    tuner->key->setValueNotifyingHost (tuner->key->convertTo0to1 ((float) k));
+                if (tuner->scale->getIndex() != sc) tuner->scale->setValueNotifyingHost (tuner->scale->convertTo0to1 ((float) sc));
+                if (std::abs (tuner->amount->get() - tv * 100.0f) > 0.01f) tuner->amount->setValueNotifyingHost (tuner->amount->convertTo0to1 (tv * 100.0f));
+                if (tbuf.getNumSamples() < n) tbuf.setSize (2, n, false, false, true);
+                tbuf.setSize (np, n, false, false, true);
+                for (int c = 0; c < np; ++c) tbuf.copyFrom (c, 0, b, c, 0, n);
+                tuner->processBlock (tbuf, noMidi);
+            }
 
             for (int i0 = 0; i0 < n; i0 += chunk)
             {
@@ -256,9 +316,19 @@ namespace AuditionFx
                     for (int c = 0; c < np; ++c)
                     {
                         const float h = hpB[(size_t) c].process (hpA[(size_t) c].process (x[c]));
-                        const float wet = (c == 0 ? wl : wr) * agc + h * uv;
-                        b.setSample (c, i, (x[c] * (1.0f - mx) + wet * mx) * gainNow);
+                        float wet = (c == 0 ? wl : wr) * agc + h * uv;
+                        float dry = x[c];
+                        if (L > 0)
+                        {
+                            auto& wr2 = wRing[(size_t) c]; auto& xr = xRing[(size_t) c];
+                            wr2[(size_t) (rW & rMask)] = wet; xr[(size_t) (rW & rMask)] = dry;
+                            const int rd = (rW - L) & rMask;
+                            wet = wr2[(size_t) rd];
+                            dry = useT ? tbuf.getSample (c, i) : xr[(size_t) rd];
+                        }
+                        b.setSample (c, i, (dry * (1.0f - mx) + wet * mx) * gainNow);
                     }
+                    ++rW;
                 }
                 if (pIn > 1.0e-6f && pOut > 1.0e-10f) agcT = jlimit (0.5f, 4.0f, std::sqrt (pIn / pOut));
             }
@@ -276,7 +346,15 @@ namespace AuditionFx
         AudioParameterChoice *key = nullptr, *scale = nullptr, *harmony = nullptr, *wave = nullptr;
         AudioParameterFloat *octave = nullptr, *retune = nullptr, *detune = nullptr, *voices = nullptr, *bands = nullptr,
                             *formant = nullptr, *attack = nullptr, *release = nullptr, *sibilance = nullptr, *noise = nullptr,
-                            *width = nullptr, *mix = nullptr, *outGain = nullptr;
+                            *width = nullptr, *mix = nullptr, *outGain = nullptr, *tuneVoice = nullptr;
+        std::unique_ptr<PitchCorrector> tuner;
+    private:
+        int program = 0, tunerLat = 0, rMask = 0, rW = 0;
+        AudioBuffer<float> tbuf;
+        std::array<std::vector<float>, 2> wRing, xRing;
+        MidiBuffer noMidi;
+        LatencyFollower latency { *this, [this] { return tuneVoice->get() > 0.0f ? tunerLat : 0; }, 0 };
+    public:
 
     private:
         struct Biquad

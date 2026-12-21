@@ -922,17 +922,26 @@ namespace AuditionFx
             big[0]->getProperties().set ("bq.big", true);
             big[1]->getProperties().set ("bq.big", true);
             row1 = { &knob (*a.octave, "Ottava"), &knob (*a.detune, "Detune"), &knob (*a.voices, "Voci per nota"), &knob (*a.width, "Larghezza"), &knob (*a.outGain, "Uscita") };
-            row2 = { &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante") };
+            presetBox.addItem ("Predefinito", 1);
+            presetBox.addItem ("Headlights (voce intonata + coro vocoder)", 2);
+            presetBox.setSelectedId (a.getCurrentProgram() + 1, dontSendNotification);
+            presetBox.setTooltip ("Suoni pronti. Headlights: la voce viene intonata a scatto e sotto parte il coro del vocoder che segue la melodia. "
+                                  "Poi scegli solo la tonalita' della canzone e regola Dry/Wet.");
+            presetBox.onChange = [this] { p.setCurrentProgram (presetBox.getSelectedId() - 1); };
+            addAndMakeVisible (presetBox);
+            row2 = { &knob (*a.tuneVoice, "Intona voce"), &knob (*a.bands, "Bande"), &knob (*a.attack, "Attacco"), &knob (*a.release, "Rilascio"), &knob (*a.sibilance, "Sibilanti"), &knob (*a.noise, "Rumore portante") };
             row1[0]->setTooltip ("Sposta tutto l'accordo di ottave (-1 = piu' grave e profondo).");
             row1[1]->setTooltip ("Quanto sono stonate tra loro le voci del Supersaw: piu' alto = suono piu' largo e corale.");
             row1[2]->setTooltip ("Quanti oscillatori per ogni nota dell'accordo (piu' voci = piu' pieno, un po' piu' di CPU).");
             row1[3]->setTooltip ("Apertura stereo delle note dell'accordo (solo tracce stereo).");
             row1[4]->setTooltip ("Volume in uscita (0 dB = invariato).");
-            row2[0]->setTooltip ("Numero di bande del vocoder: poche = robotico e scuro, tante = piu' intelligibile.");
-            row2[1]->setTooltip ("Quanto in fretta le bande seguono la voce (attacco).");
-            row2[2]->setTooltip ("Quanto in fretta le bande si spengono: alto = scia piu' lunga e morbida.");
-            row2[3]->setTooltip ("Lascia passare le S e le consonanti della voce vera, per capire meglio le parole.");
-            row2[4]->setTooltip ("Rumore nella portante sulle consonanti (sulle parti non intonate).");
+            row2[0]->setTooltip ("Intona anche la tua voce (la parte dry) sulla tonalita' scelta, a scatto come nei brani elettronici. 0% = voce naturale. "
+                                 "Aggiunge circa 9 ms di latenza solo quando e' acceso.");
+            row2[1]->setTooltip ("Numero di bande del vocoder: poche = robotico e scuro, tante = piu' intelligibile.");
+            row2[2]->setTooltip ("Quanto in fretta le bande seguono la voce (attacco).");
+            row2[3]->setTooltip ("Quanto in fretta le bande si spengono: alto = scia piu' lunga e morbida.");
+            row2[4]->setTooltip ("Lascia passare le S e le consonanti della voce vera, per capire meglio le parole.");
+            row2[5]->setTooltip ("Rumore nella portante sulle consonanti (sulle parti non intonate).");
             resized();
         }
         void resized() override
@@ -940,6 +949,9 @@ namespace AuditionFx
             auto all = content();
             auto top = all.removeFromTop (320);
             auto r = splitOrb (top, 320);
+            // il vocoder ha un display tutto suo (ruota delle note + anello delle bande) al posto della sfera
+            wheelArea = top.withWidth (r.getX() - top.getX()).reduced (4);
+            hideOrb();
             auto bigR = r.removeFromTop (172);
             const int bw = bigR.getWidth();
             placeKnob (*big[0], bigR.removeFromLeft (bw * 38 / 100).withSizeKeepingCentre (166, 166));
@@ -949,16 +961,16 @@ namespace AuditionFx
             placeKnobs (row1, r.removeFromTop (110), 106);
             all.removeFromTop (8);
             auto strip = all.removeFromTop (54);
-            const int cw = strip.getWidth() / 3;
+            const int cw = strip.getWidth() / 4;
             auto cell = [&] (ComboBox* c, Rectangle<int>& lab)
             {
                 auto x = strip.removeFromLeft (cw).reduced (8, 0);
                 lab = x.removeFromTop (18);
                 c->setBounds (x.withHeight (32));
             };
-            cell (keyBox, keyLab); cell (harmBox, harmLab); cell (waveBox, waveLab);
+            cell (&presetBox, presetLab); cell (keyBox, keyLab); cell (harmBox, harmLab); cell (waveBox, waveLab);
             all.removeFromTop (4);
-            placeKnobs (row2, all.removeFromTop (100), 100);
+            placeKnobs (row2, all.removeFromTop (100).reduced (40, 0), 100);
             all.removeFromTop (10);
             auto bottom = all.removeFromTop (150);
             kbArea = bottom.removeFromLeft (bottom.getWidth() * 56 / 100).reduced (6, 0);
@@ -980,11 +992,123 @@ namespace AuditionFx
             const float bw = ww * 0.6f;
             return { x0 + wi * ww - bw * 0.5f, y0, bw, h * 0.6f };
         }
+        static Colour vocA() { return Colour (0xffff3d7f); }   // magenta neon: il colore del vocoder
+        static String shortKey (int k)
+        {
+            static const char* it[12] = { "Do", "Do#", "Re", "Mib", "Mi", "Fa", "Fa#", "Sol", "Lab", "La", "Sib", "Si" };
+            return it[((k % 12) + 12) % 12];
+        }
+        void paintWheel (Graphics& g)
+        {
+            using namespace Palette;
+            const auto a = wheelArea.toFloat();
+            const auto c = a.getCentre();
+            float R = jmin (a.getWidth(), a.getHeight()) * 0.5f;
+            const float it = introT();
+            if (it < 1.0f)
+            {
+                const float u = jlimit (0.0f, 1.0f, (it - 0.1f) / 0.7f), c1 = 1.70158f, c3 = c1 + 1.0f;
+                R *= jmax (0.001f, 1.0f + c3 * std::pow (u - 1.0f, 3.0f) + c1 * std::pow (u - 1.0f, 2.0f));
+            }
+            const float gl = glow(), ph = (float) animPhase;
+            // alone di fondo che pulsa con la voce
+            g.setGradientFill (ColourGradient (vocA().withAlpha (0.10f + 0.28f * gl), c.x, c.y, vocA().withAlpha (0.0f), c.x + R, c.y, true));
+            g.fillEllipse (Rectangle<float> (R * 2.0f, R * 2.0f).withCentre (c));
+
+            // anello delle bande: barre radiali speculari (bassi in alto, acuti in basso), come un'onda sonora circolare
+            const int nb = jlimit (1, AutoVocoder::maxBands, p.activeBands.load());
+            const float r0 = R * 0.60f, len = R * 0.36f;
+            const float th = jmax (1.5f, MathConstants<float>::pi * r0 / (float) nb * 0.55f);
+            for (int pass = 0; pass < 2; ++pass)
+                for (int i = 0; i < nb; ++i)
+                {
+                    const float v = jmax (0.04f, bars[(size_t) i]);
+                    const float t = (float) i / (float) jmax (1, nb - 1);
+                    const auto col = vocA().interpolatedWith (accent, jmin (1.0f, t * 1.6f)).interpolatedWith (fireYellow, jmax (0.0f, t * 1.6f - 1.0f) * 0.8f);
+                    for (int side = -1; side <= 1; side += 2)
+                    {
+                        const float ang = (float) side * (0.08f + t * (MathConstants<float>::pi - 0.16f));
+                        const Point<float> d (std::sin (ang), -std::cos (ang));
+                        const auto p0 = c + d * r0, p1 = c + d * (r0 + len * v);
+                        if (pass == 0) { g.setColour (col.withAlpha (0.22f * (0.4f + v))); g.drawLine ({ p0, p1 }, th * 2.6f); }
+                        else { g.setColour (col.withAlpha (0.55f + 0.45f * v)); g.drawLine ({ p0, p1 }, th); }
+                    }
+                }
+            // cerchio di tacche che ruota piano
+            for (int i = 0; i < 72; ++i)
+            {
+                const float ang = ph * 0.15f + (float) i / 72.0f * MathConstants<float>::twoPi;
+                const Point<float> d (std::sin (ang), -std::cos (ang));
+                g.setColour ((i % 6 == 0 ? accentLight : textDim).withAlpha (i % 6 == 0 ? 0.55f : 0.22f));
+                g.drawLine ({ c + d * (R * 0.985f), c + d * (R * (i % 6 == 0 ? 0.93f : 0.955f)) }, 1.2f);
+            }
+
+            // ruota delle 12 note: scala accesa piano, accordo acceso forte e unito da un poligono, melodia bianca
+            const float rw = R * 0.44f;
+            const int mask = currentMask();
+            int chordPc[AutoVocoder::maxNotes]; int npc = 0;
+            for (auto& cn : p.chordNotes) { const int v = cn.load(); if (v >= 0) { const int pc = v % 12; bool dup = false; for (int j = 0; j < npc; ++j) dup |= chordPc[j] == pc; if (! dup) chordPc[npc++] = pc; } }
+            const bool voiced = p.voicing.load() > 0.3f;
+            const int mel = p.melodyNote.load();
+            auto posOf = [&] (int pc) { const float ang = (float) pc / 12.0f * MathConstants<float>::twoPi; return c + Point<float> (std::sin (ang), -std::cos (ang)) * rw; };
+            g.setColour (Colour (0xff0d0d10).withAlpha (0.85f));
+            g.fillEllipse (Rectangle<float> (rw * 2.3f, rw * 2.3f).withCentre (c));
+            g.setColour (vocA().withAlpha (0.35f + 0.4f * gl));
+            g.drawEllipse (Rectangle<float> (rw * 2.3f, rw * 2.3f).withCentre (c), 1.5f);
+            if (voiced && npc >= 2)
+            {
+                std::sort (chordPc, chordPc + npc);
+                Path poly;
+                for (int j = 0; j < npc; ++j) { const auto q = posOf (chordPc[j]); if (j == 0) poly.startNewSubPath (q); else poly.lineTo (q); }
+                poly.closeSubPath();
+                g.setGradientFill (ColourGradient (vocA().withAlpha (0.45f), c.x, c.y - rw, accent.withAlpha (0.25f), c.x, c.y + rw, false));
+                g.fillPath (poly);
+                PluginLook::glowCurve (g, poly, 2.0f, accentLight, 0.6f + 0.4f * gl);
+            }
+            for (int pc = 0; pc < 12; ++pc)
+            {
+                const auto q = posOf (pc);
+                bool inChord = false; for (int j = 0; j < npc; ++j) inChord |= chordPc[j] == pc;
+                inChord &= voiced;
+                const bool isMel = voiced && mel >= 0 && mel % 12 == pc;
+                const bool inScale = ((mask >> pc) & 1) != 0;
+                const float rr = isMel ? 13.0f : inChord ? 11.0f : inScale ? 7.0f : 3.5f;
+                if (inChord || isMel)
+                {
+                    const float pulse = isMel ? 1.0f + 0.25f * std::sin (ph * 9.0f) : 1.0f;
+                    g.setGradientFill (ColourGradient ((isMel ? Colours::white : accentLight).withAlpha (0.7f), q.x, q.y, vocA().withAlpha (0.0f), q.x + rr * 2.6f * pulse, q.y, true));
+                    g.fillEllipse (Rectangle<float> (rr * 5.2f * pulse, rr * 5.2f * pulse).withCentre (q));
+                }
+                g.setColour (isMel ? Colours::white : inChord ? accentLight : inScale ? Colour (0xff6a5a66) : Colour (0xff2e2a30));
+                g.fillEllipse (Rectangle<float> (rr * 2.0f, rr * 2.0f).withCentre (q));
+                if (inScale || inChord)
+                {
+                    g.setColour (isMel || inChord ? Colour (0xff2a0a10) : Colour (0xffd0c4cc));
+                    g.setFont (uiFont (inChord || isMel ? 10.0f : 8.5f, Font::bold));
+                    g.drawText (shortKey (pc), Rectangle<float> (30.0f, 14.0f).withCentre (q).toNearestInt(), Justification::centred);
+                }
+            }
+            // centro: tonalita' in uso
+            const int ek = p.effectiveKey.load(), es = p.effectiveScale.load();
+            const bool minorNow = es == 1 || es == 4 || es == 5;
+            const int maj = minorNow ? (ek + 3) % 12 : ek;
+            g.setColour (textDim);
+            g.setFont (uiFont (9.5f, Font::bold));
+            g.drawText (p.key->getIndex() == 0 ? (p.keyDetected.load() ? "AUTO" : "IN ASCOLTO") : "TONALITA'", Rectangle<float> (120.0f, 14.0f).withCentre (c.translated (0.0f, -22.0f)).toNearestInt(), Justification::centred);
+            g.setColour (Colours::white);
+            g.setFont (uiFont (22.0f, Font::bold));
+            g.drawText (shortKey (maj), Rectangle<float> (120.0f, 26.0f).withCentre (c.translated (0.0f, -2.0f)).toNearestInt(), Justification::centred);
+            g.setColour (accentLight);
+            g.setFont (uiFont (11.0f, Font::bold));
+            g.drawText (shortKey ((maj + 9) % 12) + " minore", Rectangle<float> (120.0f, 14.0f).withCentre (c.translated (0.0f, 18.0f)).toNearestInt(), Justification::centred);
+        }
         void paintExtra (Graphics& g) override
         {
             using namespace Palette;
+            paintWheel (g);
             g.setColour (textDim);
             g.setFont (uiFont (12.0f, Font::bold));
+            g.drawText ("PRESET", presetLab.withTrimmedLeft (10), Justification::centredLeft);
             g.drawText ("TONALITA' DELLA CANZONE", keyLab.withTrimmedLeft (10), Justification::centredLeft);
             g.drawText ("ARMONIA", harmLab.withTrimmedLeft (10), Justification::centredLeft);
             g.drawText ("PORTANTE", waveLab.withTrimmedLeft (10), Justification::centredLeft);
@@ -1008,7 +1132,7 @@ namespace AuditionFx
                     Path key; key.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 3.0f, 3.0f, false, false, true, true);
                     if (inChord && voiced)
                     {
-                        g.setColour (accent.withAlpha (0.3f + 0.3f * gl)); g.fillRoundedRectangle (r.expanded (4.0f), 6.0f);
+                        g.setColour (vocA().withAlpha (0.35f + 0.3f * gl)); g.fillRoundedRectangle (r.expanded (4.0f), 6.0f);
                     }
                     if (black)
                         g.setGradientFill (inChord ? ColourGradient (Colour (0xffffa040), 0, r.getY(), Colour (0xff6a2206), 0, r.getBottom(), false)
@@ -1061,9 +1185,10 @@ namespace AuditionFx
                     const float t = (float) s / (float) (segs - 1);
                     if (s < lit)
                     {
-                        g.setColour (PluginLook::ledColour (t, 1.0f).withAlpha (0.25f));
+                        const auto lc = vocA().interpolatedWith (accent, jmin (1.0f, t * 1.5f)).interpolatedWith (Colour (0xffffe2a8), jmax (0.0f, t * 2.0f - 1.2f));
+                        g.setColour (lc.withAlpha (0.25f));
                         g.fillRoundedRectangle (cell.expanded (1.5f), 2.0f);
-                        g.setColour (PluginLook::ledColour (t, 1.0f));
+                        g.setColour (lc);
                     }
                     else g.setColour (Colour (0xff26262a));
                     g.fillRoundedRectangle (cell, 1.5f);
@@ -1121,7 +1246,11 @@ namespace AuditionFx
             const int id = k == 0 ? 1 : ((k - 1 + (minor ? 3 : 0)) % 12) + 2;
             if (songKey.getSelectedId() != id) songKey.setSelectedId (id, dontSendNotification);
         }
-        void repaintChanged() override { syncSongKey(); }
+        void repaintChanged() override
+        {
+            syncSongKey();
+            if (presetBox.getSelectedId() != p.getCurrentProgram() + 1) presetBox.setSelectedId (p.getCurrentProgram() + 1, dontSendNotification);
+        }
         void audioChanged() override
         {
             // le barre salgono subito e scendono morbide; il picco resta un attimo e poi cade
@@ -1139,6 +1268,7 @@ namespace AuditionFx
                 else pk = jmax (0.0f, pk - 0.012f);
             }
             repaint (barsArea.expanded (2));
+            repaint (wheelArea);
             // tastiera e riga di testo solo quando cambia qualcosa
             int sig = p.melodyNote.load() * 31 + (int) std::round (p.detectedNote.load() * 8.0f) + (p.voicing.load() > 0.3f ? 7777 : 0) + p.effectiveKey.load() * 131 + p.effectiveScale.load() * 1009;
             for (auto& c : p.chordNotes) sig = sig * 7 + c.load();
@@ -1148,6 +1278,7 @@ namespace AuditionFx
         {
             const auto m = getMouseXYRelative();
             if (keyLab.contains (m))   return keyBox->getTooltip();
+            if (presetLab.contains (m)) return presetBox.getTooltip();
             if (harmLab.contains (m))  return harmBox->getTooltip();
             if (waveLab.contains (m))  return waveBox->getTooltip();
             if (kbArea.expanded (4, 12).contains (m))
@@ -1157,10 +1288,10 @@ namespace AuditionFx
         }
     private:
         AutoVocoder& p;
-        ComboBox songKey;
+        ComboBox songKey, presetBox;
         ComboBox *keyBox = nullptr, *harmBox = nullptr, *waveBox = nullptr;
         std::vector<Slider*> big, row1, row2;
-        Rectangle<int> keyLab, harmLab, waveLab, kbArea, barsArea, info;
+        Rectangle<int> wheelArea, presetLab, keyLab, harmLab, waveLab, kbArea, barsArea, info;
         std::array<float, AutoVocoder::maxBands> bars {}, peaks {};
         std::array<int, AutoVocoder::maxBands> hold {};
         int lastSig = 0;

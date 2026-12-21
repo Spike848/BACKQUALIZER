@@ -23,7 +23,8 @@ namespace AuditionFx
             addChildComponent (display);
             startTimerHz (30);
         }
-        ~EditorBase() override { --fx.editorsOpen; setLookAndFeel (nullptr); }
+        // l'effetto deve sapere che l'editor non c'e' piu': altrimenti alla riapertura non ne crea uno nuovo (e si vedrebbero i controlli generici)
+        ~EditorBase() override { --fx.editorsOpen; fx.editorBeingDeleted (this); setLookAndFeel (nullptr); }
 
         /** Zona utile sotto la testata e sopra la barra in basso. */
         Rectangle<int> content() const { return body().reduced (10, 8).withTrimmedBottom (footerH - 4); }
@@ -50,6 +51,8 @@ namespace AuditionFx
         /** Attiva l'analisi dell'audio (spettro fluido calcolato a ogni fotogramma). */
         void enableSpectrum() { fx.enableAnalysis(); wantSpectrum = true; }
         void setDisplayCursor (const MouseCursor& c) { display.setMouseCursor (c); }
+        /** Per gli editor che disegnano un display proprio al posto della sfera. */
+        void hideOrb() { display.setVisible (false); }
 
         // ------------------------------------------------------------ analizzatore di spettro
         struct Spectrum
@@ -584,11 +587,13 @@ namespace AuditionFx
         double introStart = -1.0;
         bool orbWaveDone = false;
 
+    public:
         float introT() const
         {
             if (introStart < 0.0) return getPeer() != nullptr ? 0.0f : 99.0f;   // fuori schermo (prove): apertura gia' finita
             return (float) (Time::getMillisecondCounterHiRes() * 0.001 - introStart);
         }
+    private:
         Point<float> centreOf (Slider& s) const { return s.getBounds().toFloat().getCentre(); }
         float radiusOf (Slider& s) const
         {

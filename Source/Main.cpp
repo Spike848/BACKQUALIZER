@@ -162,6 +162,40 @@ public:
             uiLiveTest (args[1].getIntValue(), juce::File (args[2].unquoted()), args.size() > 3 ? juce::File (args[3].unquoted()) : juce::File());
             return;
         }
+        if (args[0] == "--test-fx-window" && args.size() >= 3)
+        {
+            // apre un effetto integrato nella stessa finestra dell'app (PluginWindow) e la fotografa
+            fxSlot = std::make_unique<PluginSlot>();
+            fxSlot->instance = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) args[1].getIntValue()]));
+            fxSlot->description = AuditionFx::describe (AuditionFx::infos()[(size_t) args[1].getIntValue()]);
+            fxSlot->instance->setRateAndBufferSizeDetails (48000.0, 480);
+            fxSlot->instance->prepareToPlay (48000.0, 480);
+            fxWin = std::make_unique<PluginWindow> (*fxSlot, "prova", [] (PluginWindow*) {});
+            const juce::File png (args[2].unquoted());
+            juce::Timer::callAfterDelay (800, [this]
+            {
+                // chiusa e riaperta: la seconda apertura deve essere identica alla prima
+                const juce::File lg (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("bq-fxwin.txt"));
+                lg.replaceWithText ("chiudo\n");
+                fxWin = nullptr;
+                lg.appendText ("chiusa, attivo=" + juce::String (fxSlot->instance->getActiveEditor() != nullptr ? "si" : "no") + "\n");
+                auto* e2 = fxSlot->instance->createEditorAndMakeActive();
+                lg.appendText ("createEditor=" + juce::String (e2 != nullptr ? "ok" : "null") + "\n");
+                delete e2;
+                lg.appendText ("cancellato\n");
+                fxWin = std::make_unique<PluginWindow> (*fxSlot, "prova", [] (PluginWindow*) {});
+                lg.appendText ("riaperta\n");
+            });
+            juce::Timer::callAfterDelay (2500, [this, png]
+            {
+                if (auto* peer = fxWin->getPeer()) captureWindowToPng (peer->getNativeHandle(), png);
+                juce::File (png.getFullPathName() + ".txt").replaceWithText (juce::String (fxWin->getContentComponent()->getWidth()) + "x" + juce::String (fxWin->getContentComponent()->getHeight())
+                    + " generico=" + (dynamic_cast<juce::GenericAudioProcessorEditor*> (fxSlot->instance->getActiveEditor()) != nullptr ? "si" : "no"));
+                fxWin = nullptr; fxSlot = nullptr;
+                quit();
+            });
+            return;
+        }
         if (args[0] == "--test-render" && args.size() >= 4)
         {
             // passa un file float32 stereo interlacciato (48 kHz) in un plugin ("file:percorso" o "interno:guid") e salva l'uscita
@@ -551,6 +585,7 @@ public:
             juce::MemoryBlock mb; st.loadFileAsData (mb);
             p->setStateInformation (mb.getData(), (int) mb.getSize());
         }
+        if (const auto prog = juce::SystemStats::getEnvironmentVariable ("BQ_PROGRAM", ""); prog.isNotEmpty()) p->setCurrentProgram (prog.getIntValue());
         p->setPlayConfigDetails (2, 2, sr, bs);
         p->prepareToPlay (sr, bs);
         auto& params = p->getParameters();
@@ -605,6 +640,8 @@ public:
         p = nullptr;
         quit();
     }
+    std::unique_ptr<PluginSlot> fxSlot;
+    std::unique_ptr<PluginWindow> fxWin;
     void uiLiveTest (int k, const juce::File& logFile, const juce::File& png)
     {
         shotPlugin = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));

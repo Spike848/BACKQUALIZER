@@ -744,7 +744,13 @@ public:
         DarkTitleBar::apply (*this);
     }
 
-    ~PluginWindow() override { clearContentComponent(); }
+    ~PluginWindow() override
+    {
+        // come fanno gli host: si avvisa il plugin prima di distruggere il suo editor, cosi' alla prossima apertura ne crea uno nuovo
+        if (slot.instance != nullptr)
+            if (auto* ed = slot.instance->getActiveEditor()) slot.instance->editorBeingDeleted (ed);
+        clearContentComponent();
+    }
 
     void closeButtonPressed() override { onClose (this); }
 
