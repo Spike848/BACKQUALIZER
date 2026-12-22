@@ -5,21 +5,18 @@
 <h1 align="center">BACKQUALIZER</h1>
 
 <p align="center">
-  <a href="https://github.com/Spike848/BACKQUALIZER/releases/latest"><img src="https://img.shields.io/github/v/release/Spike848/BACKQUALIZER?style=flat-square&color=ff4d1a&label=versione" alt="versione"></a>
-  <a href="#inizia"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-e8151b?style=flat-square" alt="Windows 10 / 11"></a>
-  <img src="https://img.shields.io/badge/plugin-VST2%20%7C%20VST3-ffc21f?style=flat-square" alt="VST2 e VST3">
-  <img src="https://img.shields.io/badge/effetti%20integrati-13-ffffff?style=flat-square" alt="13 effetti integrati">
+  <a href="https://github.com/Spike848/BACKQUALIZER/releases/latest"><img src="https://img.shields.io/github/v/release/Spike848/BACKQUALIZER?style=flat-square&color=ff7a1a&label=versione" alt="versione"></a>
+  <a href="#inizia"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-8b5cf6?style=flat-square" alt="Windows 10 / 11"></a>
+  <img src="https://img.shields.io/badge/plugin-VST2%20%7C%20VST3-ff7a1a?style=flat-square" alt="VST2 e VST3">
+  <img src="https://img.shields.io/badge/effetti%20integrati-18-8b5cf6?style=flat-square" alt="18 effetti integrati">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licenza-AGPLv3-555555?style=flat-square" alt="licenza AGPLv3"></a>
 </p>
 
-<p align="center">
-  <b>Il tuo microfono con una catena di effetti da studio, in diretta.</b><br>
-  Autotune a 9 ms, riduzione rumore con l'IA, de-esser, compressori, EQ e tutti i tuoi plugin VST,<br>
-  dritti su Discord, OBS o nei giochi. Senza installare driver.
-</p>
+<h3 align="center">La tua voce, in diretta, con il suono di uno studio.</h3>
 
 <p align="center">
-  Multitraccia live per Windows · VST2 e VST3 · latenza di pochi millisecondi
+  Autotune in 9 millisecondi. Rumore cancellato dall'IA. Vocoder, compressori, EQ e tutti i tuoi plugin VST.<br>
+  Dritto su <b>Discord</b>, <b>OBS</b> o nel gioco. Gratis, open source, senza installare niente.
 </p>
 
 <p align="center">
@@ -29,19 +26,55 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/mixer.png" alt="La finestra di BACKQUALIZER: tracce in colonne come un mixer, ognuna con i suoi effetti, fader e meter">
+  <img src="assets/gif/mixer.gif" alt="BACKQUALIZER in funzione: tracce in colonne con i meter, analizzatore di spettro al centro e catena effetti in basso" width="100%">
   <br>
-  <sub>Tracce in colonne come un mixer vero. Il nero è voluto: sembra un terminale, ed è bellissimo :)</sub>
+  <sub><b>Arancio</b> è quello che regoli tu. <b>Viola</b> è quello che il programma sente. In silenzio, tutto si calma.</sub>
 </p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="25%"><h3>9,1 ms</h3>autotune, contro i 55,6 di Auto-Tune Pro</td>
+    <td align="center" width="25%"><h3>18</h3>effetti già dentro, pronti all'uso</td>
+    <td align="center" width="25%"><h3>0,1 s</h3>e la finestra è pronta</td>
+    <td align="center" width="25%"><h3>0</h3>driver da installare</td>
+  </tr>
+</table>
+
+## Guardalo suonare
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/gif/autotune.gif" alt="Autotune in funzione: la nota cantata si accende sulla tastiera"><br>
+      <b>Autotune</b><br>Dal ritocco invisibile al robot. Canti, vedi la nota, senti la correzione subito.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/gif/vocoder.gif" alt="Vocoder in funzione: accordi accesi sulla ruota delle note e sulla tastiera"><br>
+      <b>Vocoder intelligente</b><br>Scegli la tonalità e la tua voce diventa un accordo. Nessun synth da collegare, latenza zero.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/gif/equalizzatore.gif" alt="Equalizzatore in funzione: curva arancio sopra lo spettro della voce"><br>
+      <b>Equalizzatore parametrico</b><br>Trascini il punto sopra la tua voce vera. Latenza zero.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/gif/colore-retro.gif" alt="Colore retro in funzione: cassetta che gira e sette moduli lo-fi"><br>
+      <b>Colore retro</b><br>Nastro, fruscio, oscillazione, eco. La cassetta gira per davvero.
+    </td>
+  </tr>
+</table>
+
+<p align="center"><sub>Riprese vere dell'app a 50 fotogrammi al secondo, con musica di prova. Dal vivo si muove a 60.</sub></p>
 
 ## Perché?
 
 Equalizer APO è fantastico, ma si ferma all'equalizzazione. I programmi da studio fanno tutto, ma non sono pensati
 per stare accesi tutto il giorno dietro a Discord.
 
-BACKQUALIZER sta nel mezzo: prendi il microfono (o qualsiasi ingresso), lo fai passare per la tua catena di effetti
-e lo mandi dove vuoi, per esempio su un cavo audio virtuale. È una normale app: nessun driver, nessuna installazione,
-estrai lo zip e parti.
+BACKQUALIZER sta nel mezzo. Microfono dentro, catena di effetti, uscita dove vuoi tu, per esempio su un cavo audio
+virtuale. È una normale app: estrai lo zip e parti. Quando la nascondi smette di disegnare e lascia la CPU al gioco;
+l'audio continua.
 
 ## Misurato contro i plugin famosi
 
@@ -75,8 +108,13 @@ Fermando il mouse su un comando compare una nuvoletta che spiega cosa fa.
 | ✨ | **Restauro voce** | Voce da telefono, Zoom o microfono scadente → voce da studio: toglie rumore ed eco, ricostruisce bassi, medi e alti mancanti | 63 ms |
 | 🎤 | **Correzione intonazione (autotune)** | Porta la voce sulla nota giusta, dal naturale al robotico | 6-12 ms |
 | 🧹 | **Riduzione rumore** | Via ventole, fruscio e tastiera: DeepFilterNet 3, RNNoise o spettrale | 20-40 ms |
+| 🫧 | **Pulisci voce** | Riduzione rumore immediata per la voce in diretta | 0 |
 | 🐍 | **De-esser** | Doma le "s" troppo taglienti, a qualsiasi volume | 2 ms |
 | 📻 | **Voce profonda** | Voce più grave, piena e uniforme, da radio | 13,7 ms |
+| 🤖 | **Vocoder intelligente** | La tua voce suona accordi nella tonalità della canzone, senza portante esterna | 0 |
+| 📼 | **Colore retro** | Nastro, vinile e lo-fi: rumore, oscillazione, distorsione, eco | 1,3 ms |
+| 🔊 | **Controllo bassi** | Bassi compatti e più presenti | 0 |
+| ⚖️ | **Equilibrio tonale** | Bilancia da solo bassi, medi e alti mentre suoni | 1,3 ms |
 | 🎯 | **Compressore di banda** | Comprime solo una fascia (es. il rimbombo 150-600 Hz) | 2 ms |
 | 🎚️ | **Compressore multibanda** | Bassi, medi e alti compressi ognuno per conto suo | 0 |
 | 📉 | **Compressore a banda singola** | Il compressore classico, compatibile Audition | 0 |
@@ -86,14 +124,16 @@ Fermando il mouse su un comando compare una nuvoletta che spiega cosa fa.
 | 📄 | **Equalizer APO** | Usa direttamente i tuoi file `.txt` di Equalizer APO | 0 |
 | ↔️ | **Allargamento stereo** | Stereo più largo o più stretto, bassi in mono | 0 |
 
-<p align="center">
-  <img src="assets/screenshots/autotune.png" alt="Finestra della correzione intonazione" width="420">
-  <img src="assets/screenshots/equalizzatore.png" alt="Finestra dell'equalizzatore parametrico" width="560">
-</p>
-<p align="center">
-  <img src="assets/screenshots/de-esser.png" alt="Finestra del de-esser" width="420">
-  <img src="assets/screenshots/riduzione-rumore.png" alt="Finestra della riduzione rumore" width="420">
-</p>
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="assets/screenshots/multibanda.png" alt="Finestra del compressore multibanda"></td>
+    <td width="50%" valign="top"><img src="assets/screenshots/equilibrio-tonale.png" alt="Finestra di Equilibrio tonale"></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="assets/screenshots/riduzione-rumore.png" alt="Finestra della riduzione rumore"></td>
+    <td width="50%" valign="top"><img src="assets/screenshots/de-esser.png" alt="Finestra del de-esser"></td>
+  </tr>
+</table>
 
 ### Tutti i comandi, effetto per effetto
 
@@ -156,15 +196,15 @@ Comandi come Auto-Tune e MetaTune, con una latenza di pochi millisecondi: si pu�
 | Tonalità | Nota di base della scala. C# e Db sono la stessa nota (es. Bb minor = A# / Bb + Minore naturale). |
 | Scala | Note permesse: Cromatica (tutte), Maggiore, Minore naturale, armonica e melodica, Maggiore armonica, Pentatoniche, Blues, modi (Dorica, Frigia, Lidia, Misolidia, Locria), Personalizzata. |
 | Note attive | 12 tasti C...B: clic per accendere o spegnere una nota (scala Personalizzata). Il trattino indica la nota che stai cantando. |
-| Retune speed | Quanto in fretta la voce va sulla nota, da -3 a 400 ms. 0 = istantaneo (effetto robotico), 10-50 ms = naturale, oltre = leggero. Negativo = istantaneo con un piccolo scatto oltre la nota. |
-| Sustain | Sulle note tenute: negativo lascia passare il vibrato naturale e corregge solo l'intonazione media; positivo rende la nota ancora più piatta. |
-| Amount | Quanta correzione: 100% fino alla nota, 50% a metà strada. |
-| Note stabilizer | Evita i salti di nota quando la voce oscilla tra due note (Nessuno, Breve, Medio, Lungo). |
-| Tolleranza (flex) | Entro questi cent dalla nota la voce non viene toccata: restano le sfumature naturali. |
+| Retune | Quanto in fretta la voce va sulla nota, da -3 a 400 ms. 0 = istantaneo (effetto robotico), 10-50 ms = naturale, oltre = leggero. Negativo = istantaneo con un piccolo scatto oltre la nota. |
+| Note tenute | Sulle note tenute: negativo lascia passare il vibrato naturale e corregge solo l'intonazione media; positivo rende la nota ancora più piatta. |
+| Intensità | Quanta correzione: 100% fino alla nota, 50% a metà strada. |
+| Stabilizzatore nota | Evita i salti di nota quando la voce oscilla tra due note (Nessuno, Breve, Medio, Lungo). |
+| Tolleranza | Entro questi cent dalla nota la voce non viene toccata: restano le sfumature naturali. |
 | Riferimento La | Accordatura (440 Hz standard; es. 432 o 442 Hz). |
 | Voce | Gamma della voce: Grave (da 55 Hz), Media (da 75 Hz), Acuta (da 120 Hz). Più è alta, più bassa è la latenza. |
-| Doubler - Mix / Ampiezza | Aggiunge due copie della voce, come due riprese cantate, aperte a sinistra e a destra. |
-| Guadagno di output | Volume in uscita. |
+| Doubler mix / larghezza | Aggiunge due copie della voce, come due riprese cantate, aperte a sinistra e a destra. |
+| Uscita | Volume in uscita. |
 
 </details>
 
@@ -173,12 +213,12 @@ Comandi come Auto-Tune e MetaTune, con una latenza di pochi millisecondi: si pu�
 
 | Comando | Cosa fa |
 |---|---|
-| Motore | **DeepFilterNet 3** (voce, qualità migliore, 40 ms), **RNNoise** (voce, leggerissimo, 30 ms), **Spettrale** (rispetta anche musica e canto, 20 ms). |
+| Algoritmo | **DeepFilterNet 3** (voce, qualità migliore, 40 ms), **RNNoise** (voce, leggerissimo, 30 ms), **Spettrale** (rispetta anche musica e canto, 20 ms). |
 | Intensità | Da Leggera (fino a -6 dB) a Massima. |
 | Pulizia extra | Post-filtro di DeepFilterNet: meno rumore residuo. |
-| Silenzio tra le parole | Abbassa ancora il fondo quando non si parla. |
+| Silenzio pause | Abbassa ancora il fondo quando non si parla. |
 | Canali | Stereo, oppure Mono (metà CPU, per un microfono). Con L e R identici passa da solo a un canale. |
-| Guadagno di output | Volume in uscita. |
+| Uscita | Volume in uscita. |
 
 </details>
 
@@ -203,7 +243,7 @@ Comandi come Auto-Tune e MetaTune, con una latenza di pochi millisecondi: si pu�
 |---|---|
 | Intensità | Abbassa la voce fino a 1 semitono e la rende più piena e uniforme (livellamento su 3 bande e limitatore). |
 | Modalità | Normale, oppure Incisiva (più bassi e più presenza). |
-| Guadagno di output | Volume in uscita. |
+| Uscita | Volume in uscita. |
 
 </details>
 
@@ -217,7 +257,7 @@ Comandi come Auto-Tune e MetaTune, con una latenza di pochi millisecondi: si pu�
 | Riduzione massima (range) | Limite alla riduzione. |
 | Attacco / Rilascio | Velocità con cui interviene e torna a riposo. |
 | Look-ahead | Anticipo per prendere anche l'attacco dei suoni. |
-| Guadagno di output | Volume in uscita. |
+| Uscita | Volume in uscita. |
 
 </details>
 
@@ -229,7 +269,7 @@ Comandi come Auto-Tune e MetaTune, con una latenza di pochi millisecondi: si pu�
 | Incroci basse/medie e medie/alte | Dove si dividono le 3 bande. A riposo la somma è identica all'ingresso. |
 | Per ogni banda: soglia, rapporto, attacco, rilascio, guadagno, esclusa | Compressione indipendente di ogni banda. |
 | Ginocchio, Look-ahead | Compressione più morbida; anticipo sui colpi improvvisi. |
-| Guadagno di output | Volume in uscita. |
+| Uscita | Volume in uscita. |
 
 </details>
 
@@ -244,6 +284,19 @@ Ricostruzioni compatibili con gli effetti di Adobe Audition: importando un `.ses
 | Dinamiche | Gate automatico (soglia, attacco, rilascio, blocco), Compressore (soglia, rapporto, attacco, rilascio, make-up), Espansore (soglia, rapporto), Limitatore (soglia, rilascio). Ogni sezione si accende a parte. |
 | Limitatore rigido | Ampiezza massima, Incrementa input, Look-ahead, Rilascio, Collega canali, Picco effettivo (true peak), Latenza zero. |
 | Equalizzatore parametrico | Passa-alto e passa-basso con pendenza, low e high shelf, 5 bande (frequenza, guadagno, Q o larghezza), guadagno. Punti trascinabili; doppio clic accende o spegne una banda, la rotella cambia la Q. |
+
+</details>
+
+<details>
+<summary><b>Vocoder intelligente, Colore retro, Controllo bassi, Pulisci voce, Equilibrio tonale</b></summary>
+
+| Effetto | Comandi |
+|---|---|
+| Vocoder intelligente | Tonalità della canzone, Armonia, Portante, Retune, Formante, Ottava, Detune, Voci per nota, Larghezza, Mix; bande, sibilanti, taglio bassi, presenza. |
+| Colore retro | Sette moduli (Rumore, Oscillazione, Distorsione, Digitale, Spazio, Perdita, Eco), ognuno con i suoi comandi, più Intensità globale, Compressione, Tono ed EQ master. |
+| Controllo bassi | Comprimi sotto (60-250 Hz), Soglia, Guadagno bassi, Enhance e la sua frequenza, Solo bassi. |
+| Pulisci voce | Riduzione, Ascolta rimosso. |
+| Equilibrio tonale | Quantità, Attacco, Rilascio, livello e frequenza per banda, limiti di frequenza, modo stereo, Mix. |
 
 </details>
 
@@ -269,6 +322,8 @@ Ricostruzioni compatibili con gli effetti di Adobe Audition: importando un `.ses
 - **Tracce in pausa nel silenzio**: una traccia senza segnale ferma i suoi plugin e riparte da sola al primo suono.
 - **A prova di crash**: un plugin che va in crash viene escluso, l'audio continua e compare un avviso.
 - **Si apre in un attimo**: la finestra è pronta in 0,1 secondi e i plugin dell'ultima sessione si caricano dietro le quinte. Le tracce restano mute finché la loro catena non è completa.
+- **Leggero in secondo piano**: finestra coperta, ridotta o nella tray = niente disegno. Finché si vede resta fluida, anche mentre usi un altro programma.
+- **Confronto A/B e Reset** in ogni effetto integrato; clic su un numero per scrivere il valore.
 - **Blocca** (Ctrl+L): modalità live in cui restano attivi solo mute, solo, volume e preset. Niente disastri in diretta.
 - **Latenza sotto controllo**: un clic sulla barra di stato mostra il ritardo e la CPU di ogni plugin e conta i "buchi" nell'audio.
 - **Equalizer APO** (`.txt`) e **Adobe Audition** (`.sesx`): importa ed esporta con le stesse impostazioni.
@@ -283,7 +338,7 @@ Ricostruzioni compatibili con gli effetti di Adobe Audition: importando un `.ses
 | Plugin VST3 | no | **sì** |
 | Più tracce, ognuna con i suoi effetti | no | **sì** |
 | Ingresso e uscita scelti per ogni traccia | no | **sì** |
-| Effetti integrati (autotune, restauro voce, de-esser, riduzione rumore...) | no | **sì, 13** |
+| Effetti integrati (autotune, restauro voce, de-esser, riduzione rumore...) | no | **sì, 18** |
 | Preset di Equalizer APO (.txt) | sì | **sì, importabili** |
 | Sessioni di Adobe Audition (.sesx) | no | **sì, con le impostazioni** |
 | Si installa nel driver di Windows | sì | **no**: è una normale app |
