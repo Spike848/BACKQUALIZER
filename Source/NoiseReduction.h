@@ -183,7 +183,7 @@ namespace AuditionFx
                 const float p = pw[(size_t) k], nEst = noise[(size_t) k] + 1.0e-20f;
                 // MMSE-LSA con SNR a priori "decision directed"
                 const float gamma = jmin (1000.0f, p / nEst);
-                const float xi = jmax (0.001f, 0.98f * prevGainPow[(size_t) k] / nEst + 0.02f * jmax (0.0f, gamma - 1.0f));
+                const float xi = jmax (0.01f, 0.98f * prevGainPow[(size_t) k] / nEst + 0.02f * jmax (0.0f, gamma - 1.0f));
                 const float v = xi * gamma / (1.0f + xi);
                 const float gH1 = jmin (1.0f, xi / (1.0f + xi) * std::exp (0.5f * expint (jmax (1.0e-6f, v))));
                 // OM-LSA (Cohen): dove non c'e' segnale utile il guadagno scende fino al limite scelto (Intensita'),
@@ -191,7 +191,9 @@ namespace AuditionFx
                 const float pres = 1.0f / (1.0f + (1.0f + xi) * std::exp (-jmin (v, 80.0f)));
                 const float g = jlimit (gMin, 1.0f, std::pow (gH1, pres) * std::pow (gMin, 1.0f - pres));
                 gainPrev[(size_t) k] = g;
-                prevGainPow[(size_t) k] = g * g * p;
+                // la stima del passo dopo usa il guadagno sulla voce (gH1), non quello gia' abbassato dalla probabilita' di
+                // assenza: con g le code e le alte della voce si spegnevano da sole
+                prevGainPow[(size_t) k] = gH1 * gH1 * p;
             }
             if (frames % subLen == 0)
             {
@@ -218,9 +220,73 @@ namespace AuditionFx
 
         juce::dsp::FFT fft;
         std::vector<float> win, inBuf, ola, buf, smooth, noise, prevGainPow, gainPrev, curMin, hist, raw, pw, scratch, med;
-        float bias = 3.0f;   // il minimo sottostima la media del rumore: correzione
+        float bias = 2.4f;   // il minimo sottostima la media del rumore: correzione (3 mangiava le alte della voce)
         int frames = 0, subIndex = 0;
         float gMin = 0.25f;
+    };
+
+    //==============================================================================
+    /** Conversione di frequenza a seno cardinale finestrato (Kaiser, circa 80 dB). L'interpolazione di Lagrange a 5 punti
+        toglieva fino a 6 dB a 18 kHz e, senza passa-basso, ripiegava nell'udibile cio' che stava oltre 24 kHz.
+        L'uscita m vale l'ingresso all'istante m * ratio - half: ritardo esatto di "half" campioni d'ingresso. */
+    struct SincResampler
+    {
+        static constexpr int phases = 128;
+        static int halfFor (double inRate, double outRate) { return (int) std::ceil (32.0 * jmax (1.0, inRate / outRate)); }
+
+        void prepare (double inRate, double outRate)
+        {
+            half = halfFor (inRate, outRate);
+            const int len = 2 * half;
+            const double fc = 0.94 * jmin (1.0, outRate / inRate), beta = 8.0;
+            auto i0 = [] (double x) { double a = 1.0, y = 1.0; for (int k = 1; k < 40; ++k) { a *= (x * 0.5 / k) * (x * 0.5 / k); y += a; } return y; };
+            table.assign ((size_t) ((phases + 1) * len), 0.0f);
+            for (int p = 0; p <= phases; ++p)
+            {
+                double sum = 0.0;
+                std::vector<double> t ((size_t) len);
+                for (int k = 0; k < len; ++k)
+                {
+                    const double x = (double) (k - half + 1) - (double) p / phases, u = x / half;
+                    const double a = MathConstants<double>::pi * x * fc;
+                    t[(size_t) k] = std::abs (u) >= 1.0 ? 0.0 : (std::abs (a) < 1.0e-9 ? 1.0 : std::sin (a) / a) * i0 (beta * std::sqrt (1.0 - u * u));
+                    sum += t[(size_t) k];
+                }
+                for (int k = 0; k < len; ++k) table[(size_t) (p * len + k)] = (float) (t[(size_t) k] / sum);
+            }
+            hist.assign ((size_t) (2 * len), 0.0f);
+            reset();
+        }
+        void reset() { std::fill (hist.begin(), hist.end(), 0.0f); w = 0; pos = 1.0; }
+
+        /** Produce numOut campioni; restituisce quanti campioni d'ingresso ha usato. */
+        int process (double ratio, const float* in, float* out, int numOut)
+        {
+            const int len = 2 * half;
+            int used = 0;
+            for (int m = 0; m < numOut; ++m)
+            {
+                while (pos >= 1.0)
+                {
+                    hist[(size_t) w] = hist[(size_t) (w + len)] = in[used++];
+                    if (++w >= len) w = 0;
+                    pos -= 1.0;
+                }
+                const double ph = pos * phases;
+                const int p = jmin (phases - 1, (int) ph);
+                const float g = (float) (ph - p);
+                const float *x = hist.data() + w, *h0 = table.data() + p * len, *h1 = h0 + len;
+                float y = 0.0f;
+                for (int k = 0; k < len; ++k) y += x[k] * (h0[k] + g * (h1[k] - h0[k]));
+                out[m] = y;
+                pos += ratio;
+            }
+            return used;
+        }
+
+        int half = 32, w = 0;
+        double pos = 1.0;
+        std::vector<float> table, hist;
     };
 
     //==============================================================================
@@ -254,7 +320,12 @@ namespace AuditionFx
         std::vector<float> acc[3], outQ[3];
         int stagger = 0;   // 0 o 240: canali diversi calcolano il blocco neurale in passi diversi
         std::vector<float> hostIn, in48, out48, hostOut, tmp;
-        LagrangeInterpolator toModel, fromModel;
+        SincResampler toModel, fromModel;
+        /** Ritardo delle due conversioni, in campioni della scheda (0 a 48 kHz). */
+        static double resampleDelay (double sr)
+        {
+            return std::abs (sr - 48000.0) < 0.5 ? 0.0 : SincResampler::halfFor (sr, 48000.0) + SincResampler::halfFor (48000.0, sr) * sr / 48000.0;
+        }
 
         /** offset48: campioni (a 48 kHz) di sfasamento del blocco da 480. Canali e tracce diversi completano il
             loro blocco in momenti diversi, cosi' il calcolo pesante non cade tutto nello stesso blocco audio.
@@ -276,8 +347,7 @@ namespace AuditionFx
             const int offsetHost = (int) std::lround (offset48 * sr / 48000.0);
             hostOut.assign ((size_t) juce::jmax (0, primeSamples - offsetHost), 0.0f);
             in48.assign ((size_t) offset48, 0.0f);
-            toModel.reset();
-            fromModel.reset();
+            if (std::abs (sr - 48000.0) >= 0.5) { toModel.prepare (sr, 48000.0); fromModel.prepare (48000.0, sr); }
             rate = sr;
         }
 
@@ -353,7 +423,7 @@ namespace AuditionFx
                 if (m > 0)
                 {
                     tmp.resize ((size_t) m);
-                    const int used = toModel.process (ratio, hostIn.data(), tmp.data(), m, (int) hostIn.size(), 0);
+                    const int used = toModel.process (ratio, hostIn.data(), tmp.data(), m);
                     in48.insert (in48.end(), tmp.begin(), tmp.end());
                     take (hostIn, jmin (used, (int) hostIn.size()));
                 }
@@ -422,7 +492,7 @@ namespace AuditionFx
                 if (m > 0)
                 {
                     tmp.resize ((size_t) m);
-                    const int used = fromModel.process (ratio, out48.data(), tmp.data(), m, (int) out48.size(), 0);
+                    const int used = fromModel.process (ratio, out48.data(), tmp.data(), m);
                     hostOut.insert (hostOut.end(), tmp.begin(), tmp.end());
                     take (out48, jmin (used, (int) out48.size()));
                 }
@@ -447,13 +517,13 @@ namespace AuditionFx
     public:
         explicit NoiseReduction (const Info& i) : EffectBase (i)
         {
-            mode      = addChoice ("engine", "Motore", { "DeepFilterNet (voce, qualita' migliore)", "RNNoise (voce, leggero)",
+            mode      = addChoice ("engine", "Motore", { juce::String (u8"DeepFilterNet (voce, qualit\u00e0 migliore)"), "RNNoise (voce, leggero)",
                                                        "Spettrale (musica, canto, fruscio costante)" }, 0);
             postFilter = addBool ("postFilter", "Pulizia extra (DeepFilterNet)", false);
             gate      = addFloat ("gate", "Silenzio tra le parole", 0.0f, 100.0f, 0.0f, "%", 0);
-            intensity = addChoice ("intensity", "Intensita'", { "Leggera (fino a -6 dB)", "Media (fino a -12 dB)", "Forte (fino a -18 dB)",
+            intensity = addChoice ("intensity", juce::String (u8"Intensit\u00e0"), { "Leggera (fino a -6 dB)", "Media (fino a -12 dB)", "Forte (fino a -18 dB)",
                                                                 "Molto forte (fino a -30 dB)", "Massima" }, 1);
-            channels  = addChoice ("channels", "Canali", { "Stereo", "Mono (meta' CPU, per un microfono)" }, 0);
+            channels  = addChoice ("channels", "Canali", { "Stereo", juce::String (u8"Mono (met\u00e0 CPU, per un microfono)") }, 0);
             outGain   = addFloat ("gain", "Guadagno di output", -12.0f, 12.0f, 0.0f, "dB", 1);
         }
 
@@ -475,7 +545,7 @@ namespace AuditionFx
             if (m == 0 && ! hasDeepFilter()) s << "DeepFilterNet non disponibile: uso un altro motore. ";
             if (m == 1 && ! hasRNNoise())    s << "RNNoise non disponibile: uso un altro motore. ";
             if (m == 2) s << "Il rumore viene misurato da solo nelle pause (servono 1-2 secondi). ";
-            if (autoLinked.load()) s << "L e R identici: elaborati una volta sola (meta' CPU). ";
+            if (autoLinked.load()) s << juce::String (u8"L e R identici: elaborati una volta sola (met\u00e0 CPU). ");
             s << "Latenza " << String (getLatencySamples() * 1000.0 / jmax (1.0, uiSampleRate.load()), 1) << " ms. "
               << "Funziona a 48 kHz: a frequenze diverse l'audio viene convertito.";
             return s;
@@ -513,6 +583,7 @@ namespace AuditionFx
             linked = false; fadeLeft = fadeTotal = 0; monoRun = 0;
             updateLatency();
             lastLimit = -1.0f;
+            gainNow = -1.0f;
             reduction = 0.0f;
         }
 
@@ -625,7 +696,20 @@ namespace AuditionFx
             }
 
             applyGate (b, nc, n);
-            b.applyGain ((float) fromDb (outGain->get()));
+            // guadagno sfumato (~10 ms): niente scalini mentre si muove la manopola
+            const float gT = (float) fromDb (outGain->get());
+            if (gainNow < 0.0f) gainNow = gT;
+            if (gainNow == gT) b.applyGain (gT);
+            else
+            {
+                const float kg = (float) coef (10.0, sampleRate);
+                for (int i = 0; i < n; ++i)
+                {
+                    gainNow = gT + kg * (gainNow - gT);
+                    for (int c = 0; c < nc; ++c) b.setSample (c, i, b.getSample (c, i) * gainNow);
+                }
+                if (std::abs (gainNow - gT) < 1.0e-5f) gainNow = gT;
+            }
             for (int c = 0; c < nc; ++c) for (int i = 0; i < n; ++i) outE += (double) b.getSample (c, i) * b.getSample (c, i);
             if (inE > 1.0e-7)
             {
@@ -705,8 +789,7 @@ namespace AuditionFx
             const int m = jlimit (0, 2, mode->getIndex());
             const int e = canCreate (m) ? m : 2;
             latencyMode = m;
-            declaredLatency = primeSamples + (int) std::round (DenoiseChannel::pathDelayOf (e) * sampleRate / 48000.0)
-                              + (std::abs (sampleRate - 48000.0) < 0.5 ? 0 : 4);
+            declaredLatency = primeSamples + (int) std::round (DenoiseChannel::pathDelayOf (e) * sampleRate / 48000.0 + DenoiseChannel::resampleDelay (sampleRate));
             setLatencySamples (declaredLatency.load());
         }
         int primeSamples = 0;
@@ -788,5 +871,6 @@ namespace AuditionFx
         double sampleRate = 48000.0;
         std::atomic<double> uiSampleRate { 48000.0 };   // copia letta da statusText() (thread dei messaggi)
         float lastLimit = -1.0f, reduction = 0.0f;
+        float gainNow = -1.0f;   // guadagno di uscita in corso (-1 = da impostare al primo blocco)
     };
 }

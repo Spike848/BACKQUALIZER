@@ -6,6 +6,7 @@
     Con una cartella di riferimento confronta le immagini pixel per pixel.
     Uso: BACKQUALIZER.exe --test-ui "cartella" ["cartella di riferimento"] */
 namespace juce::detail { bool dispatchNextMessageOnSystemQueue (bool returnIfNoPendingMessages); }   // JUCE: un messaggio in coda (solo test)
+#include "EffectWindowTest.h"
 
 namespace UiSelfTest
 {
@@ -34,6 +35,167 @@ namespace UiSelfTest
                 maxD = jmax (maxD, d);
             }
         return String (diffPx) + " pixel diversi su " + String (ia.getWidth() * ia.getHeight()) + ", differenza massima " + String (maxD);
+    }
+
+    /** Analizzatore e catena con dati veri: una voce sintetica passa dagli effetti (senza scheda audio), poi si
+        fotografano le tre viste, il mirino, i riquadri di ogni effetto e le schermate vuote. Misura anche il disegno. */
+    inline void liveScreens (Component& sc, MainComponent& mc, const File& dir)
+    {
+        using K = AuditionFx::Kind;
+        auto& eng = mc.getEngine();
+        auto& tracks = eng.getTracks();
+        auto feed = [&] (Track& t, int blocks)
+        {
+            AudioBuffer<float> b (2, 512);
+            MidiBuffer m;
+            static double ph = 0.0;
+            for (int k = 0; k < blocks; ++k)
+            {
+                const float env = 0.35f + 0.25f * std::sin ((float) k * 0.21f);
+                for (int i = 0; i < 512; ++i)
+                {
+                    ph += 2.0 * MathConstants<double>::pi * 208.0 / 48000.0;
+                    float v = 0.0f;
+                    for (int h = 1; h < 24; ++h) v += std::sin ((float) std::fmod (ph * h, 2.0 * MathConstants<double>::pi)) / (float) h;
+                    b.setSample (0, i, v * env); b.setSample (1, i, v * env * 0.9f);
+                }
+                for (auto& s : t.plugins) if (! s->bypassed.load()) { s->instance->processBlock (b, m); s->cpuLoad = 0.004f + 0.013f * (float) (s->uid % 4); }
+                if (k % 2 == 0) mc.refreshMetersNow();
+            }
+        };
+        auto fill = [&] (Track& t, std::initializer_list<K> kinds)
+        {
+            t.plugins.clear();
+            String err;
+            for (auto k : kinds) eng.addPlugin (t, builtinFxDescription (k), err);
+        };
+        auto set = [] (Track& t, int slot, const char* id, float v)
+        {
+            for (auto* p : t.plugins[(size_t) slot]->instance->getParameters())
+                if (auto* r = dynamic_cast<RangedAudioParameter*> (p); r != nullptr && r->getParameterID() == id) r->setValueNotifyingHost (r->convertTo0to1 (v));
+        };
+        sc.setSize (1500, 860);
+        auto& t = *tracks.front();
+        mc.selectTrack (&t);
+        for (auto& q : tracks) { q->mute = false; q->solo = false; }
+        set (t, 0, "hpOn", 1.0f); set (t, 0, "hpFreq", 90.0f); set (t, 0, "b1On", 1.0f); set (t, 0, "b1Freq", 320.0f); set (t, 0, "b1Gain", -5.0f);
+        set (t, 0, "b2On", 1.0f); set (t, 0, "b2Freq", 3200.0f); set (t, 0, "b2Gain", 6.0f); set (t, 0, "hsGain", 4.0f); set (t, 0, "hsFreq", 9000.0f);
+        set (t, 2, "boost", 6.0f);
+        feed (t, 120);
+        save (sc, dir.getChildFile ("vivo_spettro.png"));
+        mc.spectrum.pointAt ({ (float) mc.spectrum.getWidth() * 0.62f, (float) mc.spectrum.getHeight() * 0.45f });
+        save (sc, dir.getChildFile ("vivo_mirino.png"));
+        mc.spectrum.setMode (0);
+        Thread::sleep (90);
+        save (mc.spectrum, dir.getChildFile ("vivo_dissolvenza.png"));
+        Thread::sleep (200);
+        feed (t, 40);
+        save (sc, dir.getChildFile ("vivo_onda.png"));
+        mc.spectrum.setMode (2);
+        Thread::sleep (300);
+        feed (t, 20);
+        mc.spectrum.pointAt ({ (float) mc.spectrum.getWidth() - 40.0f, (float) mc.spectrum.getHeight() * 0.6f });
+        save (sc, dir.getChildFile ("vivo_curva.png"));
+        mc.spectrum.pointAt ({ -1.0f, -1.0f });
+        mc.spectrum.setMode (1);
+        Thread::sleep (300);
+
+        // tutti gli effetti, quattro alla volta
+        const std::initializer_list<K> groups[] = { { K::dynamics, K::apoEQ, K::wider, K::multiband }, { K::deesser, K::denoise, K::deepener, K::dynamicBand },
+                                                    { K::pitchCorrector, K::voiceRestore, K::autoVocoder, K::retroColor }, { K::lowControl, K::voiceClean, K::tonalBalance, K::compressor } };
+        int n = 0;
+        for (auto& gr : groups)
+        {
+            fill (t, gr);
+            if (n == 0)
+            {
+                set (t, 0, "compOn", 1.0f);
+                if (auto* a = dynamic_cast<AuditionFx::ApoEQ*> (t.plugins[1]->instance.get()))
+                    a->setConfig ("Preamp: -4 dB\nFilter: ON PK Fc 2500 Hz Gain 7 dB Q 1.4\nFilter: ON LSC Fc 120 Hz Gain -6 dB\n");
+            }
+            if (n == 1) { set (t, 3, "threshold", -45.0f); set (t, 3, "range", 12.0f); set (t, 0, "sens", 100.0f); }
+            if (n == 3) { set (t, 1, "amount", 60.0f); t.plugins[3]->bypassed = true; }
+            feed (t, 300);
+            save (*mc.chainStrip, dir.getChildFile ("catena_" + String (++n) + ".png"));
+        }
+        // plugin esterno (finto: solo la descrizione conta per il disegno), effetto escluso, catena lunga
+        {
+            FxCard c;
+            c.name = "Pro-Q 4"; c.setSize (270, 104);
+            PluginSlot s;
+            s.description.manufacturerName = "FabFilter"; s.description.pluginFormatName = "VST3";
+            c.attach (s);
+            save (c, dir.getChildFile ("catena_esterno.png"));
+        }
+
+        // costo del solo analizzatore e della sola catena
+        {
+            String log;
+            fill (t, { K::parametricEQ, K::compressor, K::hardLimiter });
+            feed (t, 20);
+            auto time = [&] (Component& c, int count)
+            {
+                Image im (Image::ARGB, c.getWidth(), c.getHeight(), true);
+                double best = 1.0e9;
+                for (int series = 0; series < 5; ++series)
+                {
+                    const auto t0 = Time::getHighResolutionTicks();
+                    for (int k = 0; k < count; ++k) { Graphics g (im); c.paintEntireComponent (g, true); }
+                    best = jmin (best, Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0) / count);
+                }
+                return String (best * 1000.0, 3) + " ms\n";
+            };
+            for (int m : { 0, 1, 2 })
+            {
+                mc.spectrum.setMode (m);
+                Thread::sleep (300);
+                mc.refreshMetersNow();
+                time (mc.spectrum, 2);
+                log << "analizzatore, vista " << m << ": " << time (mc.spectrum, 40);
+            }
+            mc.spectrum.setMode (1);
+            mc.spectrum.setPeaks (false);
+            Thread::sleep (300);
+            log << "analizzatore, spettro senza picchi: " << time (mc.spectrum, 40);
+            mc.spectrum.setPeaks (true);
+            log << "catena effetti (3 riquadri): " << time (*mc.chainStrip, 40);
+            dir.getChildFile ("prestazioni_vivo.txt").replaceWithText (log);
+        }
+
+        // schermate vuote: traccia senza effetti, analizzatore in silenzio, progetto senza tracce
+        mc.selectTrack (tracks[2].get());
+        mc.refreshMetersNow();
+        save (*mc.chainStrip, dir.getChildFile ("vuoto_catena.png"));
+        {
+            SpectrumView v;
+            v.sourceName = "Voce";
+            v.setSize (740, 560);
+            std::vector<float> zero ((size_t) SpectrumView::fftSize, 0.0f);
+            for (int k = 0; k < 3; ++k) v.pushFrame (zero.data(), 48000.0);
+            save (v, dir.getChildFile ("vuoto_analizzatore.png"));
+        }
+        // barra di stato con la CPU alta
+        for (auto [cpu, col, name] : { std::tuple { 0.12f, Palette::violet.brighter (0.25f), "stato_bassa.png" }, std::tuple { 0.63f, Palette::fireYellow, "stato_media.png" }, std::tuple { 0.91f, Palette::danger, "stato_alta.png" } })
+        {
+            struct Dark : Component { void paint (Graphics& g) override { g.fillAll (Colour (0xff0b0a11)); } } back;   // sul fondo vero della barra
+            StatusPills p;
+            back.setSize (420, 30);
+            back.addAndMakeVisible (p);
+            p.setSize (420, 30);
+            p.set ({ { "CPU " + String (cpu * 100.0f, 1) + "%", col, cpu }, { cpu > 0.5f ? "Latenza 42.0 ms" : "Latenza 12.3 ms", cpu > 0.5f ? Palette::fireYellow : Colours::transparentBlack }, { "L/R identici", Colours::transparentBlack } });
+            for (int k = 0; k < 80; ++k) p.animate (1.0f);
+            save (back, dir.getChildFile (name));
+        }
+        const auto undo = tracks.size();
+        while (! tracks.empty()) mc.removeTrackImmediately (tracks.back().get());
+        mc.refreshMetersNow();
+        save (sc, dir.getChildFile ("vuoto_1500.png"));
+        sc.setSize (800, 500);
+        mc.refreshMetersNow();
+        save (sc, dir.getChildFile ("vuoto_800.png"));
+        for (size_t k = 0; k < undo; ++k) mc.undoLast();
+        sc.setSize (1500, 860);
+        mc.refreshMetersNow();
     }
 
     /** Finestra principale in modalita' anteprima, a varie dimensioni, con livelli finti sui meter. */
@@ -101,6 +263,33 @@ namespace UiSelfTest
             mc->undoLast();
             log << "annulla di nuovo: tracce " << (int) tracks.size() << "\n";
             dir.getChildFile ("annulla.txt").replaceWithText (log);
+        }
+
+        // accensione dalla finestra di un effetto: stesso bypass e stesso annulla della finestra principale
+        {
+            String log;
+            auto& t = *tracks.front();
+            for (auto& s : t.plugins)
+            {
+                if (dynamic_cast<AuditionFx::EffectBase*> (s->instance.get()) == nullptr) continue;
+                mc->openPluginWindow (*s, t.name);
+                auto* fe = dynamic_cast<AuditionFx::EditorBase*> (s->instance->getActiveEditor());
+                if (fe == nullptr) { log << "ERRORE: finestra non aperta\n"; break; }
+                const bool start = s->bypassed.load();
+                auto state = [&] { return String (s->bypassed.load() ? "spento" : "acceso"); };
+                log << s->description.name << ": " << state();
+                fe->powerBtn.onClick(); const bool toggled = s->bypassed.load() != start;  log << ", dalla finestra: " << state();
+                mc->undoLast();         const bool undone = s->bypassed.load() == start;   log << ", annulla: " << state();
+                mc->redoLast();         const bool redone = s->bypassed.load() != start;   log << ", ripeti: " << state();
+                mc->undoLast();
+                mc->setLocked (true);
+                fe->powerBtn.onClick(); const bool kept = s->bypassed.load() == start;     log << ", col blocco: " << state();
+                mc->setLocked (false);
+                log << (toggled && undone && redone && kept ? "\nok\n" : "\nERRORE\n");
+                if (auto* w = dynamic_cast<DocumentWindow*> (fe->getTopLevelComponent())) w->closeButtonPressed();
+                break;
+            }
+            dir.getChildFile ("accensione.txt").replaceWithText (log);
         }
 
         // trascinamento degli effetti: riordino nella traccia, spostamento su un'altra traccia, annulla/ripeti
@@ -242,6 +431,8 @@ namespace UiSelfTest
             dir.getChildFile ("prestazioni.txt").replaceWithText (log);
         }
 
+        liveScreens (sc, *mc, dir);
+
         // avvio progressivo: riapertura della sessione con i plugin caricati uno alla volta
         dir.getChildFile ("avvio.txt").replaceWithText (mc->testProgressiveLoad (dir.getChildFile ("prova.bmlive")));
 
@@ -295,6 +486,8 @@ namespace UiSelfTest
             save (*ed, dir.getChildFile (name)); names.add (name);
             inst->editorBeingDeleted (ed.get());
         }
+
+        dir.getChildFile ("comandi.txt").replaceWithText (EffectWindowTest::run (dir, [] (Component& c, const File& f) { save (c, f); }));
 
         String log;
         for (auto& n : names)

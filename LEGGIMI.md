@@ -80,7 +80,7 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - Il cavo virtuale VB-Audio compare tra le uscite anche quando la scheda principale usa ASIO: scegli "CABLE Input -> CABLE Output" e l'audio arriva su CABLE Output (da usare come microfono in Discord, OBS...).
 - Tutti i dispositivi di Windows sono disponibili come ingressi/uscite aggiuntivi; se un driver rifiuta il dispositivo viene provato il successivo (prima la modalita' a bassa latenza).
 
-## Novita' (prossima versione)
+## Novita' 1.2.0
 
 - Nuovo effetto integrato **Restauro voce**, per le voci registrate male (telefono, Zoom/Discord, audio a 8 kHz, microfono economico, eco, picchi distorti):
   - capisce da solo quali frequenze mancano e le ricrea dalla voce stessa: bassi attenuati riportati su (se la voce vera c'e' ancora sopra il rumore) e quelli spariti rigenerati dalle armoniche (solo sopra la nota fondamentale), bande dei medi sparite riempite, alti ricostruiti fino a 20 kHz;
@@ -88,8 +88,36 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
   - toglie il rumore (DeepFilterNet 3) e ricostruisce i picchi tagliati; una voce gia' pulita esce invariata;
   - algoritmi Studio, Naturale, Delicata e Solo ricostruzione; Mix generale e per bassi, medi e alti; spettro prima/dopo nella finestra.
 - Prova a scatola chiusa del restauro: `--test-plugin "sessione" "interno:bq-voice-restore" "log.txt" restauro "voce.wav"` con `BQ_DEGRADE` (telefono, zoom, lp4k, mic, codec, buco, rumore, eco, clip, fondo). Al posto di `interno:...` si puo' dare `file:percorso\del\plugin.vst3` per provare nello stesso modo un plugin esterno.
+- Altri cinque effetti integrati (ora sono 18):
+  - **Vocoder intelligente**: accordi costruiti dalla voce stessa nella tonalita' scelta, senza portante esterna, latenza zero;
+  - **Colore retro**: colore lo-fi a moduli (rumore, oscillazione, distorsione, digitale, spazio, perdita, eco), 1,3 ms;
+  - **Controllo bassi**: compressore della banda bassa ed enhancer armonico, latenza zero;
+  - **Pulisci voce**: riduzione rumore a 6 bande, latenza zero;
+  - **Equilibrio tonale**: bilanciamento tonale adattivo, 64 campioni (1,3 ms a 48 kHz).
+- **Effetti integrati: comandi senza click**: muovere una manopola, un menu o un pulsante non produce piu' scatti nell'audio, con qualsiasi buffer. A comandi fermi il suono non cambia, tranne le correzioni qui sotto.
+  - `"BACKQUALIZER.exe" --test-fx-audit "risultato.txt" ["nome effetto"]`: muove tutti i comandi di ogni effetto e segnala click, NaN, ritardo dichiarato diverso da quello vero e CPU.
+  - Compressore a banda singola: "Rilevatore pulito" (niente distorsione sui bassi, riduzione esatta). I progetti salvati prima restano col rilevatore classico.
+  - Limitatore rigido: "Picco effettivo" tiene davvero i picchi tra un campione e l'altro (a latenza zero solo in parte).
+  - Compressore di banda: filtro corretto con bande strette o riduzioni profonde. Voce profonda: voci sotto 80 Hz non piu' ruvide, acuti puliti.
+  - Riduzione rumore: conversione di frequenza pulita a 44,1 e 96 kHz; motore spettrale piu' delicato con la voce.
+  - Equilibrio tonale: circa un quinto della CPU di prima.
+- **Finestre degli effetti**: misure IN e OUT vere (sinistra e destra, dB, picco tenuto, rosso oltre 0 dB, clic per azzerare), barre continue e fluide, nomi delle manopole leggibili sotto l'anello.
+- **Grafica rifatta** (stesso suono): finestre degli effetti nello stile della finestra principale (notte viola, vetro scuro, arancio), manopole con anello continuo, numeri nitidi, comandi raggruppati in riquadri; finestra principale piu' ordinata (scala in dB nell'analizzatore, catena effetti piu' leggera, niente testi tagliati); impostazioni audio, elenco plugin, messaggi e menu nello stesso stile.
+  - `"BACKQUALIZER.exe" --test-dialogs "cartella"`: fotografa finestre secondarie, menu e messaggi con dati finti.
+- **Interfaccia: la luce e' il segnale** (stesso suono). Arancio = quello che regoli, viola = quello che il programma misura, rosso solo per clip e muto. In silenzio tutto e' calmo.
+  - Finestre degli effetti: accensione, confronto **A/B** (clic destro: copia sull'altro), **Reset** annullabile. Clic su un numero per scrivere il valore ("2k5", "-12 dB"); Maiusc mentre trascini = regolazione fine. Puntatore con frequenza e dB sullo spettro. Posizione della finestra ricordata.
+  - Colonne: clic sul valore di fader e pan per scriverlo; tacca a 0 dB.
+  - Catena effetti: ogni scheda mostra la curva vera, la riduzione, la nota, CPU e latenza. Analizzatore: frequenza, nota e dB sotto il puntatore, pulsante "Picchi".
+  - Equalizzatore: il punto non salta quando lo prendi di lato; doppio clic accende anche le bande spente. Esc chiude le finestre secondarie, Invio = Salva.
+  - Animazioni spente se lo sono in Windows ("Effetti di animazione").
+  - `"BACKQUALIZER.exe" --test-interaction "risultato.txt" ["parti"]`: prova i comandi con mouse e tastiera finti. `--test-strips "cartella"`: prova le colonne.
+- **Interfaccia rifinita** (stesso suono): grafici degli effetti con lo stesso riquadro (legenda, frequenze e dB fuori dal disegno), un nome solo per ogni comando ("Uscita", "Mix", "Riduzione massima"), accenti veri, suggerimento su ogni comando, menu di aggiunta raggruppato. Con tante tracce e finestra larga l'analizzatore scende in basso a destra.
+- **Consumi in secondo piano**: finestra coperta, ridotta a icona, nella tray, su un altro desktop, con schermo spento o PC bloccato = niente disegno e niente GPU; finestra che si vede = fotogrammi pieni, anche se stai usando un altro programma; in silenzio non si ridisegna. L'audio non cambia mai (`WindowActivity.h`).
+  - `"BACKQUALIZER.exe" --test-background "risultato.txt" ["filtro"]`: misura CPU e GPU nei vari stati. Va fatta con lo schermo acceso.
+  - Risolta una caduta rara con la scheda grafica sotto sforzo (`CachedImage.h`: niente rilettura delle immagini dalla GPU).
+- **Una finestra di effetto alla volta**: aprire un effetto chiude la finestra di quello di prima (anche plugin esterni e altre tracce). Ognuna si riapre dove l'avevi lasciata.
 
-Novita' 1.1.0
+## Novita' 1.1.0
 
 - Grafica piu' moderna e leggibile (carattere Segoe UI, contrasti piu' alti, anello giallo sul controllo selezionato da tastiera, nomi leggibili dai lettori di schermo).
 - Equalizer APO si trova ora in Preset... -> Equalizer APO.

@@ -1,26 +1,35 @@
 #pragma once
+#include "NumberFont.h"
 // Stile delle finestre degli effetti integrati, ispirato ai plugin "dopaminici" (metaTune di Slate Digital):
-// fondo grafite con una lastra diagonale, manopole fisiche con anello di LED e valore su display a 7 segmenti,
+// notte viola con scie arancio e viola come la finestra principale, lastre di vetro scuro, manopole con anello luminoso continuo,
 // pulsanti a pillola che si accendono e lampeggiano quando vengono premuti, tutto che si illumina con l'audio
 // che passa nell'effetto (intensita' letta dalla proprieta' "bq.glow" della finestra dell'effetto).
 // (incluso da AuditionEffects.h prima delle interfacce degli effetti)
+
+/** Vero se in Windows gli effetti di animazione sono spenti (WinUtil.cpp). */
+bool bqReduceMotion();
 
 namespace AuditionFx
 {
     /** Colori delle finestre degli effetti (nascondono quelli globali dentro AuditionFx). */
     namespace Palette
     {
-        const Colour background   { 0xff141416 };
-        const Colour panel        { 0xff1a1a1d };
-        const Colour panelLight   { 0xff2c2c30 };   // LED e binari spenti
-        const Colour outline      { 0xff3a3a3f };   // bordi dei pannelli
-        const Colour grid         { 0xff26262a };
+        const Colour background   { 0xff0d0b12 };   // notte viola, come la finestra principale
+        const Colour panel        { 0xff15121d };
+        const Colour panelLight   { 0xff272233 };   // LED e binari spenti
+        const Colour outline      { 0xff352e47 };   // bordi dei pannelli
+        const Colour grid         { 0xff211d2c };
         const Colour text         { 0xffffffff };
-        const Colour textDim      { 0xffa3a3a8 };
+        const Colour textDim      { 0xffaaa3b8 };
         const Colour focus        { 0xffffd34d };
+        const Colour violet       { 0xff9a5cff };   // seconda tinta, quella del master
+        // due colori, due compiti: arancio = quello che si regola, viola = quello che il programma misura
+        const Colour measureDeep  { 0xff5a35b0 };
+        const Colour measure      { 0xffa46cff };
+        const Colour measureLight { 0xffd9c6ff };
         const Colour accent       { 0xffff7a1a };   // arancio fuoco
         const Colour accentLight  { 0xffffb357 };
-        const Colour accentDeep   { 0xffc0260e };   // inizio dell'anello (rosso brace)
+        const Colour accentDeep   { 0xffe05a14 };   // inizio dell'anello (brace)
         const Colour fireRed      { 0xffff4d12 };
         const Colour fireOrange   { 0xffff7a1a };
         const Colour fireYellow   { 0xffffb347 };
@@ -42,26 +51,26 @@ namespace AuditionFx
             setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
             setColour (Slider::textBoxBackgroundColourId, Colours::transparentBlack);
             setColour (Slider::textBoxHighlightColourId, accent.withAlpha (0.5f));
-            setColour (TextEditor::backgroundColourId, Colour (0xff0b0b0d));
+            setColour (TextEditor::backgroundColourId, Colour (0xff0b0a0f));
             setColour (TextEditor::textColourId, text);
             setColour (TextEditor::outlineColourId, outline);
             setColour (TextEditor::focusedOutlineColourId, accent);
             setColour (TextEditor::highlightColourId, accent.withAlpha (0.45f));
             setColour (CaretComponent::caretColourId, accent);
-            setColour (ComboBox::backgroundColourId, Colour (0xff1d1d20));
+            setColour (ComboBox::backgroundColourId, Colour (0xff1d1a28));
             setColour (ComboBox::textColourId, accentLight);
             setColour (ComboBox::outlineColourId, outline);
             setColour (ComboBox::arrowColourId, accent);
-            setColour (PopupMenu::backgroundColourId, Colour (0xff1a1a1d));
+            setColour (PopupMenu::backgroundColourId, Colour (0xff1a1724));
             setColour (PopupMenu::textColourId, text);
             setColour (PopupMenu::highlightedBackgroundColourId, accent.withAlpha (0.3f));
             setColour (PopupMenu::highlightedTextColourId, accentLight);
             setColour (ToggleButton::textColourId, text);
             setColour (ToggleButton::tickColourId, accent);
-            setColour (TooltipWindow::backgroundColourId, Colour (0xff1d1d20));
+            setColour (TooltipWindow::backgroundColourId, Colour (0xff1d1a28));
             setColour (TooltipWindow::textColourId, text);
             setColour (TooltipWindow::outlineColourId, outline);
-            setColour (TextButton::buttonColourId, Colour (0xff232326));
+            setColour (TextButton::buttonColourId, Colour (0xff231f30));
             setColour (TextButton::textColourOffId, text);
             setColour (TextButton::buttonOnColourId, accent);
             setColour (TextButton::textColourOnId, Colours::white);
@@ -78,7 +87,7 @@ namespace AuditionFx
         Label* createSliderTextBox (Slider& s) override
         {
             auto* l = LookAndFeel_V4::createSliderTextBox (s);
-            l->setFont (Font (uiFont (13.0f)));
+            l->setFont (numberFont (14.0f));
             return l;
         }
 
@@ -115,181 +124,167 @@ namespace AuditionFx
         {
             using namespace Palette;
             const auto c = t < 0.5f ? accentDeep.interpolatedWith (accent, t * 2.0f) : accent.interpolatedWith (Colour (0xffffd9a0), (t - 0.5f) * 2.0f);
-            return c.brighter (0.35f * glow);
+            return c.interpolatedWith (accentLight, 0.35f * glow);
+        }
+        /** Come ledColour, per le misure. */
+        static Colour measureColour (float t, float glow)
+        {
+            using namespace Palette;
+            const auto c = t < 0.5f ? measureDeep.interpolatedWith (measure, t * 2.0f) : measure.interpolatedWith (measureLight, (t - 0.5f) * 2.0f);
+            return c.interpolatedWith (measureLight, 0.35f * glow);
         }
 
-        // ---------------------------------------------------------------- display a 7 segmenti
-        static float sevenSegWidth (const String& s, float h)
-        {
-            float w = 0.0f;
-            for (auto ch : s) w += (ch == '.' || ch == ':') ? h * 0.2f : ch == ' ' ? h * 0.3f : h * 0.62f;
-            return w;
-        }
-        static void drawSevenSeg (Graphics& g, const String& s, float x, float yTop, float h, Colour c, float glow, bool ghosts = true)
-        {
-            static const uint8 mask[10] = { 0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f };   // bit 0..6 = a..g
-            const float W = h * 0.5f, t = jmax (1.4f, h * 0.12f), r = t * 0.5f;
-            Path lit, ghost;
-            for (auto ch : s)
-            {
-                if (ch == '.' || ch == ':')
-                {
-                    const float dx = x + h * 0.06f;
-                    lit.addEllipse (dx, yTop + h - t, t, t);
-                    if (ch == ':') lit.addEllipse (dx, yTop + h * 0.3f, t, t);
-                    x += h * 0.2f;
-                    continue;
-                }
-                if (ch == ' ') { x += h * 0.3f; continue; }
-                int m = 0;
-                if (ch >= '0' && ch <= '9') m = mask[ch - '0'];
-                else if (ch == '-') m = 0x40;
-                else if (ch == '+') m = 0x40;
-                const float hx = x + t * 0.6f, hw = W - t * 1.2f, vh = h * 0.5f - t * 1.0f;
-                const Rectangle<float> seg[7] = {
-                    { hx, yTop, hw, t },                                   // a
-                    { x + W - t, yTop + t * 0.5f + r * 0.4f, t, vh },     // b
-                    { x + W - t, yTop + h * 0.5f + r * 0.6f, t, vh },     // c
-                    { hx, yTop + h - t, hw, t },                           // d
-                    { x, yTop + h * 0.5f + r * 0.6f, t, vh },             // e
-                    { x, yTop + t * 0.5f + r * 0.4f, t, vh },             // f
-                    { hx, yTop + h * 0.5f - t * 0.5f, hw, t } };          // g
-                for (int k = 0; k < 7; ++k)
-                    ((m >> k) & 1 ? lit : ghost).addRoundedRectangle (seg[k], r);
-                x += h * 0.62f;
-            }
-            const auto sh = AffineTransform::shear (-0.09f, 0.0f).translated (0.09f * (yTop + h), 0.0f);
-            lit.applyTransform (sh); ghost.applyTransform (sh);
-            if (ghosts) { g.setColour (c.withAlpha (0.06f)); g.fillPath (ghost); }
-            g.setColour (Palette::accent.withAlpha (0.10f + 0.25f * glow));
-            g.strokePath (lit, PathStrokeType (t * 1.3f));
-            g.setColour (c);
-            g.fillPath (lit);
-        }
-        /** Testo di un valore ("-24.0 dB"): cifre a 7 segmenti e unita' piccola accanto, centrato in r. */
-        static void drawValue (Graphics& g, const String& txt, Rectangle<float> r, float h, Colour c, float glow)
+        // ---------------------------------------------------------------- valori
+        /** Testo di un valore ("-24.0 dB"): numero grande e nitido, unita' piccola accanto, centrato in r. h = altezza delle cifre. */
+        static void drawValue (Graphics& g, const String& txt, Rectangle<float> r, float h, Colour c, float)
         {
             int n = 0;
             while (n < txt.length() && String ("0123456789.-+:").containsChar (txt[n])) ++n;
-            const auto num = txt.substring (0, n).trimEnd(), unit = txt.substring (n).trim();
+            auto num = txt.substring (0, n).trimEnd();
+            const auto unit = txt.substring (n).trim();
+            if (num.startsWithChar ('-') && num.length() > 1 && ! num.containsAnyOf ("123456789")) num = num.substring (1);   // "-0.0" si legge 0.0
+            auto numFont  = [] (float hh) { return numberFont (hh * 1.42f, true); };
+            auto unitFont = [] (float hh) { return numberFont (jmax (11.0f, hh * 0.80f)); };
             if (num.isEmpty() || num == "-")
             {
-                g.setColour (c); g.setFont (uiFont (h * 0.95f, Font::bold));
+                g.setColour (c); g.setFont (numFont (h * 0.8f));
                 g.drawFittedText (txt, r.toNearestInt(), Justification::centred, 1, 0.7f);
                 return;
             }
-            const Font uf (uiFont (jmax (8.0f, h * 0.55f)));
-            auto measure = [&] (float hh) { return sevenSegWidth (num, hh) + (unit.isEmpty() ? 0.0f : 3.0f + GlyphArrangement::getStringWidth (Font (uiFont (jmax (8.0f, hh * 0.55f))), unit)); };
-            while (h > 7.0f && measure (h) > r.getWidth()) h *= 0.92f;
-            const float w = measure (h);
-            const float x0 = r.getCentreX() - w * 0.5f, y0 = r.getCentreY() - h * 0.5f;
-            drawSevenSeg (g, num, x0, y0, h, c, glow);
+            float nw = 0.0f, uw = 0.0f;
+            auto measure = [&] (float hh)
+            {
+                nw = GlyphArrangement::getStringWidth (numFont (hh), num);
+                uw = unit.isEmpty() ? 0.0f : GlyphArrangement::getStringWidth (unitFont (hh), unit) + 2.0f;
+                return nw + uw;
+            };
+            while (h > 6.5f && measure (h) > r.getWidth()) h *= 0.94f;
+            const float w = measure (h), x0 = r.getCentreX() - w * 0.5f, base = r.getCentreY() + h * 0.5f;
+            g.setColour (c);
+            g.setFont (numFont (h));
+            g.drawSingleLineText (num, roundToInt (x0), roundToInt (base));
             if (unit.isNotEmpty())
             {
-                g.setColour (c.withMultipliedAlpha (0.75f));
-                g.setFont (uiFont (jmax (8.0f, h * 0.55f)));
-                g.drawText (unit, Rectangle<float> (x0 + sevenSegWidth (num, h) + 3.0f, y0, 80.0f, h + 1.0f), Justification::bottomLeft);
+                g.setColour (c.withMultipliedAlpha (0.62f));
+                g.setFont (unitFont (h));
+                g.drawSingleLineText (unit, roundToInt (x0 + nw + 2.0f), roundToInt (base));
             }
         }
 
         // ---------------------------------------------------------------- manopola fisica con anello di LED
+        static constexpr int captionH = 18;   // riga del nome sotto la manopola, uguale per tutte le misure
+        static Font captionFont (bool big) { return Font (big ? FontOptions ("Segoe UI Semibold", 14.0f, Font::plain) : uiFont (12.5f)); }
+        /** Cerchio della manopola dentro la sua cella: il nome sta sotto, leggibile (dentro al tappo era di 8 punti). */
+        static Rectangle<float> knobCircle (Rectangle<float> b, const Slider& s)
+        {
+            const bool big = s.getProperties().contains ("bq.big");
+            const float label = s.getProperties().contains ("bq.name") ? (float) captionH : 0.0f;
+            const float d = jmax (20.0f, jmin (b.getWidth() * 0.92f, b.getHeight() * 0.98f - label, big ? 156.0f : 104.0f));
+            // la base del cerchio cade su un pixel intero: i nomi di manopole vicine stanno sulla stessa riga
+            const float base = std::round (b.getCentreY() - label * 0.5f + d * 0.5f);
+            return { b.getCentreX() - d * 0.5f, base - d, d, d };
+        }
+
+        /** Raggio dell'anello luminoso (anche per le scintille). R = meta' del cerchio meno un pixel. */
+        static float ringRadius (float R) { return R * 0.845f; }
+
         void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider& s) override
         {
             using namespace Palette;
             auto b = Rectangle<int> (x, y, w, h).toFloat();
-            const float d = jmin (jmin (b.getWidth(), b.getHeight()) * 0.9f, s.getProperties().contains ("bq.big") ? 156.0f : 104.0f);
-            const float R = d * 0.5f - 1.0f;
-            const auto c = b.getCentre();
+            const auto circle = knobCircle (b, s);
+            const float d = circle.getWidth(), R = d * 0.5f - 1.0f;
+            const auto c = circle.getCentre();
             if (auto* ap = s.getProperties().getVarPointer ("bq.pos")) pos = (float) (double) *ap;   // posizione animata
             const float ang = a0 + pos * (a1 - a0);
             const bool on = s.isEnabled(), hot = s.isMouseOverOrDragging();
             const float glow = on ? glowOf (s) : 0.0f;
-            const float phase = phaseOf (s);
             auto pt = [&] (float rr, float a) { return Point<float> (c.x + rr * std::sin (a), c.y - rr * std::cos (a)); };
 
             // alone che pulsa con l'audio
             if (on && (glow > 0.02f || hot))
             {
-                const float a = jmin (0.65f, 0.08f + 0.45f * glow + (hot ? 0.10f : 0.0f) + (s.isMouseButtonDown() ? 0.22f : 0.0f));
+                const float a = jmin (0.65f, 0.50f * glow + (hot ? 0.16f : 0.0f) + (s.isMouseButtonDown() ? 0.22f : 0.0f));
                 ColourGradient halo (accent.withAlpha (a), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.0f, c.y, true);
                 halo.addColour (0.55, accent.withAlpha (a * 0.6f));
                 g.setGradientFill (halo);
                 g.fillEllipse (Rectangle<float> (R * 2.0f, R * 2.0f).withCentre (c));
             }
-            // corpo esterno (ghiera)
-            const auto body = Rectangle<float> (R * 1.86f, R * 1.86f).withCentre (c);
-            g.setColour (Colours::black.withAlpha (0.55f));
-            g.fillEllipse (body.translated (0.0f, R * 0.05f).expanded (1.5f));
-            g.setGradientFill (ColourGradient (Colour (0xff3c3c41), c.x, body.getY(), Colour (0xff141416), c.x, body.getBottom(), false));
-            g.fillEllipse (body);
-            g.setColour (hot && on ? accent.withAlpha (0.55f) : Colour (0x22ffffff));
-            g.drawEllipse (body.reduced (0.5f), 1.0f);
-            // canale scuro dei LED
-            const float rr = R * 0.78f, tw = R * 0.22f;
-            Path trough; trough.addCentredArc (c.x, c.y, rr, rr, 0.0f, a0 - 0.06f, a1 + 0.06f, true);
-            g.setColour (Colour (0xff0c0c0e));
-            g.strokePath (trough, PathStrokeType (tw, PathStrokeType::curved, PathStrokeType::rounded));
-            // LED: dal valore 0 (se il range lo comprende) o dall'inizio fino al valore
+            // anello: canale scuro continuo e arco luminoso fino al valore (dallo zero, se il range lo comprende)
+            const float rr = ringRadius (R), tw = jmax (3.0f, R * 0.105f);
+            auto arc = [&] (float f, float t) { Path p; p.addCentredArc (c.x, c.y, rr, rr, 0.0f, f, t, true); return p; };
+            auto pen = [] (float t) { return PathStrokeType (t, PathStrokeType::curved, PathStrokeType::rounded); };
+            const auto full = arc (a0, a1);
+            g.setColour (Colour (0xff060409)); g.strokePath (full, pen (tw + 2.4f));
+            g.setColour (Colour (0xff272134)); g.strokePath (full, pen (tw));
             float from = a0;
-            if (s.getMinimum() < 0.0 && s.getMaximum() > 0.0) from = a0 + (float) s.valueToProportionOfLength (0.0) * (a1 - a0);
-            const int n = jlimit (22, 46, (int) (d / 2.6f));
+            const bool bipolar = s.getMinimum() < 0.0 && s.getMaximum() > 0.0;
+            if (bipolar) from = a0 + (float) s.valueToProportionOfLength (0.0) * (a1 - a0);
             const float lo = jmin (from, ang), hi = jmax (from, ang);
-            const float th = jmax (1.4f, R * 0.05f);
-            int tip = -1; float tipD = 1.0e9f;
-            for (int i = 0; i < n; ++i)
+            if (hi - lo > 0.004f)
             {
-                const float t = (float) i / (float) (n - 1), a = a0 + t * (a1 - a0);
-                const bool l = a >= lo - 0.001f && a <= hi + 0.001f && hi - lo > 0.001f;
-                const auto p1 = pt (rr - tw * 0.30f, a), p2 = pt (rr + tw * 0.30f, a);
-                if (l && on)
+                const auto lit = arc (lo, hi);
+                if (on)
                 {
-                    // scintillio: un'onda di luce corre lungo l'anello quando passa audio
-                    const float wave = 0.5f + 0.5f * std::sin (phase * 7.0f - t * 10.0f);
-                    const auto col = ledColour (t, glow * (0.6f + 0.4f * wave));
-                    g.setColour (col.withAlpha ((0.14f + 0.34f * glow * wave) * (hot ? 1.4f : 1.0f)));
-                    g.drawLine ({ p1, p2 }, th * 3.0f);
-                    g.setColour (col);
-                    if (std::abs (a - ang) < tipD) { tipD = std::abs (a - ang); tip = i; }
+                    if (const float a = 0.26f * glow + (hot ? 0.14f : 0.0f); a > 0.01f) { g.setColour (accent.withAlpha (a)); g.strokePath (lit, pen (tw * 2.5f)); }
+                    ColourGradient grad (ledColour (0.0f, glow), c.x - rr, 0.0f, ledColour (1.0f, glow), c.x + rr, 0.0f, false);
+                    grad.addColour (0.5, ledColour (0.5f, glow));
+                    g.setGradientFill (grad);
                 }
-                else g.setColour (l ? textDim.darker (0.3f) : Colour (0xff2a2a2e));
-                g.drawLine ({ p1, p2 }, th);
+                else g.setColour (textDim.withAlpha (0.45f));
+                g.strokePath (lit, pen (tw));
             }
-            if (tip >= 0 && on)
+            if (bipolar)
             {
-                // la punta dell'anello brilla come una cometa
-                const auto tp = pt (rr, a0 + (float) tip / (float) (n - 1) * (a1 - a0));
-                const float bs = tw * (0.9f + 0.6f * glow);
-                g.setGradientFill (ColourGradient (Colour (0xffffe6c4).withAlpha (0.75f), tp.x, tp.y, accent.withAlpha (0.0f), tp.x + bs, tp.y, true));
-                g.fillEllipse (Rectangle<float> (bs * 2.0f, bs * 2.0f).withCentre (tp));
+                g.setColour (Colour (0x66ffffff));   // tacca dello zero
+                g.drawLine ({ pt (rr - tw * 0.5f, from), pt (rr + tw * 0.5f, from) }, 1.2f);
             }
-            // tappo interno con il puntino che gira
-            const float rc = R * 0.63f;
-            const auto cap = Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c);
-            g.setColour (Colours::black.withAlpha (0.6f));
-            g.fillEllipse (cap.expanded (2.0f).translated (0.0f, 1.5f));
-            g.setGradientFill (ColourGradient (Colour (0xff2b2b2f), c.x, cap.getY(), Colour (0xff0d0d0f), c.x, cap.getBottom(), false));
+            if (on)
+            {
+                // punta dell'arco: un punto chiaro, che diventa luce solo con l'audio o sotto il mouse
+                const auto tp = pt (rr, ang);
+                const float shine = jmax (hot ? 0.75f : 0.0f, jmin (0.9f, glow * 1.6f));
+                const float room = jmin (c.x - b.getX(), c.y - b.getY(), b.getRight() - c.x) - rr;
+                const float bs = jmin (room, tw * (1.5f + 0.9f * glow + (hot ? 0.3f : 0.0f)));
+                if (shine > 0.01f)
+                {
+                    g.setGradientFill (ColourGradient (Colour (0xffffe6c4).withAlpha (shine), tp.x, tp.y, accent.withAlpha (0.0f), tp.x + bs, tp.y, true));
+                    g.fillEllipse (Rectangle<float> (bs * 2.0f, bs * 2.0f).withCentre (tp));
+                }
+                g.setColour (accentLight.interpolatedWith (Colour (0xfffff6ea), jmax (0.35f, shine))); g.fillEllipse (Rectangle<float> (tw * 0.62f, tw * 0.62f).withCentre (tp));
+            }
+            // tappo: disco scuro satinato con ombra, riflesso in alto e indice che gira
+            const float rc = R * 0.68f;
+            const auto cap = Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c), body = cap;
+            for (int k = 3; k > 0; --k)
+            {
+                g.setColour (Colours::black.withAlpha (0.16f));
+                g.fillEllipse (cap.expanded ((float) k * 1.2f).translated (0.0f, R * 0.03f * (float) k));
+            }
+            g.setGradientFill (ColourGradient (Colour (0xff463d58), c.x, cap.getY(), Colour (0xff120e1a), c.x, cap.getBottom(), false));
             g.fillEllipse (cap);
+            g.setGradientFill (ColourGradient (Colour (0xff2c2639), c.x, cap.getY(), Colour (0xff15111e), c.x, cap.getBottom(), false));
+            g.fillEllipse (cap.reduced (jmax (1.2f, R * 0.035f)));
+            if (hot && on) { g.setColour (accent.withAlpha (0.5f)); g.drawEllipse (cap.reduced (0.6f), 1.2f); }
             {
-                Path rim; rim.addCentredArc (c.x, c.y, rc - 0.8f, rc - 0.8f, 0.0f, -1.2f, 1.2f, true);
-                g.setColour (Colour (0x26ffffff));
-                g.strokePath (rim, PathStrokeType (1.2f));
+                const Line<float> hand (pt (rc * 0.80f, ang), pt (rc * 0.93f, ang));
+                g.setColour (on ? accentLight.brighter (0.3f * glow) : textDim.withAlpha (0.6f));
+                Path hp; hp.startNewSubPath (hand.getStart()); hp.lineTo (hand.getEnd());
+                g.strokePath (hp, pen (jmax (2.0f, R * 0.055f)));
             }
-            const auto dot = pt (rc + (rr - tw * 0.5f - rc) * 0.5f + 0.5f, ang);
-            const float ds = jmax (3.0f, R * 0.07f);
-            if (on) { g.setColour (accent.withAlpha (0.35f + 0.4f * glow)); g.fillEllipse (Rectangle<float> (ds * 2.6f, ds * 2.6f).withCentre (dot)); }
-            g.setColour (on ? accentLight.brighter (0.3f * glow) : textDim);
-            g.fillEllipse (Rectangle<float> (ds, ds).withCentre (dot));
 
-            // valore (7 segmenti) e nome dentro al tappo
+            // valore dentro al tappo, nome sotto la manopola
             const auto name = s.getProperties()["bq.name"].toString();
-            const float vh = jlimit (9.0f, 30.0f, rc * 0.42f);
-            auto vr = Rectangle<float> (rc * 1.62f, vh + 2.0f).withCentre ({ c.x, c.y - (name.isNotEmpty() ? rc * 0.16f : 0.0f) });
+            const float vh = jlimit (8.0f, 30.0f, rc * 0.40f);
+            auto vr = Rectangle<float> (rc * 1.52f, vh + 2.0f).withCentre (c);
             drawValue (g, s.getTextFromValue (s.getValue()), vr, vh, on ? Colour (0xfffff3e6) : textDim, glow);
             if (name.isNotEmpty())
             {
                 g.setColour (on ? text.withAlpha (0.85f) : textDim);
-                g.setFont (uiFont (jlimit (8.5f, 14.0f, rc * 0.24f)));
-                g.drawFittedText (name, Rectangle<float> (rc * 1.6f, rc * 0.42f).withCentre ({ c.x, c.y + rc * 0.40f }).toNearestInt(), Justification::centred, 2, 0.75f);
+                Font f (captionFont (s.getProperties().contains ("bq.big")));
+                if (const float nw = GlyphArrangement::getStringWidth (f, name); nw > b.getWidth()) f.setHorizontalScale (jmax (0.7f, b.getWidth() / nw));
+                g.setFont (f);
+                g.drawSingleLineText (name, roundToInt (b.getCentreX()), roundToInt (circle.getBottom()) + 14, Justification::horizontallyCentred);
             }
             if (s.hasKeyboardFocus (false))
             {
@@ -298,53 +293,47 @@ namespace AuditionFx
             }
         }
 
-        // ---------------------------------------------------------------- barre a LED
-        /** Barra a LED: frac di riempimento da sinistra (o da destra con fromRight). */
+        // ---------------------------------------------------------------- barre
         static void ledBar (Graphics& g, Rectangle<float> r, float lo, float hi, float glow, bool enabled = true)
         {
-            using namespace Palette;
-            g.setColour (Colour (0xff0b0b0d));
-            g.fillRoundedRectangle (r.expanded (2.0f), 3.0f);
-            const float seg = jlimit (3.0f, 7.0f, r.getHeight() * 0.55f), gap = jmax (1.5f, seg * 0.35f);
-            const int n = jmax (4, (int) ((r.getWidth() + gap) / (seg + gap)));
-            const float sw = (r.getWidth() - gap * (float) (n - 1)) / (float) n;
-            for (int i = 0; i < n; ++i)
-            {
-                const float t0 = (float) i / (float) n, t1 = (float) (i + 1) / (float) n;
-                const bool l = t1 > lo + 0.0001f && t0 < hi - 0.0001f;
-                auto cell = Rectangle<float> (r.getX() + (float) i * (sw + gap), r.getY(), sw, r.getHeight());
-                if (l && enabled)
-                {
-                    const auto col = ledColour ((t0 + t1) * 0.5f, glow);
-                    g.setColour (col.withAlpha (0.18f + 0.25f * glow)); g.fillRoundedRectangle (cell.expanded (1.5f), 2.0f);
-                    g.setColour (col);
-                }
-                else g.setColour (l ? textDim.darker (0.4f) : Colour (0xff27272b));
-                g.fillRoundedRectangle (cell, 1.5f);
-            }
+            solidBar (g, r, lo, hi, glow, enabled, false);
         }
         static void ledBarV (Graphics& g, Rectangle<float> r, float lo, float hi, float glow, bool enabled = true)
         {
+            solidBar (g, r, lo, hi, glow, enabled, true);
+        }
+        /** Barra continua (niente quadratini): canale scuro, riempimento sfumato da lo a hi, alone con l'audio.
+            Viola se misura qualcosa, arancio se e' un comando (control). */
+        static void solidBar (Graphics& g, Rectangle<float> r, float lo, float hi, float glow, bool enabled, bool vertical, bool control = false)
+        {
             using namespace Palette;
-            g.setColour (Colour (0xff0b0b0d));
-            g.fillRoundedRectangle (r.expanded (2.0f), 3.0f);
-            const float seg = 4.0f, gap = 2.0f;
-            const int n = jmax (4, (int) ((r.getHeight() + gap) / (seg + gap)));
-            const float sh = (r.getHeight() - gap * (float) (n - 1)) / (float) n;
-            for (int i = 0; i < n; ++i)
+            const float rad = jmin (r.getWidth(), r.getHeight()) * 0.5f;
+            g.setColour (Colour (0xff08070b)); g.fillRoundedRectangle (r.expanded (1.5f), rad + 1.5f);
+            g.setGradientFill (vertical ? ColourGradient (Colour (0xff1b1825), r.getX(), 0, Colour (0xff2c273c), r.getRight(), 0, false)
+                                        : ColourGradient (Colour (0xff1b1825), 0, r.getY(), Colour (0xff2c273c), 0, r.getBottom(), false));
+            g.fillRoundedRectangle (r, rad);
+            lo = jlimit (0.0f, 1.0f, lo); hi = jlimit (0.0f, 1.0f, hi);
+            const float len = vertical ? r.getHeight() : r.getWidth();
+            if ((hi - lo) * len < 0.4f) return;
+            const auto fill = vertical ? r.withTop (r.getBottom() - hi * len).withBottom (r.getBottom() - lo * len)
+                                       : r.withLeft (r.getX() + lo * len).withRight (r.getX() + hi * len);
+            Graphics::ScopedSaveState save (g);
+            auto colour = [control, glow] (float t) { return control ? ledColour (t, glow) : measureColour (t, glow); };
+            if (enabled && glow > 0.03f)
             {
-                const float t0 = (float) i / (float) n, t1 = (float) (i + 1) / (float) n;
-                const bool l = t1 > lo + 0.0001f && t0 < hi - 0.0001f;
-                auto cell = Rectangle<float> (r.getX(), r.getBottom() - (float) (i + 1) * (sh + gap) + gap, r.getWidth(), sh);
-                if (l && enabled)
-                {
-                    const auto col = ledColour ((t0 + t1) * 0.5f, glow);
-                    g.setColour (col.withAlpha (0.18f + 0.25f * glow)); g.fillRoundedRectangle (cell.expanded (1.5f), 2.0f);
-                    g.setColour (col);
-                }
-                else g.setColour (l ? textDim.darker (0.4f) : Colour (0xff27272b));
-                g.fillRoundedRectangle (cell, 1.5f);
+                g.setColour ((control ? accent : measure).withAlpha (0.26f * glow));
+                g.fillRoundedRectangle (fill.expanded (2.5f), rad + 2.5f);
             }
+            Path clip; clip.addRoundedRectangle (r, rad);
+            g.reduceClipRegion (clip);   // gli estremi restano tondi come il canale
+            if (! enabled) { g.setColour (textDim.darker (0.4f)); g.fillRect (fill); return; }
+            ColourGradient grad (colour (0.0f), r.getX(), vertical ? r.getBottom() : 0.0f, colour (1.0f), vertical ? r.getX() : r.getRight(), vertical ? r.getY() : 0.0f, false);
+            grad.addColour (0.5, colour (0.5f));
+            g.setGradientFill (grad);
+            g.fillRect (fill);
+            // riflesso
+            g.setColour (Colours::white.withAlpha (0.16f));
+            g.fillRect (vertical ? fill.withWidth (fill.getWidth() * 0.4f) : fill.withHeight (fill.getHeight() * 0.4f));
         }
 
         void drawLinearSlider (Graphics& g, int x, int y, int w, int h, float sp, float, float, const Slider::SliderStyle st, Slider& s) override
@@ -359,11 +348,12 @@ namespace AuditionFx
             {
                 auto tr = b.withSizeKeepingCentre (8.0f, b.getHeight() - 4.0f);
                 const float p = jlimit (0.0f, 1.0f, (tr.getBottom() - sp) / tr.getHeight());
-                ledBarV (g, tr, jmin (z, p), jmax (z, p), glow, on);
+                solidBar (g, tr, jmin (z, p), jmax (z, p), glow, on, true, true);
                 auto th = Rectangle<float> (22.0f, 10.0f).withCentre ({ tr.getCentreX(), sp });
                 g.setColour (Colours::black.withAlpha (0.5f)); g.fillRoundedRectangle (th.translated (0, 1.5f), 4.0f);
-                g.setGradientFill (ColourGradient (Colour (0xff4a4a50), 0, th.getY(), Colour (0xff1c1c1f), 0, th.getBottom(), false));
+                g.setGradientFill (ColourGradient (Colour (0xff494164), 0, th.getY(), Colour (0xff1c1926), 0, th.getBottom(), false));
                 g.fillRoundedRectangle (th, 4.0f);
+                g.setColour (edgeColour (on)); g.drawRoundedRectangle (th.reduced (0.5f), 3.5f, 1.0f);
                 g.setColour (on ? accent : textDim); g.fillRect (th.withSizeKeepingCentre (14.0f, 1.6f));
                 if (s.hasKeyboardFocus (false) || s.isMouseOverOrDragging()) { g.setColour (focus.withAlpha (0.7f)); g.drawRoundedRectangle (th.expanded (1.5f), 5.0f, 1.0f); }
                 return;
@@ -371,58 +361,75 @@ namespace AuditionFx
             if (st == Slider::LinearBar)
             {
                 auto r = b.reduced (1.0f, 2.0f);
-                g.setGradientFill (ColourGradient (Colour (0xff0b0b0d), 0, r.getY(), Colour (0xff16161a), 0, r.getBottom(), false));
+                g.setGradientFill (ColourGradient (Colour (0xff0b0a0f), 0, r.getY(), Colour (0xff16141f), 0, r.getBottom(), false));
                 g.fillRoundedRectangle (r, 4.0f);
+                // riempimento sottile in basso: sopra restano leggibili i numeri
+                auto low = r.reduced (3.0f, 0.0f).removeFromBottom (3.0f).withTrimmedBottom (1.0f);
                 const float zx = r.getX() + z * r.getWidth();
-                auto fill = Rectangle<float>::leftTopRightBottom (jmin (zx, sp), r.getY(), jmax (zx, sp), r.getBottom()).getIntersection (r);
+                auto fill = Rectangle<float>::leftTopRightBottom (jmin (zx, sp), low.getY(), jmax (zx, sp), low.getBottom()).getIntersection (low);
                 if (on && fill.getWidth() > 0.5f)
                 {
                     g.setGradientFill (ColourGradient (accentDeep.withAlpha (0.75f), r.getX(), 0, accent.withAlpha (0.85f + 0.15f * glow), r.getRight(), 0, false));
-                    g.fillRoundedRectangle (fill, 4.0f);
-                    g.setColour (accentLight.withAlpha (0.5f + 0.5f * glow));
-                    g.fillRect (Rectangle<float> (jmax (zx, sp) - 1.5f, r.getY() + 2.0f, 1.5f, r.getHeight() - 4.0f));
+                    g.fillRoundedRectangle (fill, 1.5f);
+                    g.setColour (accentLight.withAlpha (0.7f + 0.3f * glow));
+                    g.fillEllipse (Rectangle<float> (4.0f, 4.0f).withCentre ({ jlimit (low.getX(), low.getRight(), sp), low.getCentreY() }));
                 }
-                g.setColour (s.isMouseOverOrDragging() && on ? accent.withAlpha (0.6f) : Colour (0xff2e2e33));
+                g.setColour (s.isMouseOverOrDragging() && on ? accent.withAlpha (0.85f) : edgeColour (on).withMultipliedAlpha (0.75f));
                 g.drawRoundedRectangle (r, 4.0f, 1.0f);
                 return;
             }
             if (st != Slider::LinearHorizontal) { LookAndFeel_V4::drawLinearSlider (g, x, y, w, h, sp, 0, 0, st, s); return; }
             auto tr = b.withSizeKeepingCentre (b.getWidth() - 4.0f, jmin (12.0f, b.getHeight() - 6.0f));
             const float p = jlimit (0.0f, 1.0f, (sp - tr.getX()) / tr.getWidth());
-            ledBar (g, tr, jmin (z, p), jmax (z, p), glow, on);
+            solidBar (g, tr, jmin (z, p), jmax (z, p), glow, on, false, true);
+            // cursore sempre visibile, anche quando il riempimento e' vuoto (valore a zero)
+            auto th = Rectangle<float> (10.0f, tr.getHeight() + 8.0f).withCentre ({ jlimit (tr.getX() + 5.0f, tr.getRight() - 5.0f, sp), tr.getCentreY() });
+            g.setColour (Colours::black.withAlpha (0.5f)); g.fillRoundedRectangle (th.translated (0, 1.5f), 4.0f);
+            g.setGradientFill (ColourGradient (Colour (0xff494164), 0, th.getY(), Colour (0xff1c1926), 0, th.getBottom(), false));
+            g.fillRoundedRectangle (th, 4.0f);
+            g.setColour (edgeColour (on)); g.drawRoundedRectangle (th.reduced (0.5f), 3.5f, 1.0f);
+            g.setColour (on ? accent : textDim); g.fillRect (th.withSizeKeepingCentre (1.6f, th.getHeight() - 6.0f));
             if (s.hasKeyboardFocus (false) || s.isMouseOverOrDragging()) { g.setColour (accent.withAlpha (0.5f)); g.drawRoundedRectangle (tr.expanded (3.0f), 4.0f, 1.0f); }
         }
 
+        // ---------------------------------------------------------------- campo del valore dentro la manopola
+        void fillTextEditorBackground (Graphics& g, int w, int h, TextEditor& t) override
+        {
+            if (! t.getProperties().contains ("bq.value")) { LookAndFeel_V4::fillTextEditorBackground (g, w, h, t); return; }
+            g.setColour (Colour (0xff0b0911)); g.fillRoundedRectangle (0.5f, 0.5f, (float) w - 1.0f, (float) h - 1.0f, 7.0f);
+        }
+        void drawTextEditorOutline (Graphics& g, int w, int h, TextEditor& t) override
+        {
+            if (! t.getProperties().contains ("bq.value")) { LookAndFeel_V4::drawTextEditorOutline (g, w, h, t); return; }
+            g.setColour (Palette::accent); g.drawRoundedRectangle (0.75f, 0.75f, (float) w - 1.5f, (float) h - 1.5f, 6.5f, 1.5f);
+        }
+
         // ---------------------------------------------------------------- pillole (menu, pulsanti, interruttori)
+        static constexpr uint32 inkOnLit = 0xff1a0b02;   // testo scuro sopra l'arancio: leggibile (contrasto 7:1)
+        static Colour edgeColour (bool enabled) { return Colour (enabled ? 0xff766c98 : 0xff3c3552); }
+        static void focusRing (Graphics& g, Rectangle<float> r, float rad) { g.setColour (Palette::focus); g.drawRoundedRectangle (r, rad, 1.6f); }
+
         static void pill (Graphics& g, Rectangle<float> r, bool lit, bool hot, bool down, float flash, float glow, bool enabled)
         {
             using namespace Palette;
             const float rad = r.getHeight() * 0.5f;
             if (down) r = r.reduced (1.0f);
-            if (flash > 0.0f && enabled)
-            {
-                // onda che si allarga dal pulsante appena premuto
-                const float e = (1.0f - flash) * 16.0f;
-                g.setColour (accentLight.withAlpha (flash * 0.8f));
-                g.drawRoundedRectangle (r.expanded (e), rad + e, 1.5f + 2.0f * flash);
-            }
             g.setColour (Colours::black.withAlpha (0.5f));
             g.fillRoundedRectangle (r.translated (0.0f, 1.5f), rad);
             if (lit && enabled)
             {
-                const float a = jmin (0.8f, 0.22f + 0.30f * glow + 0.45f * flash);
-                g.setColour (accent.withAlpha (a * 0.45f)); g.fillRoundedRectangle (r.expanded (5.0f), rad + 5.0f);
-                g.setColour (accent.withAlpha (a * 0.6f));  g.fillRoundedRectangle (r.expanded (2.5f), rad + 2.5f);
+                const float a = jmin (0.8f, 0.45f * glow + 0.60f * flash + (hot ? 0.20f : 0.0f));
+                if (a > 0.02f) for (float e : { 2.0f, 1.35f, 0.7f }) { g.setColour (accent.withAlpha (a * 0.45f)); g.fillRoundedRectangle (r.expanded (e), rad + e); }
                 g.setGradientFill (ColourGradient (accentLight.brighter (0.25f * flash), r.getX(), r.getY(), accent.darker (down ? 0.5f : 0.25f), r.getX(), r.getBottom(), false));
                 g.fillRoundedRectangle (r, rad);
                 g.setColour (Colour (0x55ffffff)); g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
             }
             else
             {
-                g.setGradientFill (ColourGradient (Colour (down ? 0xff141416 : (hot ? 0xff34343a : 0xff2a2a2e)), r.getX(), r.getY(),
-                                                   Colour (down ? 0xff1d1d20 : 0xff18181b), r.getX(), r.getBottom(), false));
+                g.setGradientFill (ColourGradient (Colour (down ? 0xff14121b : (hot ? 0xff342e47 : 0xff2a2539)), r.getX(), r.getY(),
+                                                   Colour (down ? 0xff1d1a28 : 0xff181621), r.getX(), r.getBottom(), false));
                 g.fillRoundedRectangle (r, rad);
-                g.setColour (hot && enabled ? accent.withAlpha (0.55f) : Colour (0xff3c3c42));
+                g.setColour (hot && enabled ? accent.withAlpha (0.85f) : edgeColour (enabled));
                 g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
             }
         }
@@ -432,6 +439,7 @@ namespace AuditionFx
             using namespace Palette;
             auto r = Rectangle<float> (0, 0, (float) w, (float) h).reduced (1.0f, 2.0f);
             pill (g, r, false, box.isMouseOver (true) || box.hasKeyboardFocus (true), down, 0.0f, 0.0f, box.isEnabled());
+            if (box.hasKeyboardFocus (true)) focusRing (g, r.reduced (0.8f), r.getHeight() * 0.5f);
             Path chev;
             const float ax = (float) w - 16.0f, ay = (float) h * 0.5f;
             chev.startNewSubPath (ax - 4.5f, ay - 2.0f); chev.lineTo (ax, ay + 2.5f); chev.lineTo (ax + 4.5f, ay - 2.0f);
@@ -449,10 +457,12 @@ namespace AuditionFx
         {
             const float f = flashOf (b);
             pill (g, b.getLocalBounds().toFloat().reduced (2.0f, 3.0f), b.getToggleState() || down || f > 0.0f, hot, down, f, glowOf (b), b.isEnabled());
+            if (b.hasKeyboardFocus (false)) focusRing (g, b.getLocalBounds().toFloat().reduced (1.2f, 2.2f), (float) b.getHeight() * 0.5f);
         }
-        void drawButtonText (Graphics& g, TextButton& b, bool, bool) override
+        void drawButtonText (Graphics& g, TextButton& b, bool, bool down) override
         {
-            g.setColour (b.isEnabled() ? Palette::text : Palette::textDim);
+            const bool lit = b.getToggleState() || down || flashOf (b) > 0.0f;
+            g.setColour (! b.isEnabled() ? Palette::textDim : lit ? Colour (inkOnLit) : Palette::text);
             g.setFont (getTextButtonFont (b, b.getHeight()));
             g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (8, 2), Justification::centred, 1);
         }
@@ -476,11 +486,12 @@ namespace AuditionFx
             const auto led = Rectangle<float> (7.0f, 7.0f).withCentre ({ r.getX() + 14.0f, r.getCentreY() });
             if (st && b.isEnabled())
             {
-                g.setColour (Colours::white.withAlpha (0.45f)); g.fillEllipse (led.expanded (2.5f));
+                if (const float a = jmin (0.5f, 0.6f * glowOf (b) + 0.5f * f); a > 0.02f) { g.setColour (Colours::white.withAlpha (a)); g.fillEllipse (led.expanded (2.5f)); }
                 g.setColour (Colours::white); g.fillEllipse (led);
             }
-            else { g.setColour (Colour (0xff111113)); g.fillEllipse (led); g.setColour (Colour (0xff4a4a50)); g.drawEllipse (led, 1.0f); }
-            g.setColour (st && b.isEnabled() ? Colours::white : (hot ? text : textDim));
+            else if (st) { g.setColour (textDim); g.fillEllipse (led); }
+            else { g.setColour (Colour (0xff0d0b14)); g.fillEllipse (led); g.setColour (edgeColour (b.isEnabled())); g.drawEllipse (led, 1.0f); }
+            g.setColour (! b.isEnabled() ? textDim.withAlpha (0.65f) : st ? Colour (inkOnLit) : hot ? text : textDim);
             g.setFont (font);
             g.drawFittedText (txt, r.withTrimmedLeft (24.0f).withTrimmedRight (10.0f).toNearestInt(), Justification::centred, 1, 0.8f);
             if (b.hasKeyboardFocus (false)) { g.setColour (focus.withAlpha (0.7f)); g.drawRoundedRectangle (r.expanded (2.0f), ph * 0.5f + 2.0f, 1.0f); }
@@ -515,18 +526,15 @@ namespace AuditionFx
         /** Display nero incassato (grafici, misure). */
         static void panelBox (Graphics& g, Rectangle<float> r)
         {
-            g.setColour (Colour (0x30ffffff));
-            g.drawRoundedRectangle (r.expanded (1.0f).translated (0.0f, 0.5f), 7.0f, 1.0f);
-            g.setGradientFill (ColourGradient (Colour (0xff050506), 0, r.getY(), Colour (0xff0d0d10), 0, r.getBottom(), false));
-            g.fillRoundedRectangle (r, 6.0f);
-            g.setColour (Colours::black);
-            g.drawRoundedRectangle (r, 6.0f, 1.2f);
+            g.setGradientFill (ColourGradient (Colour (0xff08060d), 0, r.getY(), Colour (0xff0f0c17), 0, r.getBottom(), false));
+            g.fillRoundedRectangle (r, 10.0f);
+            edge (g, r, 10.0f, 0.6f);
         }
-        /** Curva arancio con bagliore (piu' intenso con l'audio). */
+        /** Curva con un bagliore che segue l'audio: in silenzio e' una linea netta. */
         static void glowCurve (Graphics& g, const Path& p, float thick = 2.5f, Colour c = Palette::accent, float glow = 0.0f)
         {
-            g.setColour (c.withAlpha (0.10f + 0.18f * glow)); g.strokePath (p, PathStrokeType (thick * (4.0f + 2.0f * glow), PathStrokeType::curved, PathStrokeType::rounded));
-            g.setColour (c.withAlpha (0.25f + 0.2f * glow)); g.strokePath (p, PathStrokeType (thick * 2.2f, PathStrokeType::curved, PathStrokeType::rounded));
+            if (glow > 0.02f) { g.setColour (c.withAlpha (0.28f * glow)); g.strokePath (p, PathStrokeType (thick * (4.0f + 2.0f * glow), PathStrokeType::curved, PathStrokeType::rounded));
+            g.setColour (c.withAlpha (0.45f * glow)); g.strokePath (p, PathStrokeType (thick * 2.2f, PathStrokeType::curved, PathStrokeType::rounded)); }
             g.setColour (c.brighter (0.15f + 0.4f * glow));  g.strokePath (p, PathStrokeType (thick, PathStrokeType::curved, PathStrokeType::rounded));
         }
 
@@ -547,37 +555,56 @@ namespace AuditionFx
             }();
             return img;
         }
-        /** Lastra grigia satinata con il bordo sinistro in diagonale, dove stanno le manopole. */
-        static void drawSlab (Graphics& g, Rectangle<float> r)
+        /** Lastra di vetro scuro dove stanno le manopole: angoli tondi, luce in alto, bordo dall'arancio al viola. */
+        static void drawSlab (Graphics& g, Rectangle<float> r, float rad = 16.0f)
         {
-            const float cut = jmin (70.0f, r.getHeight() * 0.22f);
-            Path p;
-            p.startNewSubPath (r.getX() + cut, r.getY());
-            p.lineTo (r.getRight(), r.getY());
-            p.lineTo (r.getRight(), r.getBottom());
-            p.lineTo (r.getX(), r.getBottom());
-            p.closeSubPath();
-            p = p.createPathWithRoundedCorners (36.0f);
-            DropShadow (Colours::black.withAlpha (0.75f), 22, { -6, 4 }).drawForPath (g, p);
-            g.setGradientFill (ColourGradient (Colour (0xff47474c), r.getX(), r.getY(), Colour (0xff26262a), r.getRight(), r.getBottom(), false));
+            Path p; p.addRoundedRectangle (r, rad);
+            DropShadow (Colours::black.withAlpha (0.55f), 18, { 0, 4 }).drawForPath (g, p);
+            g.setGradientFill (ColourGradient (Colour (0xff272136), r.getX(), r.getY(), Colour (0xff14111d), r.getX() + r.getWidth() * 0.25f, r.getBottom(), false));
             g.fillPath (p);
-            g.setTiledImageFill (noiseTexture(), 0, 0, 1.0f);
+            g.setGradientFill (ColourGradient (Palette::accent.withAlpha (0.07f), r.getX(), r.getY(), Palette::accent.withAlpha (0.0f), r.getX() + r.getHeight() * 0.9f, r.getY() + r.getHeight() * 0.5f, true));
             g.fillPath (p);
-            g.setGradientFill (ColourGradient (Colour (0x1effffff), r.getX(), r.getY(), Colour (0x00ffffff), r.getX() + r.getWidth() * 0.45f, r.getY() + r.getHeight() * 0.7f, false));
+            g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.10f), r.getRight(), r.getBottom(), Palette::violet.withAlpha (0.0f), r.getRight() - r.getHeight(), r.getBottom() - r.getHeight() * 0.5f, true));
             g.fillPath (p);
-            g.setColour (Colour (0x38ffffff));
-            g.strokePath (p, PathStrokeType (1.0f));
+            g.setTiledImageFill (noiseTexture(), 0, 0, 0.35f);
+            g.fillPath (p);
+            primaryEdge (g, r, rad, 0.75f);
+        }
+        /** Bordo neutro e sottile dei pannelli secondari e dei grafici. */
+        static void edge (Graphics& g, Rectangle<float> r, float rad, float alpha)
+        {
+            g.setColour (Palette::outline.withAlpha (jmin (1.0f, alpha * 1.2f)));
+            g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
+        }
+        /** Bordo colorato, arancio a sinistra e viola a destra: solo per il pannello principale della finestra. */
+        static void primaryEdge (Graphics& g, Rectangle<float> r, float rad, float alpha)
+        {
+            ColourGradient e (Palette::accent.withAlpha (0.55f * alpha), r.getX(), r.getY(), Palette::violet.withAlpha (0.75f * alpha), r.getRight(), r.getBottom(), false);
+            e.addColour (0.45, Palette::outline.withAlpha (alpha));
+            g.setGradientFill (e);
+            g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
+        }
+        /** Fondo delle finestre: notte viola, ferma. La luce la portano i comandi e le misure quando passa l'audio. */
+        static void drawBackdrop (Graphics& g, Rectangle<float> r)
+        {
+            using namespace Palette;
+            g.setGradientFill (ColourGradient (Colour (0xff120e1b), r.getX(), r.getY(), Colour (0xff09070e), r.getX(), r.getBottom(), false));
+            g.fillRect (r);
+            g.setGradientFill (ColourGradient (accent.withAlpha (0.05f), r.getX(), r.getBottom(), accent.withAlpha (0.0f), r.getX() + r.getWidth() * 0.55f, r.getBottom() - r.getHeight() * 0.3f, true));
+            g.fillRect (r);
+            g.setGradientFill (ColourGradient (violet.withAlpha (0.13f), r.getRight(), r.getY(), violet.withAlpha (0.0f), r.getRight() - r.getWidth() * 0.6f, r.getY() + r.getHeight() * 0.4f, true));
+            g.fillRect (r);
         }
 
         /** Sfera di particelle con anello e nucleo luminoso che respira con l'audio (il "cuore" della finestra). */
         static void drawOrb (Graphics& g, Rectangle<float> area, float phase, float lv, float lvIn)
         {
-            using namespace Palette;
+            const auto accent = Palette::measure, accentLight = Palette::measureLight;   // la sfera misura il suono: viola
             const auto c = area.getCentre();
             const float R = jmin (area.getWidth(), area.getHeight()) * 0.355f;
             auto at = [&c] (float rad, float a) { return Point<float> (c.x + rad * std::cos (a), c.y + rad * std::sin (a)); };
             // alone
-            g.setGradientFill (ColourGradient (accent.withAlpha (0.05f + 0.25f * lv), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.45f, c.y, true));
+            g.setGradientFill (ColourGradient (accent.withAlpha (0.28f * lv), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.45f, c.y, true));
             g.fillEllipse (Rectangle<float> (R * 2.9f, R * 2.9f).withCentre (c));
             // guscio di fumo
             {
@@ -615,36 +642,38 @@ namespace AuditionFx
                 g.setColour ((p.s > 0.72f ? warm.interpolatedWith (accentLight, 0.4f + 0.6f * lv) : warm).withAlpha (a));
                 g.fillRect (c.x + x * rr - sz * 0.5f, c.y + y * rr - sz * 0.5f, sz, sz);
             }
-            // anello a LED esterno: ingresso a sinistra, uscita a destra
+            // due archi esterni continui: ingresso a sinistra, uscita a destra (dal basso verso l'alto)
             {
-                const int n = 28;
-                const float rr = R * 1.24f, len = R * 0.055f;
+                const float rr = R * 1.24f, tw = jmax (3.0f, R * 0.045f), pi = MathConstants<float>::pi;
+                auto pen = [] (float t) { return PathStrokeType (t, PathStrokeType::curved, PathStrokeType::rounded); };
                 for (int side = 0; side < 2; ++side)
-                    for (int i = 0; i < n; ++i)
-                    {
-                        const float t = (float) i / (float) (n - 1);
-                        const float a = side == 0 ? MathConstants<float>::pi * (0.62f + 0.76f * t) : MathConstants<float>::pi * (0.38f - 0.76f * t);
-                        const bool l = t <= (side == 0 ? lvIn : lv) && (side == 0 ? lvIn : lv) > 0.01f;
-                        const auto p1 = at (rr - len, -a + MathConstants<float>::pi), p2 = at (rr + len, -a + MathConstants<float>::pi);
-                        if (l) { const auto col = ledColour (t, lv); g.setColour (col.withAlpha (0.3f)); g.drawLine ({ p1, p2 }, 4.5f); g.setColour (col); }
-                        else g.setColour (Colour (0xff26262a));
-                        g.drawLine ({ p1, p2 }, 1.6f);
-                    }
+                {
+                    const float v = jlimit (0.0f, 1.0f, side == 0 ? lvIn : lv), dir = side == 0 ? 1.0f : -1.0f;
+                    const float start = pi + dir * 0.12f * pi, len = dir * 0.76f * pi;   // angoli dalla cima, in senso orario
+                    Path track; track.addCentredArc (c.x, c.y, rr, rr, 0.0f, start, start + len, true);
+                    g.setColour (Colour (0xff241f31)); g.strokePath (track, pen (tw));
+                    if (v < 0.01f) continue;
+                    Path lit; lit.addCentredArc (c.x, c.y, rr, rr, 0.0f, start, start + len * v, true);
+                    g.setColour (accent.withAlpha (0.12f + 0.12f * lv)); g.strokePath (lit, pen (tw * 2.6f));
+                    ColourGradient grad (measureColour (0.0f, lv), 0.0f, c.y + rr, measureColour (1.0f, lv), 0.0f, c.y - rr, false);
+                    grad.addColour (0.5, measureColour (0.5f, lv));
+                    g.setGradientFill (grad); g.strokePath (lit, pen (tw));
+                }
             }
             // anello luminoso
             const float ring = R * (0.60f + 0.03f * lv);
             {
                 Path p; p.addEllipse (Rectangle<float> (ring * 2.0f, ring * 2.0f).withCentre (c));
-                glowCurve (g, p, 3.0f + 3.5f * lv, accent, lv);
+                glowCurve (g, p, 1.6f + 4.9f * lv, accent.withMultipliedAlpha (jmin (1.0f, 0.45f + 2.0f * lv)), lv);
             }
             // scintille in orbita sull'anello
-            for (int k = 0; k < 16; ++k)
+            if (lv > 0.01f) for (int k = 0; k < 16; ++k)
             {
                 const float sp2 = 0.5f + 0.9f * std::fmod ((float) k * 0.618f, 1.0f);
                 const float a = phase * sp2 * (k % 2 == 0 ? 1.0f : -0.7f) + (float) k * 0.93f;
                 const auto p = at (ring + (float) (k % 3 - 1) * R * 0.035f, a);
                 const float s = 2.0f + 4.0f * lv * (0.5f + 0.5f * std::sin (phase * 3.0f + (float) k));
-                g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.25f + 0.7f * lv), p.x, p.y, accent.withAlpha (0.0f), p.x + s * 2.0f, p.y, true));
+                g.setGradientFill (ColourGradient (Colours::white.withAlpha (jmin (0.95f, 1.3f * lv)), p.x, p.y, accent.withAlpha (0.0f), p.x + s * 2.0f, p.y, true));
                 g.fillEllipse (Rectangle<float> (s * 4.0f, s * 4.0f).withCentre (p));
             }
             // nucleo che si deforma con l'audio
@@ -660,7 +689,7 @@ namespace AuditionFx
             }
             blob.closeSubPath();
             // sfera scura con riflessi interni
-            g.setGradientFill (ColourGradient (Colour (0xff3b2416), c.x - rb * 0.3f, c.y - rb * 0.4f, Colour (0xff060405), c.x + rb * 0.9f, c.y + rb * 0.9f, true));
+            g.setGradientFill (ColourGradient (Colour (0xff2a2040), c.x - rb * 0.3f, c.y - rb * 0.4f, Colour (0xff060409), c.x + rb * 0.9f, c.y + rb * 0.9f, true));
             g.fillPath (blob);
             {
                 Graphics::ScopedSaveState s (g);
@@ -677,7 +706,7 @@ namespace AuditionFx
                 g.fillPath (blob);
             }
             // bordo incandescente fatto di scintille
-            glowCurve (g, blob, 1.4f + 1.4f * lv, Colour (0xffffb36b), lv);
+            glowCurve (g, blob, 1.4f + 1.4f * lv, Palette::measureLight.withMultipliedAlpha (jmin (1.0f, 0.5f + 2.0f * lv)), lv);
             {
                 static const std::vector<float> jit = [] { std::vector<float> v; Random rnd (99); for (int i = 0; i < 420 * 2; ++i) v.push_back (rnd.nextFloat()); return v; }();
                 for (int i = 0; i < 420; ++i)
@@ -753,5 +782,250 @@ namespace AuditionFx
         }
 
         static PluginLook& get() { static PluginLook l; return l; }
+    };
+
+    //==============================================================================
+    /** Legge un valore scritto a mano: "3,5"  "3.5 dB"  "2k"  "2k5"  "1.2 kHz"  "4:1"  "0,3 s" (su una manopola in ms).
+        Restituisce false se il testo non comincia con un numero. */
+    inline bool parseTypedValue (String t, const String& unit, double& out)
+    {
+        t = t.trim().toLowerCase().replaceCharacter (',', '.').replaceCharacter ((juce_wchar) 0x2212, '-');
+        if (t.startsWith ("-inf")) { out = -1.0e9; return true; }
+        int i = 0;
+        bool neg = false, digits = false;
+        if (t[0] == '-' || t[0] == '+') { neg = t[0] == '-'; ++i; }
+        while (t[i] == ' ') ++i;
+        const int from = i;
+        for (bool dot = false; CharacterFunctions::isDigit (t[i]) || (t[i] == '.' && ! dot); ++i)
+        {
+            if (t[i] == '.') dot = true; else digits = true;
+        }
+        if (! digits) return false;
+        double v = t.substring (from, i).getDoubleValue();
+        const auto rest = t.substring (i).trimStart();
+        if (rest.startsWithChar ('k'))
+        {
+            const auto frac = rest.substring (1).initialSectionContainingOnly ("0123456789");   // "2k5" = 2500
+            if (frac.isNotEmpty()) v += frac.getDoubleValue() / std::pow (10.0, frac.length());
+            v *= 1000.0;
+        }
+        else if (unit == "ms" && rest.startsWithChar ('s')) v *= 1000.0;
+        else if (unit == "s" && rest.startsWith ("ms")) v *= 0.001;
+        out = neg ? -v : v;
+        return true;
+    }
+
+    /** Manopola degli effetti. In piu' rispetto a quella di JUCE:
+          - clic sul numero (premi e rilascia senza trascinare) o Invio: campo per scrivere il valore esatto
+          - clic destro: menu "Scrivi valore..." / "Valore predefinito"
+          - Maiusc mentre si trascina: regolazione fine (un ottavo). Ctrl resta quello di JUCE (modo a velocita').
+        Trascinamento, rotella, doppio clic e Alt + clic non cambiano. */
+    class ValueSlider : public Slider, private Timer
+    {
+    public:
+        ValueSlider (SliderStyle st, TextEntryBoxPosition box, const String& unitIn) : Slider (st, box), unit (unitIn)
+        {
+            if (st == RotaryHorizontalVerticalDrag) setWantsKeyboardFocus (true);   // per Invio
+        }
+        ~ValueSlider() override { stopTimer(); editing = false; }
+
+        static constexpr float fineRatio = 0.125f;
+
+        /** Scrive il valore come farebbe un trascinamento (inizio e fine del gesto): fuori scala viene limitato. */
+        bool setTyped (const String& t)
+        {
+            double v = 0.0;
+            if (! parseTypedValue (t, unit, v)) return false;
+            ScopedDragNotification gesture (*this);
+            setValue (jlimit (getMinimum(), getMaximum(), v), sendNotificationSync);
+            return true;
+        }
+        void resetToDefault()
+        {
+            if (! isDoubleClickReturnEnabled()) return;
+            ScopedDragNotification gesture (*this);
+            setValue (getDoubleClickReturnValue(), sendNotificationSync);
+        }
+
+        void openField()
+        {
+            stopTimer();
+            auto* parent = getParentComponent();
+            if (! isEnabled() || parent == nullptr) return;
+            if (getTextBoxPosition() != NoTextBox) { showTextBox(); return; }
+            if (field == nullptr)
+            {
+                field = std::make_unique<TextEditor>();
+                field->setJustification (Justification::centred);
+                field->setFont (numberFont (17.0f, true));
+                field->getProperties().set ("bq.value", true);   // campo arrotondato, vedi PluginLook
+                field->setColour (TextEditor::backgroundColourId, Colours::transparentBlack);
+                field->setSelectAllWhenFocused (true);
+                field->onReturnKey = [this] { closeField (true, true); };
+                field->onEscapeKey = [this] { closeField (false, true); };
+                field->onFocusLost = [this] { closeField (true, false); };
+            }
+            const auto c = PluginLook::knobCircle (getBounds().toFloat(), *this).getCentre().toInt();
+            field->setBounds (Rectangle<int> (76, 28).withCentre (c).constrainedWithin (parent->getLocalBounds().reduced (4)));
+            const auto shown = getTextFromValue (getValue()).trim();
+            field->setText (shown.initialSectionContainingOnly ("+-0123456789.,"), false);
+            field->setTitle (getTitle());
+            editing = true;
+            parent->addAndMakeVisible (*field);
+            field->toFront (false);
+            if (field->isShowing()) field->grabKeyboardFocus();
+            field->selectAll();
+        }
+        void closeField (bool commit, bool focusBack)
+        {
+            if (! editing) return;
+            editing = false;   // prima di nascondere: perdere il fuoco richiama questa funzione
+            if (commit) setTyped (field->getText());
+            field->setVisible (false);
+            if (focusBack && isShowing()) grabKeyboardFocus();
+        }
+        bool isEditing() const { return editing; }
+        TextEditor* getField() const { return field.get(); }
+        bool isWaitingToOpen() const { return isTimerRunning(); }
+
+        bool keyPressed (const KeyPress& k) override
+        {
+            if (! k.isKeyCode (KeyPress::returnKey) || k.getModifiers().isAnyModifierKeyDown() || ! isRotary()) return false;   // le frecce non muovono i valori, come prima
+            openField();
+            return true;
+        }
+        void mouseDown (const MouseEvent& e) override
+        {
+            stopTimer();
+            rightPress = e.mods.isPopupMenu();
+            if (rightPress) { if (isEnabled()) showValueMenu(); return; }
+            offset = {}; last = e.position; downValue = getValue();
+            Slider::mouseDown (e);
+        }
+        void mouseDrag (const MouseEvent& e) override
+        {
+            if (rightPress) return;
+            // il puntatore "visto" dalla manopola resta indietro mentre Maiusc e' premuto: nessun salto quando si preme o si lascia
+            if (e.mods.isShiftDown()) offset += (last - e.position) * (1.0f - fineRatio);
+            last = e.position;
+            Slider::mouseDrag (offset == Point<float>() ? e : e.withNewPosition (e.position + offset));
+        }
+        void mouseUp (const MouseEvent& e) override
+        {
+            if (rightPress) { rightPress = false; return; }
+            Slider::mouseUp (e);
+            if (isEnabled() && isRotary() && e.getNumberOfClicks() == 1 && ! e.mods.isAnyModifierKeyDown()
+                && getValue() == downValue && e.getDistanceFromDragStart() < 4 && numberArea().contains (e.mouseDownPosition))
+                startTimer (jmax (1, MouseEvent::getDoubleClickTimeout() + 20 - (int) (e.eventTime - e.mouseDownTime).inMilliseconds()));   // un secondo clic e' il doppio clic (valore predefinito)
+        }
+        void mouseDoubleClick (const MouseEvent& e) override { stopTimer(); if (! e.mods.isPopupMenu()) Slider::mouseDoubleClick (e); }
+        void mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w) override { stopTimer(); Slider::mouseWheelMove (e, w); }
+
+        /** Zona del numero dentro al tappo. */
+        Rectangle<float> numberArea() const
+        {
+            const auto circle = PluginLook::knobCircle (getLocalBounds().toFloat(), *this);
+            return circle.withSizeKeepingCentre (circle.getWidth() * 0.56f, jmax (20.0f, circle.getHeight() * 0.30f));
+        }
+
+    private:
+        void timerCallback() override { openField(); }
+        void showValueMenu()
+        {
+            PopupMenu m;
+            m.setLookAndFeel (&PluginLook::get());
+            m.addItem (1, "Scrivi valore...");
+            m.addItem (2, "Valore predefinito", isDoubleClickReturnEnabled());
+            m.showMenuAsync (PopupMenu::Options().withMousePosition().withDeletionCheck (*this), [safe = Component::SafePointer<ValueSlider> (this)] (int r)
+            {
+                if (safe == nullptr) return;
+                if (r == 1) safe->openField();
+                if (r == 2) safe->resetToDefault();
+            });
+        }
+
+        String unit;
+        std::unique_ptr<TextEditor> field;
+        Point<float> offset, last;
+        double downValue = 0.0;
+        bool editing = false, rightPress = false;
+    };
+
+    //==============================================================================
+    /** Comandi della testata: accensione, le due meta' dell'interruttore A/B, ripristino. Mai il fuoco della tastiera:
+        una barra spaziatrice di troppo non deve spegnere un effetto dal vivo. */
+    class HeaderButton : public Button
+    {
+    public:
+        enum class Kind { power, segmentA, segmentB, text };
+        HeaderButton (Kind k, const String& title) : Button (title), kind (k)
+        {
+            setTitle (title);
+            setButtonText (title);
+            setWantsKeyboardFocus (false);
+            setMouseClickGrabsKeyboardFocus (false);
+        }
+        std::function<void()> onMenu;   // clic destro
+        bool highlighted = false;       // testo acceso ("Annulla" dopo un ripristino)
+
+        void mouseDown (const MouseEvent& e) override
+        {
+            rightPress = e.mods.isPopupMenu();
+            if (! rightPress) { Button::mouseDown (e); return; }
+            if (onMenu && isEnabled()) onMenu();
+        }
+        void mouseDrag (const MouseEvent& e) override { if (! rightPress) Button::mouseDrag (e); }
+        void mouseUp (const MouseEvent& e) override   { if (! rightPress) Button::mouseUp (e); rightPress = false; }
+
+        void paintButton (Graphics& g, bool hot, bool down) override
+        {
+            using namespace Palette;
+            const bool on = getToggleState(), en = isEnabled();
+            const auto b = getLocalBounds().toFloat();
+            const auto face = Colour (down ? 0xff14121b : hot && en ? 0xff342e47 : 0xff211d2d);
+            if (kind == Kind::power)
+            {
+                const auto r = b.withSizeKeepingCentre (b.getHeight(), b.getHeight()).reduced (2.5f);
+                const auto c = r.getCentre();
+                g.setColour (face); g.fillEllipse (r);
+                g.setColour (on && en ? accent : hot && en ? Palette::text.withAlpha (0.7f) : PluginLook::edgeColour (en)); g.drawEllipse (r.reduced (0.6f), 1.3f);
+                g.setColour (! en ? textDim.withAlpha (0.5f) : on ? accentLight : textDim);
+                const float q = r.getWidth() * 0.23f;
+                Path p; p.addCentredArc (c.x, c.y + 0.5f, q, q, 0.0f, 0.75f, MathConstants<float>::twoPi - 0.75f, true);
+                p.startNewSubPath (c.x, c.y - q - 1.5f); p.lineTo (c.x, c.y - 0.5f);
+                g.strokePath (p, PathStrokeType (2.0f, PathStrokeType::curved, PathStrokeType::rounded));
+                return;
+            }
+            const float rad = b.getHeight() * 0.5f - 0.5f;
+            auto r = b.reduced (0.5f);
+            Path shape;
+            if (kind == Kind::text) shape.addRoundedRectangle (r, rad);
+            else
+            {
+                const bool a = kind == Kind::segmentA;
+                shape.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), rad, rad, a, ! a, a, ! a);
+            }
+            const bool lit = on && kind != Kind::text;
+            if (lit) g.setGradientFill (ColourGradient (accentLight, 0.0f, 0.0f, accent.darker (0.15f), 0.0f, b.getBottom(), false));
+            else g.setColour (face);
+            g.fillPath (shape);
+            g.setColour (lit ? accentLight : (hot || highlighted) && en ? accent.withAlpha (0.85f) : PluginLook::edgeColour (en).withMultipliedAlpha (0.8f));
+            g.strokePath (shape, PathStrokeType (1.0f));
+            g.setColour (! en ? textDim.withAlpha (0.55f) : lit ? Colour (PluginLook::inkOnLit) : highlighted ? accentLight : hot ? Palette::text : textDim.brighter (0.25f));
+            g.setFont (uiFont (13.0f, lit ? Font::bold : Font::plain));
+            g.drawText (getButtonText(), getLocalBounds(), Justification::centred, false);
+        }
+    private:
+        const Kind kind;
+        bool rightPress = false;
+    };
+
+    /** Le due impostazioni da confrontare e il ripristino annullabile. Vive quanto l'effetto (non nella sessione): chi apre la
+        finestra lo passa all'editor, cosi' chiudere e riaprire non perde il confronto. */
+    struct CompareState
+    {
+        std::vector<float> other;                      // valori dell'impostazione che non si sta sentendo (vuoto = mai toccata)
+        bool onB = false;
+        std::vector<float> beforeReset, afterReset;    // per annullare l'ultimo ripristino
     };
 }

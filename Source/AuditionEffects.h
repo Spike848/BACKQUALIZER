@@ -140,6 +140,25 @@ namespace AuditionFx
     }
 
     inline double coef (double ms, double sr) { return ms <= 0.0 ? 0.0 : std::exp (-1.0 / (ms * 0.001 * sr)); }
+    /** Guadagno (lineare) che raggiunge il valore nuovo in modo morbido: niente scalini mentre si muove una manopola.
+        A valore fermo moltiplica esattamente per il valore, come prima. Azzerare con reset() in prepareToPlay. */
+    struct GainRamp
+    {
+        float now = -1.0f;   // -1 = parte gia' dal primo valore
+        void reset() { now = -1.0f; }
+        float next (float target, float k) { return now = (now < 0.0f || std::abs (now - target) < 1.0e-6f) ? target : target + k * (now - target); }
+        void apply (AudioBuffer<float>& b, float target, double sr, double ms = 10.0)
+        {
+            if (now < 0.0f) now = target;
+            if (now == target) { if (target != 1.0f) b.applyGain (target); return; }
+            const float k = (float) coef (ms, sr);
+            for (int i = 0; i < b.getNumSamples(); ++i)
+            {
+                const float g = next (target, k);
+                for (int c = 0; c < b.getNumChannels(); ++c) b.setSample (c, i, b.getSample (c, i) * g);
+            }
+        }
+    };
     // versioni veloci (float) usate per campione: precisione ampiamente sufficiente per dinamiche
     inline double dB (double g)               { return g > 1.0e-6 ? 6.0205999 * (double) std::log2 ((float) g) : -120.0; }
     inline double fromDb (double d)           { return (double) std::exp2 ((float) (d * 0.16609640474)); }
@@ -243,6 +262,8 @@ namespace AuditionFx
         // livelli per far illuminare la finestra con l'audio: misurati solo mentre la finestra e' aperta
         std::atomic<int> editorsOpen { 0 };
         std::atomic<float> visIn { 0.0f }, visOut { 0.0f };
+        // picco per canale (S, D) dall'ultima lettura: misure IN e OUT della testata, in dB veri
+        std::atomic<float> chIn[2] {}, chOut[2] {};
 
         /** Ultimi campioni (ingresso mono, uscita L/R) per analizzatore di spettro e vettorscopio delle finestre. */
         struct Analysis
@@ -280,15 +301,27 @@ namespace AuditionFx
                     an->inM[(base + (uint32) i) & (Analysis::N - 1)] = s * k;
                 }
             }
-            auto peak = [&b]
+            auto raise = [] (std::atomic<float>& a, float v)
+            {
+                float cur = a.load (std::memory_order_relaxed);
+                while (v > cur && ! a.compare_exchange_weak (cur, v, std::memory_order_relaxed)) {}
+            };
+            auto peak = [&b, &raise] (std::atomic<float>* ch)
             {
                 float p = 0.0f;
-                for (int c = 0; c < b.getNumChannels(); ++c) p = jmax (p, b.getMagnitude (c, 0, b.getNumSamples()));
+                const int num = b.getNumChannels();
+                for (int c = 0; c < num; ++c)
+                {
+                    const float v = b.getMagnitude (c, 0, b.getNumSamples());
+                    p = jmax (p, v);
+                    if (c < 2) raise (ch[c], v);
+                    if (num == 1) raise (ch[1], v);   // mono: le due barre sono uguali
+                }
                 return p;
             };
-            const float pin = peak();
+            const float pin = peak (chIn);
             processFx (b, m);
-            const float pout = peak();
+            const float pout = peak (chOut);
             if (an != nullptr && nc > 0)
             {
                 for (int i = 0; i < n; ++i)
@@ -427,29 +460,54 @@ namespace AuditionFx
             attack    = addFloat ("attack", "Attacco", 0.0f, 500.0f, 10.0f, "ms", 1, 50.0f);
             release   = addFloat ("release", "Rilascio", 0.0f, 5000.0f, 100.0f, "ms", 1, 500.0f);
             outGain   = addFloat ("gain", "Guadagno di output", -30.0f, 30.0f, 0.0f, "dB", 1);
+            cleanDet  = addBool  ("cleanDet", "Rilevatore pulito", true);
         }
 
-        void prepareToPlay (double sr, int) override { sampleRate = sr; gr = 0.0; }
+        // progetti salvati prima del rilevatore pulito: restano col rilevatore di allora, stesso suono
+        void loadExtra (const XmlElement& x) override { if (! x.hasAttribute (cleanDet->getParameterID())) *cleanDet = false; }
+
+        void prepareToPlay (double sr, int) override
+        {
+            sampleRate = sr; gr = 0.0;
+            slotLen = jmax (1, (int) std::lround (0.001 * sr));
+            holdPk.fill (0.0f); holdMax = curPk = 0.0f; slotPos = slotIdx = 0;
+            started = false;
+        }
 
         void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
-            const double thr = threshold->get(), slope = 1.0 / jmax (1.0f, ratio->get()) - 1.0;
-            const double ca = coef (attack->get(), sampleRate), cr = coef (release->get(), sampleRate);
-            const double makeup = outGain->get();
+            const double thrT = threshold->get(), slopeT = 1.0 / jmax (1.0f, ratio->get()) - 1.0, makeupT = outGain->get();
+            if (! started) { thr = thrT; slope = slopeT; makeup = makeupT; started = true; }
+            const double ks = coef (8.0, sampleRate);   // controlli mossi: valori sfumati in ~8 ms, niente scalini
+            const bool clean = cleanDet->get();
+            // rilevatore pulito: rilascio sotto 3 ms = 3 ms, piu' corto seguirebbe i gradini del rilevatore
+            const double ca = coef (attack->get(), sampleRate), cr = coef (clean ? jmax (3.0f, release->get()) : release->get(), sampleRate);
             float minGr = 0.0f;
             for (int i = 0; i < n; ++i)
             {
                 float pk = 0.0f;
                 for (int c = 0; c < nc; ++c) pk = jmax (pk, std::abs (b.getSample (c, i)));
-                const double over = dB (pk) - thr;
+                // picco tenuto per ~12 ms (mezzo ciclo fino a 42 Hz): il guadagno segue il volume e non la singola onda.
+                // Senza, sui bassi il guadagno ondeggiava a ogni ciclo (distorsione) e la riduzione restava sotto la curva
+                curPk = jmax (curPk, pk);
+                const double over = dB (clean ? jmax (holdMax, curPk) : pk) - thr;
+                if (++slotPos >= slotLen)
+                {
+                    slotPos = 0;
+                    holdPk[(size_t) slotIdx] = curPk; slotIdx = (slotIdx + 1) % (int) holdPk.size();
+                    curPk = 0.0f;
+                    holdMax = *std::max_element (holdPk.begin(), holdPk.end());
+                }
                 const double target = over > 0.0 ? over * slope : 0.0;
                 const double k = target < gr ? ca : cr;
                 gr = target + k * (gr - target);
+                thr = thrT + ks * (thr - thrT); slope = slopeT + ks * (slope - slopeT); makeup = makeupT + ks * (makeup - makeupT);
                 const float g = (float) fromDb (gr + makeup);
                 for (int c = 0; c < nc; ++c) b.setSample (c, i, b.getSample (c, i) * g);
                 minGr = jmin (minGr, (float) gr);
             }
+            if (! std::isfinite (gr) || ! std::isfinite (holdMax) || ! std::isfinite (curPk)) { gr = 0.0; holdPk.fill (0.0f); holdMax = curPk = 0.0f; }
             meterA = minGr;
         }
 
@@ -466,6 +524,7 @@ namespace AuditionFx
             for (auto& x : v) x = in.readFloat();
             importRaw (outGain, v[0]); importRaw (threshold, v[1]); importRaw (ratio, v[2]);
             importRaw (attack, v[3]);  importRaw (release, v[4]);
+            *cleanDet = false;   // impostazioni di Audition: rilevatore classico, come sempre finora
             extras.set ("header", String::toHexString (hdr, 8, 0));
             // valori oltre i cinque usati (riservati): conservati byte per byte, tutti, per riesportarli identici
             const auto* bytes = static_cast<const uint8*> (mb.getData()) + 32;
@@ -503,10 +562,40 @@ namespace AuditionFx
         AudioProcessorEditor* createEditor() override;
 
         AudioParameterFloat *threshold, *ratio, *attack, *release, *outGain;
+        AudioParameterBool* cleanDet;
 
     private:
         double sampleRate = 48000.0, gr = 0.0;
+        double thr = -20.0, slope = -0.75, makeup = 0.0;   // valori sfumati
+        bool started = false;
+        std::array<float, 12> holdPk {};   // massimi degli ultimi 12 ms, uno per ms
+        float holdMax = 0.0f, curPk = 0.0f;
+        int slotLen = 48, slotPos = 0, slotIdx = 0;
     };
+
+    /** Valore di un controllo che raggiunge quello nuovo con una curva a S (due passa-basso in serie): ne' scalini ne'
+        spigoli, che sui salti grandi si sentono come click. Fermo vale esattamente il valore chiesto.
+        Va avanti a campioni e non a blocchi: stesso risultato con ogni buffer. reset() in prepareToPlay. */
+    struct Glide
+    {
+        double lag = 0.0, v = 0.0;
+        bool on = false;   // false = parte gia' dal primo valore
+        void reset() { on = false; }
+        /** A inizio blocco: true se c'e' strada da fare. */
+        bool start (double target) { if (! on) { lag = v = target; on = true; } return v != target || lag != target; }
+        /** Un campione avanti; true finche' il valore cambia. */
+        bool step (double target, double k)
+        {
+            if (v == target && lag == target) return false;
+            lag = target + k * (lag - target);
+            v = lag + k * (v - lag);
+            if (std::abs (lag - target) < 1.0e-6 && std::abs (v - target) < 1.0e-6) lag = v = target;
+            return true;
+        }
+    };
+    inline constexpr double glideMs = 5.0;   // per ciascuno dei due passa-basso: in tutto circa 10 ms
+    /** Peso (0..1, curva a S) di una dissolvenza lunga len campioni. */
+    inline float fadeWeight (int pos, int len) { const float t = (float) (pos + 1) / (float) len; return t >= 1.0f ? 1.0f : t * t * (3.0f - 2.0f * t); }
 
     //==============================================================================
     // Dinamiche (gate automatico, compressore, espansore, limitatore)
@@ -541,28 +630,33 @@ namespace AuditionFx
         void prepareToPlay (double sr, int) override
         {
             sampleRate = sr; env = 0.0; gateGain = 1.0; holdLeft = 0; compGr = expGr = 0.0; limGain = 1.0;
+            for (auto& g : gl) g.reset();
         }
 
         void processFx (AudioBuffer<float>& b, MidiBuffer&) override
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
             const double sr = sampleRate;
-            const bool gOn = gateOn->get(), cOn = compOn->get(), eOn = expOn->get(), lOn = limOn->get();
+            // controlli mossi e moduli accesi/spenti: valori sfumati, niente scalini
+            double tgt[numGlides];
+            tgt[gMix] = gateOn->get() ? 1.0 : 0.0; tgt[cMix] = compOn->get() ? 1.0 : 0.0;
+            tgt[eMix] = expOn->get() ? 1.0 : 0.0;  tgt[lMix] = limOn->get() ? 1.0 : 0.0;
+            tgt[cThr] = compThr->get(); tgt[cSlope] = 1.0 / jmax (1.0f, compRatio->get()) - 1.0;
+            tgt[cAtk] = compAtk->get(); tgt[cRel] = compRel->get(); tgt[cMakeup] = compMakeup->get();
+            tgt[eThr] = expThr->get();  tgt[eSlope] = expRatio->get() - 1.0;
+            tgt[lThr] = limThr->get();  tgt[lRel] = limRel->get();
+            bool moving = false;
+            for (size_t k = 0; k < numGlides; ++k) moving = gl[k].start (tgt[k]) || moving;
+            const double ks = coef (glideMs, sr);
 
             const double gThr = gateThr->get();
             const double gUp = 1.0 / jmax (1.0, gateAtk->get() * 0.001 * sr);
             const double gDown = 1.0 / jmax (1.0, gateRel->get() * 0.001 * sr);
             const int holdSamples = (int) (gateHold->get() * 0.001 * sr);
 
-            const double cThr = compThr->get(), cSlope = 1.0 / jmax (1.0f, compRatio->get()) - 1.0;
-            const double ca = coef (compAtk->get(), sr), cr = coef (compRel->get(), sr);
-            const double makeup = cOn ? compMakeup->get() : 0.0;
-
-            const double eThr = expThr->get(), eSlope = expRatio->get() - 1.0;
+            double ca = coef (gl[cAtk].v, sr), cr = coef (gl[cRel].v, sr);
             const double ea = coef (1.0, sr), er = coef (30.0, sr);
-
-            const double lThrLin = fromDb (limThr->get());
-            const double lr = coef (limRel->get(), sr);
+            double lThrLin = fromDb (gl[lThr].v), lr = coef (gl[lRel].v, sr);
             const double envRel = coef (10.0, sr);
 
             int gateState = 0;   // 0 chiuso, 1 aperto, 2 in apertura, 3 in chiusura
@@ -576,8 +670,17 @@ namespace AuditionFx
                 env = jmax ((double) pk, env * envRel);
                 const double envDb = dB (env);
 
+                if (moving)
+                {
+                    moving = false;
+                    for (size_t k = 0; k < numGlides; ++k) moving = gl[k].step (tgt[k], ks) || moving;
+                    ca = coef (gl[cAtk].v, sr); cr = coef (gl[cRel].v, sr);
+                    lThrLin = fromDb (gl[lThr].v); lr = coef (gl[lRel].v, sr);
+                }
+
                 double g = 1.0;
-                if (gOn)
+                // modulo spento del tutto: stato a riposo, cosi' alla riaccensione non torna un guadagno vecchio
+                if (const double mix = gl[gMix].v; mix > 0.0)
                 {
                     double target;
                     if (envDb >= gThr) { holdLeft = holdSamples; target = 1.0; }
@@ -586,35 +689,39 @@ namespace AuditionFx
                     if (gateGain < target)      { gateGain = jmin (target, gateGain + gUp);   gateState = 2; }
                     else if (gateGain > target) { gateGain = jmax (target, gateGain - gDown); gateState = 3; }
                     else gateState = target > 0.5 ? 1 : 0;
-                    g *= gateGain;
+                    g *= mix == 1.0 ? gateGain : 1.0 + mix * (gateGain - 1.0);
                 }
+                else { gateGain = 1.0; holdLeft = 0; }
 
-                if (eOn)
+                if (const double mix = gl[eMix].v; mix > 0.0)
                 {
-                    const double under = envDb - eThr;
-                    const double target = under < 0.0 ? jmax (-96.0, under * eSlope) : 0.0;
+                    const double under = envDb - gl[eThr].v;
+                    const double target = under < 0.0 ? jmax (-96.0, under * gl[eSlope].v) : 0.0;
                     expGr = target + (target < expGr ? er : ea) * (expGr - target);
-                    g *= fromDb (expGr);
+                    g *= fromDb (expGr * mix);
                     minExp = jmin (minExp, (float) expGr);
                 }
+                else expGr = 0.0;
 
-                if (cOn)
+                if (const double mix = gl[cMix].v; mix > 0.0)
                 {
-                    const double over = dB (pk) - cThr;
-                    const double target = over > 0.0 ? over * cSlope : 0.0;
+                    const double over = dB (pk) - gl[cThr].v;
+                    const double target = over > 0.0 ? over * gl[cSlope].v : 0.0;
                     compGr = target + (target < compGr ? ca : cr) * (compGr - target);
-                    g *= fromDb (compGr + makeup);
+                    g *= fromDb ((compGr + gl[cMakeup].v) * mix);
                     minComp = jmin (minComp, (float) compGr);
                 }
+                else compGr = 0.0;
 
-                if (lOn)
+                if (const double mix = gl[lMix].v; mix > 0.0)
                 {
                     const double outPk = pk * g;
                     const double need = outPk > lThrLin ? lThrLin / outPk : 1.0;
                     if (need < limGain) { limGain = need; limiting = true; }
                     else limGain = need + lr * (limGain - need);
-                    g *= limGain;
+                    g *= mix == 1.0 ? limGain : 1.0 + mix * (limGain - 1.0);
                 }
+                else limGain = 1.0;
 
                 for (int c = 0; c < nc; ++c) b.setSample (c, i, (float) (b.getSample (c, i) * g));
             }
@@ -665,6 +772,9 @@ namespace AuditionFx
     private:
         double sampleRate = 48000.0, env = 0.0, gateGain = 1.0, compGr = 0.0, expGr = 0.0, limGain = 1.0;
         int holdLeft = 0;
+        // valori sfumati: quanto e' acceso ogni modulo (0..1) e i controlli che cambiano il guadagno
+        enum : size_t { gMix, cMix, eMix, lMix, cThr, cSlope, cAtk, cRel, cMakeup, eThr, eSlope, lThr, lRel, numGlides };
+        std::array<Glide, numGlides> gl;
     };
 
     //==============================================================================
@@ -694,8 +804,13 @@ namespace AuditionFx
             sampleRate = sr;
             capacity = (int) std::ceil (0.021 * sr) + 8;
             for (auto& s : st) s.init (capacity);
+            for (auto& s : oldSt) s.init (capacity);
             for (auto& d : delay) { d.assign ((size_t) capacity, 0.0f); }
-            for (auto& h : hist) std::fill (std::begin (h), std::end (h), 0.0f);
+            for (auto& d : peaks) d.assign ((size_t) capacity, 0.0f);
+            boostDb.reset();
+            fadePos = -1; fadeLen = jmax (1, (int) std::lround (0.010 * sr));
+            split = false; sameRun = 0;
+            for (auto& d : tpPeaks) d.assign ((size_t) capacity, 0.0f);
             writePos = 0;
             currentL = -1;
             latency.update();
@@ -707,50 +822,57 @@ namespace AuditionFx
             // la latenza la dichiara il thread dei messaggi (LatencyFollower): qui si legge soltanto
             if (lookaheadFromParams() != latency.get()) latency.requestUpdate();
             const int L = jlimit (1, jmax (1, capacity - 2), latency.get());
-            // look-ahead cambiato: si riparte dal guadagno attuale (non da 1), cosi' i picchi restano sotto il ceiling
-            if (L != currentL) { for (auto& s : st) s.reseed (s.boxFill > 0 ? jlimit (0.0, 1.0, s.boxSum / s.boxFill) : 1.0); currentL = L; }
-
-            const float in = (float) fromDb (boost->get());
-            const double ceil = fromDb (ceiling->get());
             const double rc = coef (release->get(), sampleRate);
+            const double ceil = fromDb (ceiling->get());
             const bool linked = link->get() || nc < 2, tp = truePeak->get();
-            // con i canali collegati st[1] non viene aggiornato: allo scollegamento riparte dallo stato di st[0]
-            if (! linked && wasLinked) st[1].copyFrom (st[0]);
-            wasLinked = linked;
+            if (currentL < 0) { currentL = L; currentCeil = ceil; currentTp = tp; }
+            const double boostT = boost->get(), ks = coef (glideMs, sampleRate);   // boost sfumato: niente scalini
+            bool moving = boostDb.start (boostT);
+            float in = (float) fromDb (boostDb.v);
+            // con i canali collegati st[1] non viene aggiornato: allo scollegamento riparte dallo stato di st[0].
+            // Al ricollegamento resta attivo (con lo stesso picco di st[0]) finche' i due guadagni coincidono
+            if (! linked && ! split) { st[1].copyFrom (st[0]); oldSt[1].copyFrom (oldSt[0]); split = true; }
+            if (! linked) sameRun = 0;
             float minGain = 1.0f;
 
             for (int i = 0; i < n; ++i)
             {
+                if (moving)
+                {
+                    moving = boostDb.step (boostT, ks);
+                    in = (float) fromDb (boostDb.v);
+                }
+                // look-ahead, ceiling o picco effettivo cambiati (una dissolvenza alla volta: l'ultimo valore arriva comunque)
+                if (fadePos < 0 && (L != currentL || ceil != currentCeil || tp != currentTp)) startFade (L, ceil, tp, linked && nc > 1, rc);
                 float x[2] = { b.getSample (0, i) * in, nc > 1 ? b.getSample (1, i) * in : 0.0f };
-                double need[2];
+                float pks[2] = { 0.0f, 0.0f };
                 for (int c = 0; c < nc; ++c)
                 {
-                    float pk = std::abs (x[c]);
-                    if (tp)
-                    {
-                        // stima del picco tra i campioni (interpolazione cubica a metà intervallo)
-                        auto& h = hist[c];
-                        const float mid = 0.5625f * (h[1] + h[2]) - 0.0625f * (h[0] + x[c]);
-                        pk = jmax (pk, std::abs (mid));
-                        h[0] = h[1]; h[1] = h[2]; h[2] = x[c];
-                    }
-                    need[c] = pk > ceil ? ceil / pk : 1.0;
+                    const float pk = std::abs (x[c]);
+                    pks[c] = pk >= 0.0f ? pk : 0.0f;   // un NaN non deve nascondere il picco dell'altro canale
                 }
-                if (linked && nc > 1) need[0] = need[1] = jmin (need[0], need[1]);
+                if (linked && nc > 1) pks[0] = pks[1] = jmax (pks[0], pks[1]);
 
-                // ritardo del segnale = L - 1 campioni
-                const int readPos = (writePos - (L - 1) + capacity) % capacity;
-                for (int c = 0; c < nc; ++c) delay[(size_t) c][(size_t) writePos] = x[c];
+                for (int c = 0; c < nc; ++c) { delay[(size_t) c][(size_t) writePos] = x[c]; peaks[(size_t) c][(size_t) writePos] = pks[c]; }
+                if (currentTp || (fadePos >= 0 && oldTp)) findTruePeaks (writePos, linked && nc > 1);
 
-                for (int c = 0; c < nc; ++c)
+                float y[2];
+                minGain = jmin (minGain, limitSample (st, currentL, currentCeil, currentTp, rc, nc, y));
+                if (fadePos >= 0)
                 {
-                    const double g = (linked && c == 1) ? lastG : st[c].push (need[c], L, rc);
-                    if (c == 0) lastG = g;
-                    float y = delay[(size_t) c][(size_t) readPos] * (float) g;
-                    y = jlimit ((float) -ceil, (float) ceil, y);
-                    b.setSample (c, i, y);
-                    minGain = jmin (minGain, (float) g);
+                    // catena vecchia (sotto il suo ceiling) e nuova (gia' sotto quello nuovo) in dissolvenza
+                    float o[2];
+                    limitSample (oldSt, oldL, oldCeil, oldTp, rc, nc, o);
+                    const float w = fadeWeight (fadePos, fadeLen);
+                    for (int c = 0; c < nc; ++c) y[c] = o[c] + w * (y[c] - o[c]);
+                    if (++fadePos >= fadeLen) fadePos = -1;
                 }
+                else if (split && linked && nc > 1)
+                {
+                    sameRun = std::abs (st[0].r - st[1].r) < 1.0e-7 ? sameRun + 1 : 0;
+                    if (sameRun > currentL) { split = false; sameRun = 0; }
+                }
+                for (int c = 0; c < nc; ++c) b.setSample (c, i, y[c]);
                 writePos = (writePos + 1) % capacity;
             }
             meterA = (float) dB (minGain);
@@ -849,12 +971,114 @@ namespace AuditionFx
             }
         };
 
-        double sampleRate = 48000.0, lastG = 1.0;
-        int capacity = 1024, writePos = 0, currentL = -1;
-        bool wasLinked = true;   // solo thread audio: canali collegati al blocco precedente
-        State st[2];
+        /** Guadagno che porta il picco pk al ceiling. */
+        static double needFor (float pk, double ceil) { return pk > ceil ? ceil / pk : 1.0; }
+
+        // picco effettivo: 8 punti per campione, filtro a fase lineare da 32 prese per punto (come ITU-R BS.1770 ma piu' fitto:
+        // con 4 punti e 12 prese una nota acuta sfugge di 0,3-0,7 dB). La stima arriva tpDelay campioni dopo
+        static constexpr int tpTaps = 32, tpDelay = tpTaps / 2, tpPhases = 8;
+        struct Interp
+        {
+            alignas (16) float h[tpTaps][tpPhases];
+            Interp()
+            {
+                auto bessel = [] (double x) { double sum = 1.0, t = 1.0; for (int k = 1; k < 30; ++k) { t *= x * x / (4.0 * k * k); sum += t; } return sum; };
+                for (int q = 0; q < tpPhases; ++q)
+                    for (int k = 0; k < tpTaps; ++k)
+                    {
+                        const double d = k - (tpDelay - 1) - q / (double) tpPhases, w = d / tpDelay;
+                        const double a = MathConstants<double>::pi * d;
+                        h[k][q] = (float) ((std::abs (d) < 1.0e-9 ? 1.0 : std::sin (a) / a) * bessel (5.0 * std::sqrt (jmax (0.0, 1.0 - w * w))) / bessel (5.0));
+                    }
+            }
+        };
+
+        /** Picco tra il campione pos - tpDelay e il successivo. */
+        float betweenSamples (int c, int pos) const
+        {
+            float wrap[tpTaps];
+            const auto& line = delay[(size_t) c];
+            const int from = pos - (tpTaps - 1);
+            const float* x = line.data() + from;
+            if (from < 0) { for (int k = 0; k < tpTaps; ++k) wrap[k] = line[(size_t) ((from + k + capacity) % capacity)]; x = wrap; }
+            float acc[tpPhases] {};
+            for (int k = 0; k < tpTaps; ++k)
+                for (int q = 0; q < tpPhases; ++q) acc[q] += interp.h[k][q] * x[k];
+            float m = 0.0f;
+            for (float v : acc) m = jmax (m, std::abs (v));
+            return m;
+        }
+        void findTruePeaks (int pos, bool linkedPair)
+        {
+            float a = betweenSamples (0, pos), b = betweenSamples (1, pos);
+            if (linkedPair) a = b = jmax (a, b);
+            tpPeaks[0][(size_t) pos] = a; tpPeaks[1][(size_t) pos] = b;
+        }
+
+        /** Ritardo della stima da togliere al look-ahead: cosi' la latenza dichiarata non cambia. */
+        static int tpShift (int L, bool tp) { return tp ? jmin (tpDelay, L - 1) : 0; }
+        /** Picco da tenere sotto il ceiling, per una catena con questo look-ahead. */
+        float peakAt (int c, int pos, int L, bool tp) const
+        {
+            if (! tp) return peaks[c][(size_t) pos];
+            const int d = tpShift (L, tp);
+            float pk = jmax (tpPeaks[c][(size_t) pos], peaks[c][(size_t) ((pos - d + capacity) % capacity)]);
+            if (d < tpDelay)
+            {
+                // latenza zero: la stima buona arriva tardi, intanto ne vale una corta (cubica, 2 campioni di ritardo)
+                auto x = [&] (int k) { return delay[c][(size_t) ((pos - k + capacity) % capacity)]; };
+                pk = jmax (pk, std::abs (0.5625f * (x (1) + x (2)) - 0.0625f * (x (0) + x (3))));
+            }
+            return pk;
+        }
+
+        /** Un campione della catena s con look-ahead L: uscita in y (ritardo L - 1), restituisce il guadagno piu' basso. */
+        float limitSample (State* s, int L, double ceil, bool tp, double rc, int nc, float* y)
+        {
+            const int len = L - tpShift (L, tp);
+            const size_t rd = (size_t) ((writePos - (L - 1) + capacity) % capacity);
+            const float top = (float) ceil;
+            double g[2];
+            g[0] = s[0].push (needFor (peakAt (0, writePos, L, tp), ceil), len, rc);
+            g[1] = split && nc > 1 ? s[1].push (needFor (peakAt (1, writePos, L, tp), ceil), len, rc) : g[0];
+            for (int c = 0; c < nc; ++c) y[c] = jlimit (-top, top, delay[(size_t) c][rd] * (float) g[c]);
+            return (float) jmin (g[0], g[1]);
+        }
+
+        /** Look-ahead, ceiling o picco effettivo cambiati: la catena attuale continua come "vecchia"; la nuova si ricostruisce ripassando
+            i picchi degli ultimi 21 ms, cosi' sta sotto il ceiling nuovo dal primo campione, senza tagli secchi. */
+        void startFade (int L, double ceil, bool tp, bool linkedPair, double rc)
+        {
+            const int len = L - tpShift (L, tp);
+            if (tp && ! currentTp)
+            {
+                // appena acceso: stime mancanti ricalcolate solo per i campioni ancora in viaggio
+                for (auto& p : tpPeaks) std::fill (p.begin(), p.end(), 0.0f);
+                for (int k = jmin (L + tpDelay, capacity - tpTaps); k >= 1; --k) findTruePeaks ((writePos - k + capacity) % capacity, linkedPair);
+            }
+            for (int c = 0; c < 2; ++c)
+            {
+                std::swap (oldSt[c], st[c]);   // scambio di memoria gia' pronta: nessuna allocazione
+                const auto& o = oldSt[c];
+                st[c].reseed (o.boxFill > 0 ? jlimit (0.0, 1.0, o.boxSum / o.boxFill) : 1.0);
+                for (int k = capacity - 1 - tpDelay; k >= 1; --k)
+                    st[c].push (needFor (peakAt (c, (writePos - k + capacity) % capacity, L, tp), ceil), len, rc);
+            }
+            oldL = currentL; currentL = L; oldCeil = currentCeil; currentCeil = ceil; oldTp = currentTp; currentTp = tp; fadePos = 0;
+        }
+
+        double sampleRate = 48000.0, currentCeil = 1.0, oldCeil = 1.0;
+        int capacity = 1024, writePos = 0, currentL = -1, oldL = 1;
+        int fadePos = -1, fadeLen = 1;   // dissolvenza di look-ahead, ceiling e picco effettivo (campioni); -1 = nessuna
+        bool split = false;              // st[1] attivo (canali scollegati, o ricollegati da poco)
+        int sameRun = 0;                 // campioni consecutivi in cui i due rilasci coincidono
+        Glide boostDb;
+        State st[2], oldSt[2];
+        std::vector<float> peaks[2];     // picchi degli ultimi campioni (per ricostruire la catena)
+        std::vector<float> tpPeaks[2];   // picchi tra i campioni (solo con "picco effettivo" acceso)
         std::vector<float> delay[2];
-        float hist[2][3] {};
+        bool currentTp = false, oldTp = false;
+        inline static const Interp interp;
     };
 
     //==============================================================================
@@ -1044,7 +1268,8 @@ namespace AuditionFx
             for (auto& s : state) std::fill (std::begin (s), std::end (s), 0.0);
             slotOn.fill (false);
             numActive = 0;
-            curGain = 1.0;
+            curGain = prevGain = 1.0;
+            fadePos = -1;
             hasRun = false;
         }
 
@@ -1052,57 +1277,70 @@ namespace AuditionFx
         {
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
 
-            // ricalcola i filtri solo se un parametro è cambiato (nessuna allocazione nel thread audio)
+            // ricalcola i filtri solo se un parametro è cambiato (nessuna allocazione nel thread audio). Durante una
+            // dissolvenza si aspetta che finisca: la modifica successiva parte da un punto stabile
             bool changed = false;
-            auto& ps = getParameters();
-            for (int k = 0; k < ps.size() && k < (int) lastSnapshot.size(); ++k)
+            if (fadePos < 0)
             {
-                // ultraQuiet e range30 non entrano nei filtri (compatibilita' Audition / grafico): niente ricalcolo
-                const auto* prm = ps.getUnchecked (k);
-                if (prm == ultraQuiet || prm == range30) continue;
-                const float v = prm->getValue();
-                if (v != lastSnapshot[(size_t) k]) { lastSnapshot[(size_t) k] = v; changed = true; }
+                auto& ps = getParameters();
+                for (int k = 0; k < ps.size() && k < (int) lastSnapshot.size(); ++k)
+                {
+                    // ultraQuiet e range30 non entrano nei filtri (compatibilita' Audition / grafico): niente ricalcolo
+                    const auto* prm = ps.getUnchecked (k);
+                    if (prm == ultraQuiet || prm == range30) continue;
+                    const float v = prm->getValue();
+                    if (v != lastSnapshot[(size_t) k]) { lastSnapshot[(size_t) k] = v; changed = true; }
+                }
             }
 
-            // a ogni modifica, per un blocco suonano insieme la catena vecchia e la nuova in dissolvenza:
-            // niente click quando si accende una banda o si trascina un punto
-            const bool fade = changed && hasRun && n <= fadeBuf.getNumSamples();
-            if (fade)
-            {
-                prevCount = numActive;
-                for (int a = 0; a < numActive; ++a) { prevIdx[a] = activeIdx[a]; prevQ[a] = slots[(size_t) activeIdx[a]]; }
-                std::memcpy (prevState, state, sizeof (state));
-                for (int c = 0; c < nc; ++c) fadeBuf.copyFrom (c, 0, b, c, 0, n);
-            }
-            const double prevGain = curGain;
+            // a ogni modifica suonano insieme la catena vecchia e la nuova in dissolvenza per 15 ms, con qualsiasi
+            // buffer: con la dissolvenza lunga un blocco, a 64 campioni (1,3 ms) si sentiva un click
             if (changed)
             {
+                if (hasRun)
+                {
+                    prevCount = numActive;
+                    for (int a = 0; a < numActive; ++a) { prevIdx[a] = activeIdx[a]; prevQ[a] = slots[(size_t) activeIdx[a]]; }
+                    std::memcpy (prevState, state, sizeof (state));
+                    prevGain = curGain;
+                    fadeLen = jmax (32, (int) std::lround (0.015 * sampleRate));
+                    fadePos = 0;
+                }
                 designSlots();
                 curGain = fromDb (masterGain->get());
             }
             hasRun = true;
+            if (fadePos < 0 && numActive == 0 && curGain == 1.0) return;   // EQ piatto: nessun calcolo
 
-            if (! fade && numActive == 0 && curGain == 1.0) return;   // EQ piatto: nessun calcolo
-
-            for (int c = 0; c < nc; ++c)
+            for (int pos = 0; pos < n;)
             {
-                runChain (b.getWritePointer (c), n, state[c], activeIdx, numActive, curGain);
-                if (fade)
+                const bool fade = fadePos >= 0;
+                const int len = fade ? jmin (n - pos, fadeLen - fadePos, fadeBuf.getNumSamples()) : n - pos;
+                for (int c = 0; c < nc; ++c)
                 {
-                    runChain (fadeBuf.getWritePointer (c), n, prevState[c], prevIdx, prevCount, prevGain, prevQ);
-                    auto* d = b.getWritePointer (c);
-                    const auto* o = fadeBuf.getReadPointer (c);
-                    const float step = 1.0f / (float) jmax (1, n);
-                    for (int i = 0; i < n; ++i)
+                    auto* d = b.getWritePointer (c, pos);
+                    if (fade) fadeBuf.copyFrom (c, 0, d, len);
+                    runChain (d, len, state[c], activeIdx, numActive, curGain);
+                    if (fade)
                     {
-                        const float t = (float) (i + 1) * step;
-                        d[i] = o[i] + t * (d[i] - o[i]);
+                        runChain (fadeBuf.getWritePointer (c), len, prevState[c], prevIdx, prevCount, prevGain, prevQ);
+                        const auto* o = fadeBuf.getReadPointer (c);
+                        for (int i = 0; i < len; ++i)
+                        {
+                            const float t = 0.5f - 0.5f * std::cos (MathConstants<float>::pi * (float) (fadePos + i + 1) / (float) fadeLen);
+                            d[i] = o[i] + t * (d[i] - o[i]);
+                        }
                     }
                 }
+                if (fade && (fadePos += len) >= fadeLen) fadePos = -1;
+                pos += len;
             }
             // protezione: uno stato non finito (NaN/inf) bloccherebbe il filtro per sempre
             for (int c = 0; c < nc; ++c)
+            {
                 if (! allFinite (state[c], 2 * maxFilters)) std::fill (std::begin (state[c]), std::end (state[c]), 0.0);
+                if (! allFinite (prevState[c], 2 * maxFilters)) std::fill (std::begin (prevState[c]), std::end (prevState[c]), 0.0);
+            }
         }
 
         // Audition: frequenze lineari 20..22050 Hz, guadagni ±48 dB, Q e larghezza = valore*10000,
@@ -1268,7 +1506,8 @@ namespace AuditionFx
             for (int a = 0; a < count; ++a) { slotState[2 * idx[a]] = cs[2 * a]; slotState[2 * idx[a] + 1] = cs[2 * a + 1]; }
         }
 
-        double sampleRate = 48000.0, curGain = 1.0;
+        double sampleRate = 48000.0, curGain = 1.0, prevGain = 1.0;
+        int fadePos = -1, fadeLen = 720;   // dissolvenza in corso (-1 = nessuna)
         bool hasRun = false;
         AudioBuffer<float> fadeBuf;
         Biquad prevQ[maxFilters];
@@ -1287,9 +1526,9 @@ namespace AuditionFx
 }   // namespace AuditionFx (i file seguenti lo riaprono da soli)
 #include "BuiltinEffects.h"
 #include "NoiseReduction.h"
-#include "VoiceDeepener.h"
 #include "DynamicBand.h"
 #include "PitchCorrector.h"
+#include "VoiceDeepener.h"
 #include "VoiceRestore.h"
 #include "AutoVocoder.h"
 #include "RetroColor.h"

@@ -119,6 +119,7 @@ namespace AuditionFx
             }
             for (auto& c : ch) prepareChan (c);
             std::fill (std::begin (lastMix), std::end (lastMix), -1.0f);
+            for (auto* r : { inRamp, outRamp }) { r[0].reset(); r[1].reset(); }
             selW = algoSet (algo->getIndex()).nrMix;
             setLatencySamples (Lc + nrLat + N);
         }
@@ -389,11 +390,11 @@ namespace AuditionFx
                 if (! linked) ch[1] = ch[0];   // il destro riparte dallo stato del sinistro (stesso flusso fino a qui)
                 wasLinked = linked;
             }
+            applyRamp (inRamp, b, nc, pos, n, gi);   // dopo il confronto L = R, che guarda l'ingresso originale
             for (int c = 0; c < nc; ++c)
             {
                 auto* x = b.getWritePointer (c, pos);
                 auto* w = wetBuf.getWritePointer (c);
-                for (int i = 0; i < n; ++i) x[i] *= gi;
                 if (c < np) for (int i = 0; i < n; ++i) x[i] = declip (ch[c], x[i]);
                 else std::copy (b.getReadPointer (0, pos), b.getReadPointer (0, pos) + n, x);
                 std::copy (x, x + n, w);
@@ -437,12 +438,24 @@ namespace AuditionFx
                     if (++C.decN == pitchDec) { C.pb[(size_t) C.pbPos] = C.decAcc; C.pbPos = (C.pbPos + 1) % pitchLen; C.decN = 0; C.decAcc = 0.0f; }
                     C.fifoW[(size_t) C.fill] = wet;
                     C.fifoD[(size_t) C.fill] = dry;
-                    x[i] = C.fifoOut[(size_t) C.fill] * go;
+                    x[i] = C.fifoOut[(size_t) C.fill];
                     if (++C.fill == H) { frame (C, c == 0, as); C.fill = 0; }
                 }
             }
             selW = sw;
             if (np == 1 && nc == 2) std::copy (b.getReadPointer (0, pos), b.getReadPointer (0, pos) + n, b.getWritePointer (1, pos));
+            applyRamp (outRamp, b, nc, pos, n, go);
+        }
+
+        /** Guadagno sfumato con due poli da 5 ms: partenza e arrivo senza spigoli. A valore fermo e' un semplice prodotto. */
+        void applyRamp (GainRamp* r, AudioBuffer<float>& b, int nc, int pos, int n, float target)
+        {
+            const float k = (float) coef (5.0, sampleRate);
+            for (int i = 0; i < n; ++i)
+            {
+                const float g = r[1].next (r[0].next (target, k), k);
+                for (int c = 0; c < nc; ++c) b.getWritePointer (c)[pos + i] *= g;
+            }
         }
 
         void updateMixWeights()
@@ -989,6 +1002,7 @@ namespace AuditionFx
         double sampleRate = 48000.0, hopSec = 0.005, selW = 1.0;
         int order = 10, N = 1024, H = 256, bins = 513, Lc = 64, nrLat = 0, dryMask = 0, pitchDec = 4, pitchTauMin = 28, pitchTauMax = 207, pitchLen = 574, tdFrames = 8, lastAlgo = -1;
         bool wasLinked = true;
+        GainRamp inRamp[2], outRamp[2];
         float lastMix[6] { -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f };
         /** La latenza si dichiara sul thread dei messaggi: il thread audio scrive solo il valore e chiede l'aggiornamento. */
         struct LatencyPoster : AsyncUpdater

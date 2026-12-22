@@ -40,7 +40,7 @@ namespace AuditionFx
             fc = 0.0; fcBuilt = -1.0; lg = 0.0; ogDb = 0.0; og = 0.0; amt = 0.0; xc = xe = xs = 0.0;
             for (auto& c : ch) c = {};
             dcX1 = dcY1 = 0.0;
-            efBuilt = -1.0;
+            efNow = efMid = -1.0;
             meterA = 0.0f;
         }
 
@@ -58,13 +58,14 @@ namespace AuditionFx
             const double ogT  = snap (outGain->get(), 0.01);
             const double thr  = jmax (thrMin, snap (threshold->get(), 0.1));
             const double tc = compOn->get() ? 1.0 : 0.0, te = enhOn->get() ? 1.0 : 0.0, ts = soloLow->get() ? 1.0 : 0.0;
-            if (ef != efBuilt)
+            const double kEf = coef (6.0, sampleRate);
+            auto designEnh = [this] (double f)
             {
-                efBuilt = ef;
-                const double w0 = MathConstants<double>::twoPi * ef / sampleRate, al = std::sin (w0) / (2.0 * enhQ), c = std::cos (w0), a0 = 1.0 + al;
+                const double w0 = MathConstants<double>::twoPi * f / sampleRate, al = std::sin (w0) / (2.0 * enhQ), c = std::cos (w0), a0 = 1.0 + al;
                 eb0 = (1.0 - c) * 0.5 / a0; eb1 = (1.0 - c) / a0; ea1 = -2.0 * c / a0; ea2 = (1.0 - al) / a0;
-                pHp = 1.0 - std::sin (MathConstants<double>::twoPi * enhPostC * ef / sampleRate);
-            }
+                pHp = 1.0 - std::sin (MathConstants<double>::twoPi * enhPostC * f / sampleRate);
+            };
+            if (efNow < 0.0) { efNow = efMid = ef; designEnh (ef); }   // primo valore: subito
             float* d[2] = { b.getWritePointer (0), nc > 1 ? b.getWritePointer (1) : nullptr };
             double maxGr = 0.0;
             for (int i = 0; i < n; ++i)
@@ -85,6 +86,14 @@ namespace AuditionFx
                     A1 = -2.0 * cw / a0; A2 = (1.0 - al) / a0;
                     lb0 = (1.0 - cw) * 0.5 / a0; lb1 = (1.0 - cw) / a0;
                     hb0 = (1.0 + cw) * 0.5 / a0; hb1 = -(1.0 + cw) / a0;
+                }
+                // frequenza dell'enhancer mossa: scorre in ~20 ms (due poli da 6 ms) ricalcolando i filtri, niente scatti
+                if (efNow != ef)
+                {
+                    efMid = ef + kEf * (efMid - ef);
+                    efNow = efMid + kEf * (efNow - efMid);
+                    if (std::abs (efNow - ef) < 1.0e-3 && std::abs (efMid - ef) < 1.0e-3) efNow = efMid = ef;
+                    designEnh (efNow);
                 }
                 const double gOut = og;
                 for (int c = 0; c < nc; ++c)
@@ -167,7 +176,7 @@ namespace AuditionFx
         double sampleRate = 48000.0, aP = 0.0, aAtt = 0.0, aRel = 0.0;
         double fc = 0.0, fcBuilt = -1.0, lg = 0.0, ogDb = 0.0, og = 0.0, amt = 0.0, xc = 0.0, xe = 0.0, xs = 0.0;
         double A1 = 0.0, A2 = 0.0, lb0 = 0.0, lb1 = 0.0, hb0 = 0.0, hb1 = 0.0;
-        double efBuilt = -1.0, eb0 = 0.0, eb1 = 0.0, ea1 = 0.0, ea2 = 0.0, pHp = 0.0;
+        double efNow = -1.0, efMid = -1.0, eb0 = 0.0, eb1 = 0.0, ea1 = 0.0, ea2 = 0.0, pHp = 0.0;
         double dcX1 = 0.0, dcY1 = 0.0;
         Chan ch[2];
     };

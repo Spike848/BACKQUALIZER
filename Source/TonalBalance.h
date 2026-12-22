@@ -3,7 +3,9 @@
 // Ogni 64 campioni analizza lo spettro (finestre di Hann da 256, 1024 e 2048 punti, 128 bande gaussiane in log-f),
 // una piccola rete convolutiva 1-D sulle bande calcola la curva di guadagno (dB) che porta il suono verso un
 // equilibrio tonale "medio"; la curva diventa un FIR a fase minima da 1024 punti (cepstrum piegato, FFT 2048)
-// applicato con convoluzione FFT e dissolvenza lineare tra il filtro precedente e il nuovo dentro il blocco.
+// applicato con dissolvenza lineare tra il filtro precedente e il nuovo dentro il blocco.
+// Costo: la rete usa la convoluzione veloce di Toom-Cook (8 prodotti invece di 20 ogni 4 nodi), il FIR la convoluzione
+// a partizioni da un blocco (FFT da 128 punti invece di 2048); stesso risultato a meno degli arrotondamenti.
 // Modello ricavato da misure a scatola nera (render offline a 48 kHz): stesse formule, stessi pesi e stessa
 // tempistica del modello python di riferimento (model.py: process() e la sua forma a blocchi); vedi PORT.md.
 // Altre frequenze di campionamento: blocco, finestre e FIR scalano per potenze di due (88,2/96 kHz -> x2,
@@ -13,30 +15,33 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
-#include <complex>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
-// nucleo vettoriale della rete: AVX (con FMA se AVX2) quando il compilatore lo abilita, altrimenti SSE2 (sempre su x64)
-#if defined (__AVX__)
+// Nuclei vettoriali: SSE2 (sempre su x64) oppure AVX2 + FMA scelto all'avvio se la CPU e Windows lo permettono, cosi'
+// l'eseguibile resta compatibile con tutte le CPU. Sulle altre architetture (o con TB_FORCE_GENERIC) codice semplice.
+#if (defined (_M_X64) || defined (__x86_64__)) && ! defined (TB_FORCE_GENERIC)
  #include <immintrin.h>
- #define TB_SIMD_AVX 1
- #define TB_SIMD_SSE 0
- #if defined (__AVX2__)
-  #define TB_SIMD_FMA 1
+ #define TB_X64 1
+ #if defined (_MSC_VER) && ! defined (__clang__)
+  #include <intrin.h>
+  #define TB_AVX2 1
+ #elif defined (__AVX2__) && defined (__FMA__)
+  #define TB_AVX2 1
  #else
-  #define TB_SIMD_FMA 0
+  #define TB_AVX2 0
  #endif
-#elif defined (_M_X64) || defined (__x86_64__) || (defined (_M_IX86_FP) && _M_IX86_FP >= 2) || defined (__SSE2__)
- #include <emmintrin.h>
- #define TB_SIMD_AVX 0
- #define TB_SIMD_SSE 1
- #define TB_SIMD_FMA 0
 #else
- #define TB_SIMD_AVX 0
- #define TB_SIMD_SSE 0
- #define TB_SIMD_FMA 0
+ #define TB_X64 0
+ #define TB_AVX2 0
+#endif
+#if defined (_MSC_VER)
+ #define TB_INLINE __forceinline
+#else
+ #define TB_INLINE inline
 #endif
 
 namespace AuditionFx
@@ -5723,82 +5728,314 @@ namespace AuditionFx
             return y;
         }
 
-        /** tanh razionale (errore assoluto < 4e-7 su tutto l'asse): la rete ne calcola ~25000 per blocco. */
-        inline float fastTanh (float x)
+        //==============================================================================
+        // Vettori: F = 8 float, D = 4 double. Stesse operazioni in tre versioni (AVX2+FMA, SSE2, generica).
+        // end() va chiamata alla fine di ogni nucleo: dopo l'AVX azzera le meta' alte, altrimenti il codice SSE rallenta.
+        constexpr double roundMagic = 6755399441055744.0;      // 1,5 * 2^52: x + magic arrotonda x e lo lascia nei bit bassi
+       #if TB_AVX2
+        struct SimdAvx2
         {
+            using F = __m256; using D = __m256d;
+            static TB_INLINE F load (const float* p) { return _mm256_loadu_ps (p); }
+            static TB_INLINE void store (float* p, F a) { _mm256_storeu_ps (p, a); }
+            static TB_INLINE F set (float v) { return _mm256_set1_ps (v); }
+            static TB_INLINE F add (F a, F b) { return _mm256_add_ps (a, b); }
+            static TB_INLINE F sub (F a, F b) { return _mm256_sub_ps (a, b); }
+            static TB_INLINE F mul (F a, F b) { return _mm256_mul_ps (a, b); }
+            static TB_INLINE F div (F a, F b) { return _mm256_div_ps (a, b); }
+            static TB_INLINE F clamp (F a, F lo, F hi) { return _mm256_min_ps (_mm256_max_ps (a, lo), hi); }
+            static TB_INLINE F madd (F a, F b, F c) { return _mm256_fmadd_ps (a, b, c); }
+            static TB_INLINE D load (const double* p) { return _mm256_loadu_pd (p); }
+            static TB_INLINE void store (double* p, D a) { _mm256_storeu_pd (p, a); }
+            static TB_INLINE D set (double v) { return _mm256_set1_pd (v); }
+            static TB_INLINE D add (D a, D b) { return _mm256_add_pd (a, b); }
+            static TB_INLINE D sub (D a, D b) { return _mm256_sub_pd (a, b); }
+            static TB_INLINE D mul (D a, D b) { return _mm256_mul_pd (a, b); }
+            static TB_INLINE D div (D a, D b) { return _mm256_div_pd (a, b); }
+            static TB_INLINE D madd (D a, D b, D c) { return _mm256_fmadd_pd (a, b, c); }
+            static TB_INLINE D gt (D a, D b) { return _mm256_cmp_pd (a, b, _CMP_GT_OQ); }
+            static TB_INLINE D sel (D m, D a, D b) { return _mm256_blendv_pd (b, a, m); }
+            static TB_INLINE D flip (D a, D sign) { return _mm256_xor_pd (a, sign); }
+            static TB_INLINE D rev (D a) { return _mm256_permute4x64_pd (a, 0x1b); }
+            static TB_INLINE void deint (D a, D b, D& e, D& o)
+            {
+                e = _mm256_permute4x64_pd (_mm256_unpacklo_pd (a, b), 0xd8); o = _mm256_permute4x64_pd (_mm256_unpackhi_pd (a, b), 0xd8);
+            }
+            static TB_INLINE void inter (D e, D o, D& a, D& b)
+            {
+                e = _mm256_permute4x64_pd (e, 0xd8); o = _mm256_permute4x64_pd (o, 0xd8);
+                a = _mm256_unpacklo_pd (e, o); b = _mm256_unpackhi_pd (e, o);
+            }
+            static TB_INLINE void transpose (D& a, D& b, D& c, D& d)
+            {
+                const D t0 = _mm256_unpacklo_pd (a, b), t1 = _mm256_unpackhi_pd (a, b), t2 = _mm256_unpacklo_pd (c, d), t3 = _mm256_unpackhi_pd (c, d);
+                a = _mm256_permute2f128_pd (t0, t2, 0x20); b = _mm256_permute2f128_pd (t1, t3, 0x20);
+                c = _mm256_permute2f128_pd (t0, t2, 0x31); d = _mm256_permute2f128_pd (t1, t3, 0x31);
+            }
+            // t = intero n + roundMagic
+            static TB_INLINE D pow2 (D t) { return _mm256_castsi256_pd (_mm256_add_epi64 (_mm256_slli_epi64 (_mm256_castpd_si256 (t), 52), _mm256_set1_epi64x (0x3ff0000000000000LL))); }
+            static TB_INLINE D odd (D t) { return _mm256_castsi256_pd (_mm256_sub_epi64 (_mm256_setzero_si256(), _mm256_and_si256 (_mm256_castpd_si256 (t), _mm256_set1_epi64x (1)))); }
+            static TB_INLINE D signBit1 (D t, int plus) { return _mm256_castsi256_pd (_mm256_slli_epi64 (_mm256_srli_epi64 (_mm256_slli_epi64 (_mm256_add_epi64 (_mm256_castpd_si256 (t), _mm256_set1_epi64x (plus)), 62), 63), 63)); }
+            static TB_INLINE void split (D x, D& m, D& e)      // x = m * 2^e, m in [1, 2)
+            {
+                const __m256i b = _mm256_castpd_si256 (x);
+                m = _mm256_castsi256_pd (_mm256_or_si256 (_mm256_and_si256 (b, _mm256_set1_epi64x (0x000fffffffffffffLL)), _mm256_set1_epi64x (0x3ff0000000000000LL)));
+                e = _mm256_sub_pd (_mm256_castsi256_pd (_mm256_or_si256 (_mm256_srli_epi64 (b, 52), _mm256_set1_epi64x (0x4330000000000000LL))), _mm256_set1_pd (4503599627370496.0 + 1023.0));
+            }
+            static TB_INLINE void end() { _mm256_zeroupper(); }
+        };
+       #endif
+       #if TB_X64
+        struct SimdBase
+        {
+            struct F { __m128 a, b; };
+            struct D { __m128d a, b; };
+            static TB_INLINE F load (const float* p) { return { _mm_loadu_ps (p), _mm_loadu_ps (p + 4) }; }
+            static TB_INLINE void store (float* p, F x) { _mm_storeu_ps (p, x.a); _mm_storeu_ps (p + 4, x.b); }
+            static TB_INLINE F set (float v) { const __m128 x = _mm_set1_ps (v); return { x, x }; }
+            static TB_INLINE F add (F x, F y) { return { _mm_add_ps (x.a, y.a), _mm_add_ps (x.b, y.b) }; }
+            static TB_INLINE F sub (F x, F y) { return { _mm_sub_ps (x.a, y.a), _mm_sub_ps (x.b, y.b) }; }
+            static TB_INLINE F mul (F x, F y) { return { _mm_mul_ps (x.a, y.a), _mm_mul_ps (x.b, y.b) }; }
+            static TB_INLINE F div (F x, F y) { return { _mm_div_ps (x.a, y.a), _mm_div_ps (x.b, y.b) }; }
+            static TB_INLINE F clamp (F x, F lo, F hi) { return { _mm_min_ps (_mm_max_ps (x.a, lo.a), hi.a), _mm_min_ps (_mm_max_ps (x.b, lo.b), hi.b) }; }
+            static TB_INLINE F madd (F x, F y, F z) { return add (mul (x, y), z); }
+            static TB_INLINE D load (const double* p) { return { _mm_loadu_pd (p), _mm_loadu_pd (p + 2) }; }
+            static TB_INLINE void store (double* p, D x) { _mm_storeu_pd (p, x.a); _mm_storeu_pd (p + 2, x.b); }
+            static TB_INLINE D set (double v) { const __m128d x = _mm_set1_pd (v); return { x, x }; }
+            static TB_INLINE D add (D x, D y) { return { _mm_add_pd (x.a, y.a), _mm_add_pd (x.b, y.b) }; }
+            static TB_INLINE D sub (D x, D y) { return { _mm_sub_pd (x.a, y.a), _mm_sub_pd (x.b, y.b) }; }
+            static TB_INLINE D mul (D x, D y) { return { _mm_mul_pd (x.a, y.a), _mm_mul_pd (x.b, y.b) }; }
+            static TB_INLINE D div (D x, D y) { return { _mm_div_pd (x.a, y.a), _mm_div_pd (x.b, y.b) }; }
+            static TB_INLINE D madd (D x, D y, D z) { return add (mul (x, y), z); }
+            static TB_INLINE D gt (D x, D y) { return { _mm_cmpgt_pd (x.a, y.a), _mm_cmpgt_pd (x.b, y.b) }; }
+            static TB_INLINE D sel (D m, D x, D y)
+            {
+                return { _mm_or_pd (_mm_and_pd (m.a, x.a), _mm_andnot_pd (m.a, y.a)), _mm_or_pd (_mm_and_pd (m.b, x.b), _mm_andnot_pd (m.b, y.b)) };
+            }
+            static TB_INLINE D flip (D x, D s) { return { _mm_xor_pd (x.a, s.a), _mm_xor_pd (x.b, s.b) }; }
+            static TB_INLINE D rev (D x) { return { _mm_shuffle_pd (x.b, x.b, 1), _mm_shuffle_pd (x.a, x.a, 1) }; }
+            static TB_INLINE void deint (D x, D y, D& e, D& o)
+            {
+                e = { _mm_unpacklo_pd (x.a, x.b), _mm_unpacklo_pd (y.a, y.b) }; o = { _mm_unpackhi_pd (x.a, x.b), _mm_unpackhi_pd (y.a, y.b) };
+            }
+            static TB_INLINE void inter (D e, D o, D& x, D& y)
+            {
+                x = { _mm_unpacklo_pd (e.a, o.a), _mm_unpackhi_pd (e.a, o.a) }; y = { _mm_unpacklo_pd (e.b, o.b), _mm_unpackhi_pd (e.b, o.b) };
+            }
+            static TB_INLINE void transpose (D& a, D& b, D& c, D& d)
+            {
+                const D t0 { _mm_unpacklo_pd (a.a, b.a), _mm_unpacklo_pd (c.a, d.a) }, t1 { _mm_unpackhi_pd (a.a, b.a), _mm_unpackhi_pd (c.a, d.a) };
+                const D t2 { _mm_unpacklo_pd (a.b, b.b), _mm_unpacklo_pd (c.b, d.b) }, t3 { _mm_unpackhi_pd (a.b, b.b), _mm_unpackhi_pd (c.b, d.b) };
+                a = t0; b = t1; c = t2; d = t3;
+            }
+            static TB_INLINE __m128d pow2h (__m128d t) { return _mm_castsi128_pd (_mm_add_epi64 (_mm_slli_epi64 (_mm_castpd_si128 (t), 52), _mm_set1_epi64x (0x3ff0000000000000LL))); }
+            static TB_INLINE D pow2 (D t) { return { pow2h (t.a), pow2h (t.b) }; }
+            static TB_INLINE __m128d oddh (__m128d t) { return _mm_castsi128_pd (_mm_sub_epi64 (_mm_setzero_si128(), _mm_and_si128 (_mm_castpd_si128 (t), _mm_set1_epi64x (1)))); }
+            static TB_INLINE D odd (D t) { return { oddh (t.a), oddh (t.b) }; }
+            static TB_INLINE __m128d signh (__m128d t, int plus) { return _mm_castsi128_pd (_mm_slli_epi64 (_mm_srli_epi64 (_mm_slli_epi64 (_mm_add_epi64 (_mm_castpd_si128 (t), _mm_set1_epi64x (plus)), 62), 63), 63)); }
+            static TB_INLINE D signBit1 (D t, int plus) { return { signh (t.a, plus), signh (t.b, plus) }; }
+            static TB_INLINE void splith (__m128d x, __m128d& m, __m128d& e)
+            {
+                const __m128i b = _mm_castpd_si128 (x);
+                m = _mm_castsi128_pd (_mm_or_si128 (_mm_and_si128 (b, _mm_set1_epi64x (0x000fffffffffffffLL)), _mm_set1_epi64x (0x3ff0000000000000LL)));
+                e = _mm_sub_pd (_mm_castsi128_pd (_mm_or_si128 (_mm_srli_epi64 (b, 52), _mm_set1_epi64x (0x4330000000000000LL))), _mm_set1_pd (4503599627370496.0 + 1023.0));
+            }
+            static TB_INLINE void split (D x, D& m, D& e) { splith (x.a, m.a, e.a); splith (x.b, m.b, e.b); }
+            static TB_INLINE void end() {}
+        };
+       #else
+        struct SimdBase
+        {
+            struct F { float v[8]; };
+            struct D { double v[4]; };
+            template <class Fn> static TB_INLINE F mapF (Fn f) { F r; for (int i = 0; i < 8; ++i) r.v[i] = f (i); return r; }
+            template <class Fn> static TB_INLINE D mapD (Fn f) { D r; for (int i = 0; i < 4; ++i) r.v[i] = f (i); return r; }
+            static uint64_t bits (double x) { return std::bit_cast<uint64_t> (x); }
+            static double dbl (uint64_t x) { return std::bit_cast<double> (x); }
+            static F load (const float* p) { return mapF ([&] (int i) { return p[i]; }); }
+            static void store (float* p, const F& x) { for (int i = 0; i < 8; ++i) p[i] = x.v[i]; }
+            static F set (float v) { return mapF ([&] (int) { return v; }); }
+            static F add (const F& x, const F& y) { return mapF ([&] (int i) { return x.v[i] + y.v[i]; }); }
+            static F sub (const F& x, const F& y) { return mapF ([&] (int i) { return x.v[i] - y.v[i]; }); }
+            static F mul (const F& x, const F& y) { return mapF ([&] (int i) { return x.v[i] * y.v[i]; }); }
+            static F div (const F& x, const F& y) { return mapF ([&] (int i) { return x.v[i] / y.v[i]; }); }
+            static F clamp (const F& x, const F& lo, const F& hi) { return mapF ([&] (int i) { return std::min (std::max (x.v[i], lo.v[i]), hi.v[i]); }); }
+            static F madd (const F& x, const F& y, const F& z) { return mapF ([&] (int i) { return x.v[i] * y.v[i] + z.v[i]; }); }
+            static D load (const double* p) { return mapD ([&] (int i) { return p[i]; }); }
+            static void store (double* p, const D& x) { for (int i = 0; i < 4; ++i) p[i] = x.v[i]; }
+            static D set (double v) { return mapD ([&] (int) { return v; }); }
+            static D add (const D& x, const D& y) { return mapD ([&] (int i) { return x.v[i] + y.v[i]; }); }
+            static D sub (const D& x, const D& y) { return mapD ([&] (int i) { return x.v[i] - y.v[i]; }); }
+            static D mul (const D& x, const D& y) { return mapD ([&] (int i) { return x.v[i] * y.v[i]; }); }
+            static D div (const D& x, const D& y) { return mapD ([&] (int i) { return x.v[i] / y.v[i]; }); }
+            static D madd (const D& x, const D& y, const D& z) { return mapD ([&] (int i) { return x.v[i] * y.v[i] + z.v[i]; }); }
+            static D gt (const D& x, const D& y) { return mapD ([&] (int i) { return x.v[i] > y.v[i] ? 1.0 : 0.0; }); }
+            static D sel (const D& m, const D& x, const D& y) { return mapD ([&] (int i) { return m.v[i] != 0.0 ? x.v[i] : y.v[i]; }); }
+            static D flip (const D& x, const D& s) { return mapD ([&] (int i) { return x.v[i] * s.v[i]; }); }
+            static D rev (const D& x) { return mapD ([&] (int i) { return x.v[3 - i]; }); }
+            static void deint (D x, D y, D& e, D& o) { e = { { x.v[0], x.v[2], y.v[0], y.v[2] } }; o = { { x.v[1], x.v[3], y.v[1], y.v[3] } }; }
+            static void inter (D e, D o, D& x, D& y) { x = { { e.v[0], o.v[0], e.v[1], o.v[1] } }; y = { { e.v[2], o.v[2], e.v[3], o.v[3] } }; }
+            static void transpose (D& a, D& b, D& c, D& d)
+            {
+                D* m[4] = { &a, &b, &c, &d };
+                for (int i = 0; i < 4; ++i) for (int j = i + 1; j < 4; ++j) std::swap (m[i]->v[j], m[j]->v[i]);
+            }
+            static D pow2 (const D& t) { return mapD ([&] (int i) { return dbl ((bits (t.v[i]) << 52) + 0x3ff0000000000000ULL); }); }
+            static D odd (const D& t) { return mapD ([&] (int i) { return (double) (bits (t.v[i]) & 1); }); }
+            static D signBit1 (const D& t, int plus) { return mapD ([&] (int i) { return ((bits (t.v[i]) + (uint64_t) plus) & 2) != 0 ? -1.0 : 1.0; }); }
+            static void split (const D& x, D& m, D& e)
+            {
+                m = mapD ([&] (int i) { return dbl ((bits (x.v[i]) & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL); });
+                e = mapD ([&] (int i) { return (double) (int) (bits (x.v[i]) >> 52) - 1023.0; });
+            }
+            static void end() {}
+        };
+       #endif
+
+        /** AVX2 + FMA utilizzabili (CPU e sistema operativo)? */
+        inline bool cpuHasAvx2()
+        {
+           #if ! TB_AVX2 || defined (TB_FORCE_SSE)
+            return false;
+           #elif defined (_MSC_VER)
+            static const bool ok = []
+            {
+                int r[4] {};
+                __cpuid (r, 0);
+                if (r[0] < 7) return false;
+                __cpuid (r, 1);
+                const int need = (1 << 12) | (1 << 27) | (1 << 28);      // FMA, OSXSAVE, AVX
+                if ((r[2] & need) != need || (_xgetbv (0) & 6) != 6) return false;
+                __cpuidex (r, 7, 0);
+                return (r[1] & (1 << 5)) != 0;                           // AVX2
+            }();
+            return ok;
+           #else
+            return true;
+           #endif
+        }
+
+        /** tanh razionale (errore assoluto < 4e-7 su tutto l'asse): la rete ne calcola ~25000 per blocco. */
+        template <class S>
+        static TB_INLINE typename S::F fastTanh (typename S::F x)
+        {
+            using F = typename S::F;
             const float c = 7.90531110763549805f;
-            x = x < -c ? -c : (x > c ? c : x);
-            const float x2 = x * x;
-            float p = -2.76076847742355e-16f;
-            p = p * x2 + 2.00018790482477e-13f;
-            p = p * x2 - 8.60467152213735e-11f;
-            p = p * x2 + 5.12229709037114e-08f;
-            p = p * x2 + 1.48572235717979e-05f;
-            p = p * x2 + 6.37261928875436e-04f;
-            p = p * x2 + 4.89352455891786e-03f;
-            float q = 1.19825839466702e-06f;
-            q = q * x2 + 1.18534705686654e-04f;
-            q = q * x2 + 2.26843463243900e-03f;
-            q = q * x2 + 4.89352518554385e-03f;
-            return x * p / q;
+            x = S::clamp (x, S::set (-c), S::set (c));
+            const F x2 = S::mul (x, x);
+            F p = S::set (-2.76076847742355e-16f);
+            for (float k : { 2.00018790482477e-13f, -8.60467152213735e-11f, 5.12229709037114e-08f, 1.48572235717979e-05f, 6.37261928875436e-04f, 4.89352455891786e-03f })
+                p = S::madd (p, x2, S::set (k));
+            F q = S::set (1.19825839466702e-06f);
+            for (float k : { 1.18534705686654e-04f, 2.26843463243900e-03f, 4.89352518554385e-03f }) q = S::madd (q, x2, S::set (k));
+            return S::div (S::mul (x, p), q);
         }
 
         //==============================================================================
-        /** FFT complessa radice 2 in double (tabelle preparate in init, nessuna allocazione in run). */
+        /** FFT complessa di Stockham radice 4 (piu' una passata radice 2 se serve), re/im separati, n >= 16 potenza di due.
+            Tabelle preparate in init, nessuna allocazione in run. */
         class ComplexFft
         {
         public:
             void init (int size)
             {
                 n = size;
-                int bits = 0;
-                while ((1 << bits) < n) ++bits;
-                rev.assign ((size_t) n, 0);
-                for (int i = 0; i < n; ++i)
-                {
-                    int r = 0;
-                    for (int b = 0; b < bits; ++b) if (i & (1 << b)) r |= 1 << (bits - 1 - b);
-                    rev[(size_t) i] = r;
-                }
-                twr.assign ((size_t) std::max (1, n / 2), 0.0);
-                twi.assign ((size_t) std::max (1, n / 2), 0.0);
-                for (int k = 0; k < n / 2; ++k)
-                {
-                    const double a = -2.0 * pi * (double) k / (double) n;
-                    twr[(size_t) k] = std::cos (a); twi[(size_t) k] = std::sin (a);
-                }
+                tw.clear();
+                for (int len = n; len > 4; len /= 4)
+                    for (int h = 1; h <= 3; ++h)
+                        for (int part = 0; part < 2; ++part)
+                            for (int p = 0; p < len / 4; ++p)
+                            {
+                                const double a = -2.0 * pi * (double) (h * p) / (double) len;
+                                tw.push_back (part == 0 ? std::cos (a) : std::sin (a));
+                            }
             }
-            int size() const { return n; }
-            /** Trasformata sul posto (re/im separati). inverse: segno +, senza scala. */
-            void run (double* re, double* im, bool inverse) const
+            /** Trasformata diretta di re/im, con br/bi di appoggio: al ritorno re/im puntano al risultato (uno dei due buffer).
+                Per l'inversa (senza scala) basta scambiare re e im. */
+            template <class S>
+            void run (double*& re, double*& im, double* br, double* bi) const
             {
-                for (int i = 0; i < n; ++i)
+                using D = typename S::D;
+                const double* t = tw.data();
+                int len = n, s = 1;
+                for (; len >= 4; len /= 4, s *= 4)
                 {
-                    const int j = rev[(size_t) i];
-                    if (i < j) { std::swap (re[i], re[j]); std::swap (im[i], im[j]); }
-                }
-                const double sg = inverse ? -1.0 : 1.0;
-                for (int len = 2; len <= n; len <<= 1)
-                {
-                    const int half = len >> 1, step = n / len;
-                    for (int i = 0; i < n; i += len)
-                        for (int k = 0; k < half; ++k)
+                    const int m = len / 4, q1 = s * m;
+                    const double *w1r = t, *w1i = t + m, *w2r = t + 2 * m, *w2i = t + 3 * m, *w3r = t + 4 * m, *w3i = t + 5 * m;
+                    if (s == 1)
+                        for (int p = 0; p < m; p += 4)
                         {
-                            const double wr = twr[(size_t) (k * step)], wi = sg * twi[(size_t) (k * step)];
-                            const int a = i + k, b = a + half;
-                            const double vr = re[b] * wr - im[b] * wi, vi = re[b] * wi + im[b] * wr;
-                            re[b] = re[a] - vr; im[b] = im[a] - vi;
-                            re[a] += vr;        im[a] += vi;
+                            D yr[4], yi[4];
+                            fly<S> (re + p, im + p, q1, yr, yi);
+                            turn<S> (yr[1], yi[1], S::load (w1r + p), S::load (w1i + p));
+                            turn<S> (yr[2], yi[2], S::load (w2r + p), S::load (w2i + p));
+                            turn<S> (yr[3], yi[3], S::load (w3r + p), S::load (w3i + p));
+                            S::transpose (yr[0], yr[1], yr[2], yr[3]); S::transpose (yi[0], yi[1], yi[2], yi[3]);
+                            for (int k = 0; k < 4; ++k) { S::store (br + 4 * (p + k), yr[k]); S::store (bi + 4 * (p + k), yi[k]); }
                         }
+                    else
+                        for (int p = 0; p < m; ++p)
+                        {
+                            const double *xr = re + s * p, *xi = im + s * p;
+                            double *or_ = br + 4 * s * p, *oi = bi + 4 * s * p;
+                            if (p == 0)
+                                for (int q = 0; q < s; q += 4)
+                                {
+                                    D yr[4], yi[4];
+                                    fly<S> (xr + q, xi + q, q1, yr, yi);
+                                    for (int k = 0; k < 4; ++k) { S::store (or_ + k * s + q, yr[k]); S::store (oi + k * s + q, yi[k]); }
+                                }
+                            else
+                            {
+                                const D ar = S::set (w1r[p]), ai = S::set (w1i[p]), cr = S::set (w2r[p]), ci = S::set (w2i[p]), dr = S::set (w3r[p]), di = S::set (w3i[p]);
+                                for (int q = 0; q < s; q += 4)
+                                {
+                                    D yr[4], yi[4];
+                                    fly<S> (xr + q, xi + q, q1, yr, yi);
+                                    turn<S> (yr[1], yi[1], ar, ai); turn<S> (yr[2], yi[2], cr, ci); turn<S> (yr[3], yi[3], dr, di);
+                                    for (int k = 0; k < 4; ++k) { S::store (or_ + k * s + q, yr[k]); S::store (oi + k * s + q, yi[k]); }
+                                }
+                            }
+                        }
+                    t += len > 4 ? 6 * m : 0;
+                    std::swap (re, br); std::swap (im, bi);
+                }
+                if (len == 2)
+                {
+                    for (int q = 0; q < s; q += 4)
+                    {
+                        const D ar = S::load (re + q), ai = S::load (im + q), cr = S::load (re + q + s), ci = S::load (im + q + s);
+                        S::store (br + q, S::add (ar, cr)); S::store (bi + q, S::add (ai, ci));
+                        S::store (br + q + s, S::sub (ar, cr)); S::store (bi + q + s, S::sub (ai, ci));
+                    }
+                    std::swap (re, br); std::swap (im, bi);
                 }
             }
         private:
+            template <class S>
+            static TB_INLINE void fly (const double* xr, const double* xi, int d, typename S::D* yr, typename S::D* yi)
+            {
+                using D = typename S::D;
+                const D ar = S::load (xr), ai = S::load (xi), br = S::load (xr + d), bi = S::load (xi + d);
+                const D cr = S::load (xr + 2 * d), ci = S::load (xi + 2 * d), dr = S::load (xr + 3 * d), di = S::load (xi + 3 * d);
+                const D pr = S::add (ar, cr), pi_ = S::add (ai, ci), mr = S::sub (ar, cr), mi = S::sub (ai, ci);
+                const D qr = S::add (br, dr), qi = S::add (bi, di), nr = S::sub (br, dr), ni = S::sub (bi, di);
+                yr[0] = S::add (pr, qr); yi[0] = S::add (pi_, qi);
+                yr[1] = S::add (mr, ni); yi[1] = S::sub (mi, nr);
+                yr[2] = S::sub (pr, qr); yi[2] = S::sub (pi_, qi);
+                yr[3] = S::sub (mr, ni); yi[3] = S::add (mi, nr);
+            }
+            template <class S>
+            static TB_INLINE void turn (typename S::D& r, typename S::D& i, typename S::D wr, typename S::D wi)
+            {
+                const typename S::D a = S::sub (S::mul (r, wr), S::mul (i, wi));
+                i = S::madd (r, wi, S::mul (i, wr)); r = a;
+            }
             int n = 0;
-            std::vector<int> rev;
-            std::vector<double> twr, twi;
+            std::vector<double> tw;
         };
 
-        /** FFT reale di N punti con una complessa di N/2. Stessa convenzione di numpy:
+        /** FFT reale di N punti con una complessa di N/2 (N >= 32). Stessa convenzione di numpy:
             forward = rfft (N/2+1 valori, senza scala), inverse = irfft (scala 1/N, parti immaginarie di DC e Nyquist ignorate). */
         class RealFft
         {
@@ -5807,8 +6044,7 @@ namespace AuditionFx
             {
                 n = size; m = size / 2;
                 fft.init (m);
-                zr.assign ((size_t) m, 0.0); zi.assign ((size_t) m, 0.0);
-                wr.assign ((size_t) m, 0.0); wi.assign ((size_t) m, 0.0);
+                for (auto* v : { &zr, &zi, &ar, &ai, &wr, &wi }) v->assign ((size_t) m + 4, 0.0);
                 for (int k = 0; k < m; ++k)
                 {
                     const double a = -2.0 * pi * (double) k / (double) n;
@@ -5816,46 +6052,325 @@ namespace AuditionFx
                 }
             }
             int size() const { return n; }
-            /** x[n] -> X (re/im, n/2+1 valori) */
-            void forward (const double* x, double* Xr, double* Xi)
+            /** x[n] (moltiplicato per win se c'e') -> X (re/im, n/2+1 valori) */
+            template <class S>
+            void forward (const double* x, double* Xr, double* Xi, const double* win = nullptr)
             {
-                for (int k = 0; k < m; ++k) { zr[(size_t) k] = x[2 * k]; zi[(size_t) k] = x[2 * k + 1]; }
-                fft.run (zr.data(), zi.data(), false);
-                Xr[0] = zr[0] + zi[0]; Xi[0] = 0.0;
-                Xr[m] = zr[0] - zi[0]; Xi[m] = 0.0;
-                for (int k = 1; k < m; ++k)
+                using D = typename S::D;
+                for (int k = 0; k < m; k += 4)
                 {
-                    const double ar = zr[(size_t) k], ai = zi[(size_t) k], br = zr[(size_t) (m - k)], bi = -zi[(size_t) (m - k)];
-                    const double er = 0.5 * (ar + br), ei = 0.5 * (ai + bi);          // spettro dei campioni pari
-                    const double or_ = 0.5 * (ai - bi), oi = -0.5 * (ar - br);        // dei dispari: (a - b) / (2i)
-                    const double c = wr[(size_t) k], s = wi[(size_t) k];
-                    Xr[k] = er + (or_ * c - oi * s);
-                    Xi[k] = ei + (or_ * s + oi * c);
+                    D a = S::load (x + 2 * k), b = S::load (x + 2 * k + 4), e, o;
+                    if (win != nullptr) { a = S::mul (a, S::load (win + 2 * k)); b = S::mul (b, S::load (win + 2 * k + 4)); }
+                    S::deint (a, b, e, o);
+                    S::store (zr.data() + k, e); S::store (zi.data() + k, o);
                 }
+                double *r = zr.data(), *i = zi.data();
+                fft.run<S> (r, i, ar.data(), ai.data());
+                const double r0 = r[0], i0 = i[0];
+                r[m] = r0; i[m] = i0;                                                 // Z[m] = Z[0]: cosi' il ciclo non ha casi speciali
+                const D half = S::set (0.5);
+                for (int k = 0; k < m; k += 4)
+                {
+                    const D br = S::rev (S::load (r + m - k - 3)), bi = S::rev (S::load (i + m - k - 3)), cr = S::load (r + k), ci = S::load (i + k);
+                    const D er = S::mul (half, S::add (cr, br)), ei = S::mul (half, S::sub (ci, bi));    // spettro dei campioni pari
+                    const D dr = S::mul (half, S::add (ci, bi)), di = S::mul (half, S::sub (br, cr));    // dei dispari
+                    const D c = S::load (wr.data() + k), s = S::load (wi.data() + k);
+                    S::store (Xr + k, S::add (er, S::sub (S::mul (dr, c), S::mul (di, s))));
+                    S::store (Xi + k, S::add (ei, S::madd (dr, s, S::mul (di, c))));
+                }
+                S::end();
+                Xr[0] = r0 + i0; Xi[0] = 0.0;
+                Xr[m] = r0 - i0; Xi[m] = 0.0;
             }
-            /** X (n/2+1 valori) -> x[n], scala 1/n */
+            /** X (n/2+1 valori, DC e Nyquist reali) -> x[n], scala 1/n */
+            template <class S>
             void inverse (const double* Xr, const double* Xi, double* x)
             {
-                for (int k = 0; k < m; ++k)
+                using D = typename S::D;
+                const D half = S::set (0.5 / (double) m);                             // meta' dei termini e scala 1/m insieme
+                for (int k = 0; k < m; k += 4)
                 {
-                    const double ar = Xr[k], ai = (k == 0 ? 0.0 : Xi[k]);
-                    const double br = Xr[m - k], bi = -((m - k) == m ? 0.0 : Xi[m - k]);   // coniugato di X[m-k]
-                    const double er = 0.5 * (ar + br), ei = 0.5 * (ai + bi);
-                    const double dr = 0.5 * (ar - br), di = 0.5 * (ai - bi);
-                    const double c = wr[(size_t) k], s = -wi[(size_t) k];             // W^-k
-                    const double or_ = dr * c - di * s, oi = dr * s + di * c;
-                    zr[(size_t) k] = er - oi;                                         // Z = E + i*O
-                    zi[(size_t) k] = ei + or_;
+                    const D cr = S::load (Xr + k), ci = S::load (Xi + k), br = S::rev (S::load (Xr + m - k - 3)), bi = S::rev (S::load (Xi + m - k - 3));
+                    const D er = S::add (cr, br), ei = S::sub (ci, bi), dr = S::sub (cr, br), di = S::add (ci, bi);
+                    const D c = S::load (wr.data() + k), s = S::load (wi.data() + k);
+                    const D or_ = S::madd (dr, c, S::mul (di, s)), oi = S::sub (S::mul (di, c), S::mul (dr, s));   // per W^-k
+                    S::store (zr.data() + k, S::mul (half, S::sub (er, oi)));         // Z = E + i*O
+                    S::store (zi.data() + k, S::mul (half, S::add (ei, or_)));
                 }
-                fft.run (zr.data(), zi.data(), true);
-                const double sc = 1.0 / (double) m;
-                for (int k = 0; k < m; ++k) { x[2 * k] = zr[(size_t) k] * sc; x[2 * k + 1] = zi[(size_t) k] * sc; }
+                double *r = zi.data(), *i = zr.data();                                // re e im scambiati = trasformata inversa
+                fft.run<S> (r, i, ai.data(), ar.data());
+                for (int k = 0; k < m; k += 4)
+                {
+                    D a, b;
+                    S::inter (S::load (i + k), S::load (r + k), a, b);
+                    S::store (x + 2 * k, a); S::store (x + 2 * k + 4, b);
+                }
+                S::end();
             }
         private:
             int n = 0, m = 0;
             ComplexFft fft;
-            std::vector<double> zr, zi, wr, wi;
+            std::vector<double> zr, zi, ar, ai, wr, wi;
         };
+
+        //==============================================================================
+        /** Funzioni su vettori (n multiplo di 4, tranne dot e sum), precise a meno di pochi 1e-15. */
+        template <class S>
+        struct VecMath
+        {
+            using D = typename S::D;
+            static double dot (const double* a, const double* b, int n)
+            {
+                D s0 = S::set (0.0), s1 = s0, s2 = s0;
+                int k = 0;
+                for (; k + 12 <= n; k += 12)
+                {
+                    s0 = S::madd (S::load (a + k), S::load (b + k), s0); s1 = S::madd (S::load (a + k + 4), S::load (b + k + 4), s1);
+                    s2 = S::madd (S::load (a + k + 8), S::load (b + k + 8), s2);
+                }
+                for (; k + 4 <= n; k += 4) s0 = S::madd (S::load (a + k), S::load (b + k), s0);
+                double t[4];
+                S::store (t, S::add (s0, S::add (s1, s2)));
+                S::end();
+                double s = t[0] + t[1] + t[2] + t[3];
+                for (; k < n; ++k) s += a[k] * b[k];
+                return s;
+            }
+            static double sum (const double* a, int n)
+            {
+                D s0 = S::set (0.0), s1 = s0;
+                int k = 0;
+                for (; k + 8 <= n; k += 8) { s0 = S::add (s0, S::load (a + k)); s1 = S::add (s1, S::load (a + k + 4)); }
+                double t[4];
+                S::store (t, S::add (s0, s1));
+                S::end();
+                double s = t[0] + t[1] + t[2] + t[3];
+                for (; k < n; ++k) s += a[k];
+                return s;
+            }
+            /** y = 10*log10 (x) - ref, x normale e positivo */
+            static void decibels (const double* x, double* y, int n, double ref)
+            {
+                const D one = S::set (1.0), kLn = S::set (2.0 * 4.3429448190325182765), kE = S::set (3.0102999566398119521), r = S::set (ref);
+                for (int i = 0; i < n; i += 4)
+                {
+                    D m, e;
+                    S::split (S::load (x + i), m, e);
+                    const D big = S::gt (m, S::set (1.4142135623730951));
+                    m = S::sel (big, S::mul (m, S::set (0.5)), m); e = S::sel (big, S::add (e, one), e);
+                    const D s = S::div (S::sub (m, one), S::add (m, one)), z = S::mul (s, s);
+                    D p = S::set (1.0 / 19.0);
+                    for (int k = 17; k >= 1; k -= 2) p = S::madd (p, z, S::set (1.0 / (double) k));
+                    S::store (y + i, S::sub (S::madd (e, kE, S::mul (kLn, S::mul (s, p))), r));
+                }
+                S::end();
+            }
+            /** (re, im) = exp (re + i*im), scritto sul posto */
+            static void complexExp (double* re, double* im, int n)
+            {
+                static constexpr double fE[12] = { 1.0, 1.0, 1.0 / 2, 1.0 / 6, 1.0 / 24, 1.0 / 120, 1.0 / 720, 1.0 / 5040, 1.0 / 40320, 1.0 / 362880, 1.0 / 3628800, 1.0 / 39916800 };
+                static constexpr double fS[7] = { 1.0, -1.0 / 6, 1.0 / 120, -1.0 / 5040, 1.0 / 362880, -1.0 / 39916800, 1.0 / 6227020800.0 };
+                static constexpr double fC[8] = { 1.0, -1.0 / 2, 1.0 / 24, -1.0 / 720, 1.0 / 40320, -1.0 / 3628800, 1.0 / 479001600.0, -1.0 / 87178291200.0 };
+                const D magic = S::set (roundMagic);
+                for (int i = 0; i < n; i += 4)
+                {
+                    const D x = S::load (re + i), y = S::load (im + i);
+                    const D te = S::add (S::mul (x, S::set (1.4426950408889634074)), magic), ne = S::sub (te, magic);
+                    const D a = S::sub (S::sub (x, S::mul (ne, S::set (6.93147180369123816490e-01))), S::mul (ne, S::set (1.90821492927058770002e-10)));
+                    D e = S::set (fE[11]);
+                    for (int k = 10; k >= 0; --k) e = S::madd (e, a, S::set (fE[k]));
+                    e = S::mul (e, S::pow2 (te));
+                    const D tq = S::add (S::mul (y, S::set (0.63661977236758134308)), magic), nq = S::sub (tq, magic);
+                    const D b = S::sub (S::sub (y, S::mul (nq, S::set (1.57079632673412561417e+00))), S::mul (nq, S::set (6.07710050650619224932e-11)));
+                    const D z = S::mul (b, b);
+                    D s = S::set (fS[6]), c = S::set (fC[7]);
+                    for (int k = 5; k >= 0; --k) s = S::madd (s, z, S::set (fS[k]));
+                    for (int k = 6; k >= 0; --k) c = S::madd (c, z, S::set (fC[k]));
+                    s = S::mul (s, b);
+                    const D odd = S::odd (tq);                                         // quadranti dispari: seno e coseno si scambiano
+                    S::store (re + i, S::mul (e, S::flip (S::sel (odd, s, c), S::signBit1 (tq, 1))));
+                    S::store (im + i, S::mul (e, S::flip (S::sel (odd, c, s), S::signBit1 (tq, 0))));
+                }
+                S::end();
+            }
+            /** Smussatore asimmetrico a un polo: s = c*s + (1-c)*x, c = salita se x > s, altrimenti discesa */
+            static void smooth (double* s, const double* x, int n, double cu, double cd, bool fresh)
+            {
+                if (fresh) { std::copy (x, x + n, s); return; }
+                const D u = S::set (cu), d = S::set (cd), one = S::set (1.0);
+                for (int i = 0; i < n; i += 4)
+                {
+                    const D a = S::load (s + i), b = S::load (x + i), c = S::sel (S::gt (b, a), u, d);
+                    S::store (s + i, S::madd (c, a, S::mul (S::sub (one, c), b)));
+                }
+                S::end();
+            }
+            /** somma += X * H (complessi, re/im separati) */
+            static void mulAdd (const double* xr, const double* xi, const double* hr, const double* hi, double* yr, double* yi, int n)
+            {
+                for (int k = 0; k < n; k += 4)
+                {
+                    const D a = S::load (xr + k), b = S::load (xi + k), c = S::load (hr + k), d = S::load (hi + k);
+                    S::store (yr + k, S::sub (S::madd (a, c, S::load (yr + k)), S::mul (b, d)));
+                    S::store (yi + k, S::madd (a, d, S::madd (b, c, S::load (yi + k))));
+                }
+                S::end();
+            }
+        };
+
+        //==============================================================================
+        /** Pesi della rete trasformati per la convoluzione veloce di Toom-Cook F(4,5): 4 uscite con 8 prodotti matriciali
+            invece di 20 (punti 0, 1, -1, 2, -2, 1/2, -1/2, infinito). Uguali per tutte le istanze: calcolati una volta sola,
+            in prepare(). */
+        struct NetWeights
+        {
+            static constexpr int np = 8, nk = TonalBalanceData::kernel, no = 4, panel = 24;
+            static constexpr int numVar = numDyn + 1, numConst = numIn - numVar;     // ingressi che cambiano a ogni blocco / solo coi controlli
+            static constexpr int isVar (int c) { return c < numDyn || c == 12; }
+            static constexpr int slot (int c) { return c < numDyn ? c : c == 12 ? numDyn : c < 12 ? c - numDyn : c - numVar; }
+            float in[np][np] {};                                                      // trasformata di ingresso
+            std::vector<float> wVar, wConst, w1, w2, w3;                              // [punto][pannello da 24 uscite][ingresso][24]
+
+            NetWeights()
+            {
+                const double x[np] = { 0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 0.0 };
+                // inversa di Vandermonde (Gauss-Jordan): dai valori nei punti ai coefficienti del prodotto
+                double a[np][2 * np] {};
+                for (int i = 0; i < np; ++i)
+                {
+                    double v = 1.0;
+                    for (int j = 0; j < np; ++j) { a[i][j] = i == np - 1 ? (j == np - 1 ? 1.0 : 0.0) : v; v *= x[i]; }
+                    a[i][np + i] = 1.0;
+                }
+                for (int c = 0; c < np; ++c)
+                {
+                    int best = c;
+                    for (int r = c; r < np; ++r) if (std::abs (a[r][c]) > std::abs (a[best][c])) best = r;
+                    std::swap (a[c], a[best]);
+                    const double d = 1.0 / a[c][c];
+                    for (auto& v : a[c]) v *= d;
+                    for (int r = 0; r < np; ++r)
+                        if (r != c) { const double f = a[r][c]; for (int j = 0; j < 2 * np; ++j) a[r][j] -= f * a[c][j]; }
+                }
+                double ker[np][nk] {};
+                for (int i = 0; i < np; ++i)
+                {
+                    for (int k = 0; k < np; ++k) in[i][k] = std::abs (a[k][np + i]) < 1.0e-12 ? 0.0f : (float) a[k][np + i];
+                    for (int j = 0; j < nk; ++j) ker[i][j] = i == np - 1 ? (j == nk - 1 ? 1.0 : 0.0) : std::pow (x[i], j);
+                }
+                const auto pack = [&ker] (const float* W, int cinAll, int cin, auto pick, std::vector<float>& dst)
+                {
+                    dst.assign ((size_t) (np * cin * numCh), 0.0f);
+                    for (int i = 0; i < np; ++i)
+                        for (int c = 0; c < cinAll; ++c)
+                        {
+                            const int s = pick (c);
+                            if (s < 0) continue;
+                            for (int o = 0; o < numCh; ++o)
+                            {
+                                double v = 0.0;
+                                for (int j = 0; j < nk; ++j) v += ker[i][j] * (double) W[(j * cinAll + c) * numCh + o];
+                                dst[(size_t) ((i * numCh + (o / panel) * panel) * cin + s * panel + o % panel)] = (float) v;
+                            }
+                        }
+                };
+                const auto all = [] (int c) { return c; };
+                pack (TonalBalanceData::W0, numIn, numVar, [] (int c) { return isVar (c) ? slot (c) : -1; }, wVar);
+                pack (TonalBalanceData::W0, numIn, numConst, [] (int c) { return isVar (c) ? -1 : slot (c); }, wConst);
+                pack (TonalBalanceData::W1, numCh, numCh, all, w1);
+                pack (TonalBalanceData::W2, numCh, numCh, all, w2);
+                pack (TonalBalanceData::W3, numCh, numCh, all, w3);
+            }
+            static const NetWeights& get() { static const NetWeights w; return w; }
+        };
+
+        /** Strato convolutivo dilatato (kernel 5): out = base + in * W, poi tanh se richiesta. in e out puntano al nodo 0 e in ha
+            'pad' righe di zeri prima e dopo; righe da cs = cin arrotondato a 8. baseStep 0 = stessa base per tutti i nodi.
+            work: 2 * netWork float d'appoggio. */
+        constexpr int netWork = NetWeights::np * (numBands / NetWeights::no) * numCh;
+        template <class S, int cin>
+        void convLayer (const NetWeights& nw, const std::vector<float>& W, const float* in, float* out, const float* base, int baseStep, int dil, bool squashOut, float* work)
+        {
+            using F = typename S::F;
+            constexpr int cs = (cin + 7) & ~7, np = NetWeights::np, no = NetWeights::no, panel = NetWeights::panel, groups = numBands / no;
+            static_assert (numCh % panel == 0 && groups % 4 == 0 && numBands % (8 * no) == 0, "blocchi della rete");
+            float *X = work, *Y = work + netWork;                                      // [punto][gruppo][canale]
+            constexpr int xs = groups * cs, ys = groups * numCh;
+            // trasformata di ingresso per ogni gruppo di 4 nodi (p, p+dil, p+2dil, p+3dil). I punti opposti (x e -x) hanno la
+            // stessa parte pari e la parte dispari cambiata di segno; il punto 0 e l'infinito usano solo una delle due
+            F e[4][3], o[4][3];
+            for (int j = 0; j < 4; ++j)
+                for (int k = 0; k < 3; ++k)
+                {
+                    e[j][k] = S::set (nw.in[j < 3 ? 2 * j + 1 : 0][2 * k + 2]);
+                    o[j][k] = S::set (nw.in[2 * j + 1][2 * k + 1]);
+                }
+            int g = 0;
+            for (int r = 0; r < dil; ++r)
+                for (int p = r; p < numBands; p += no * dil, ++g)
+                {
+                    const float* q = in + (p - 2 * dil) * cs;
+                    const int d = dil * cs;
+                    for (int c = 0; c < cs; c += 8, q += 8)
+                    {
+                        const F d1 = S::load (q + d), d2 = S::load (q + 2 * d), d3 = S::load (q + 3 * d), d4 = S::load (q + 4 * d), d5 = S::load (q + 5 * d), d6 = S::load (q + 6 * d);
+                        float* x = X + g * cs + c;
+                        S::store (x, S::madd (d6, e[3][2], S::madd (d4, e[3][1], S::madd (d2, e[3][0], S::load (q)))));
+                        for (int j = 0; j < 3; ++j)
+                        {
+                            const F even = S::madd (d6, e[j][2], S::madd (d4, e[j][1], S::mul (d2, e[j][0])));
+                            const F odd = S::madd (d5, o[j][2], S::madd (d3, o[j][1], S::mul (d1, o[j][0])));
+                            S::store (x + (2 * j + 1) * xs, S::add (even, odd));
+                            S::store (x + (2 * j + 2) * xs, S::sub (even, odd));
+                        }
+                        S::store (x + 7 * xs, S::madd (d5, o[3][2], S::madd (d3, o[3][1], S::madd (d1, o[3][0], S::load (q + 7 * d)))));
+                    }
+                }
+            // un prodotto di matrici per punto, 4 gruppi x 24 uscite alla volta
+            for (int i = 0; i < np; ++i)
+                for (int o0 = 0; o0 < numCh; o0 += panel)
+                {
+                    const float* w0 = W.data() + (i * numCh + o0) * cin;
+                    for (g = 0; g < groups; g += 4)
+                    {
+                        const float *x0 = X + i * xs + g * cs, *x1 = x0 + cs, *x2 = x1 + cs, *x3 = x2 + cs, *w = w0;
+                        F a0 = S::set (0.0f), a1 = a0, a2 = a0, b0 = a0, b1 = a0, b2 = a0, c0 = a0, c1 = a0, c2 = a0, d0 = a0, d1 = a0, d2 = a0;
+                        for (int c = 0; c < cin; ++c, w += panel)
+                        {
+                            const F u0 = S::load (w), u1 = S::load (w + 8), u2 = S::load (w + 16);
+                            F v = S::set (x0[c]); a0 = S::madd (v, u0, a0); a1 = S::madd (v, u1, a1); a2 = S::madd (v, u2, a2);
+                            v = S::set (x1[c]);   b0 = S::madd (v, u0, b0); b1 = S::madd (v, u1, b1); b2 = S::madd (v, u2, b2);
+                            v = S::set (x2[c]);   c0 = S::madd (v, u0, c0); c1 = S::madd (v, u1, c1); c2 = S::madd (v, u2, c2);
+                            v = S::set (x3[c]);   d0 = S::madd (v, u0, d0); d1 = S::madd (v, u1, d1); d2 = S::madd (v, u2, d2);
+                        }
+                        float* y = Y + i * ys + g * numCh + o0;
+                        S::store (y, a0); S::store (y + 8, a1); S::store (y + 16, a2); y += numCh;
+                        S::store (y, b0); S::store (y + 8, b1); S::store (y + 16, b2); y += numCh;
+                        S::store (y, c0); S::store (y + 8, c1); S::store (y + 16, c2); y += numCh;
+                        S::store (y, d0); S::store (y + 8, d1); S::store (y + 16, d2);
+                    }
+                }
+            // trasformata di uscita: valori del polinomio di grado 3 nei punti 0, 1, -1, 2, -2, 1/2, -1/2, infinito
+            const F two = S::set (2.0f), four = S::set (4.0f), eight = S::set (8.0f), h1 = S::set (0.5f), h2 = S::set (0.25f), h3 = S::set (0.125f);
+            const auto put = [&] (float* y, const float* b, F v) { v = S::add (v, S::load (b)); S::store (y, squashOut ? fastTanh<S> (v) : v); };
+            g = 0;
+            for (int r = 0; r < dil; ++r)
+                for (int p = r; p < numBands; p += no * dil, ++g)
+                    for (int c = 0; c < numCh; c += 8)
+                    {
+                        const float* z = Y + g * numCh + c;
+                        const F p1 = S::load (z + ys), m1 = S::load (z + 2 * ys), p2 = S::load (z + 3 * ys), m2 = S::load (z + 4 * ys), p3 = S::load (z + 5 * ys), m3 = S::load (z + 6 * ys);
+                        const F s1 = S::add (p1, m1), s2 = S::add (p2, m2), s3 = S::add (p3, m3), t1 = S::sub (p1, m1), t2 = S::sub (p2, m2), t3 = S::sub (p3, m3);
+                        float* y = out + p * numCh + c;
+                        const float* b = base + p * baseStep + c;
+                        const int yd = dil * numCh, bd = dil * baseStep;
+                        put (y, b, S::add (S::load (z), S::add (s1, S::add (s2, s3))));
+                        put (y + yd, b + bd, S::madd (t2, two, S::madd (t3, h1, t1)));
+                        put (y + 2 * yd, b + 2 * bd, S::madd (s2, four, S::madd (s3, h2, s1)));
+                        put (y + 3 * yd, b + 3 * bd, S::add (S::load (z + 7 * ys), S::madd (t2, eight, S::madd (t3, h3, t1))));
+                    }
+            S::end();
+        }
 
         //==============================================================================
         /** Impostazioni in unita' del modello (normalizzate come l'originale dove serve). */
@@ -5872,6 +6387,24 @@ namespace AuditionFx
             double link = 1.0;                                     // collegamento dell'analisi nei modi separati, 0..1
             double focusV = 0.5;                                   // fuoco tra i due canali nei modi separati, 0..1
             double mix = 1.0, trimDb = 0.0, outDb = 0.0, squashCalDb = 0.0;
+        };
+
+        /** Valore che segue il bersaglio con tre poli in serie (~9 ms in tutto): anche un salto di 48 dB parte e arriva senza
+            spigoli. now() restituisce esattamente il bersaglio quando e' fermo. */
+        struct SoftValue
+        {
+            double z[3] {}, target = 0.0;
+            bool moving = false;
+            void jump (double v) { z[0] = z[1] = z[2] = target = v; moving = false; }
+            void aim (double v) { if (v != target) { target = v; moving = true; } }
+            double next (double k)
+            {
+                if (! moving) return target;
+                double x = target, far = 0.0;
+                for (auto& v : z) { v = x + k * (v - x); x = v; far = std::max (far, std::abs (v - target)); }
+                if (far < 1.0e-6) jump (target);
+                return z[2];
+            }
         };
 
         //==============================================================================
@@ -5916,7 +6449,12 @@ namespace AuditionFx
                 nFrame[0] = 1024 * kf; nFrame[1] = 256 * kf; nFrame[2] = 2048 * kf;   // ordine: 1024, 256, 2048
                 nFir = 1024 * kf; nFft = 2048 * kf; nBins = nFft / 2 + 1;
                 tauScale = sr / (48000.0 * kf);   // costanti di tempo misurate in blocchi da 64 campioni a 48 kHz
-                histLen = nFir - 1 + blk;
+                numPart = nFir / blk; partLen = blk + 4;          // blk+1 valori, arrotondati a 4
+                softK = std::exp (-1.0 / (0.003 * sr));
+                curveK = std::exp (-(double) blk / (0.005 * sr));
+                fadeLen = (int) std::lround (0.012 * sr);
+                avx2 = cpuHasAvx2();
+                net = &NetWeights::get();
 
                 for (int f = 0; f < 3; ++f)
                 {
@@ -5963,6 +6501,7 @@ namespace AuditionFx
                     for (int p = 0; p < 2; ++p) powPath[p][f].assign ((size_t) nb, 0.0);
                 }
                 fftC.init (nFft);
+                fftP.init (2 * blk);
                 // curva sui nodi -> bin della FFT di progetto: lineare in Hz tra i nodi, piatta fuori
                 binIdx.assign ((size_t) nBins, 0); binT.assign ((size_t) nBins, 0.0);
                 for (int j = 0; j < nBins; ++j)
@@ -5981,25 +6520,27 @@ namespace AuditionFx
                 for (int c = 0; c < 2; ++c)
                 {
                     anaBuf[c].assign ((size_t) nFrame[2], 0.0);
-                    hist[c].assign ((size_t) histLen, 0.0);
                     inBuf[c].assign ((size_t) blk, 0.0f);
                     outBuf[c].assign ((size_t) blk, 0.0f);
-                    wet[c].assign ((size_t) blk, 0.0);
+                    for (auto* w : { &wet[c], &yNew[c], &yOld[c] }) w->assign ((size_t) blk, 0.0);
                     msA[c].assign ((size_t) nFrame[2], 0.0);
-                    msH[c].assign ((size_t) histLen, 0.0);
-                    cutState[c].fill (0.0);
+                    cutState[c].fill (0.0); cutStateB[c].fill (0.0);
                 }
-                yNew.assign ((size_t) blk, 0.0); yOld.assign ((size_t) blk, 0.0);
+                for (int c = 0; c < 4; ++c)
+                {
+                    histR[c].assign ((size_t) (numPart * partLen), 0.0); histI[c].assign ((size_t) (numPart * partLen), 0.0);
+                }
                 for (int p = 0; p < 2; ++p)
                 {
-                    hPrevR[p].assign ((size_t) nBins, 1.0); hPrevI[p].assign ((size_t) nBins, 0.0);
-                    hNewR[p].assign ((size_t) nBins, 1.0);  hNewI[p].assign ((size_t) nBins, 0.0);
+                    for (auto* v : { &hPrev[p], &hNew[p], &hFrozen[p] })
+                    {
+                        v->re.assign ((size_t) (numPart * partLen), 0.0); v->im.assign ((size_t) (numPart * partLen), 0.0);
+                    }
                     sqState[p].assign ((size_t) (nFrame[2] / 2 + 1), 1.0e-14);
                 }
                 tmpA.assign ((size_t) nFft, 0.0); tmpB.assign ((size_t) nFft, 0.0);
-                specR.assign ((size_t) nBins, 0.0); specI.assign ((size_t) nBins, 0.0);
-                spec2R.assign ((size_t) nBins, 0.0); spec2I.assign ((size_t) nBins, 0.0);
-                xR.assign ((size_t) nBins, 0.0); xI.assign ((size_t) nBins, 0.0);
+                specR.assign ((size_t) nBins + 3, 0.0); specI.assign ((size_t) nBins + 3, 0.0);   // +3: nuclei a gruppi di 4
+                for (auto* v : { &gainMix, &gainTrim, &gainOut }) v->assign ((size_t) blk, 0.0);
                 // banco del rilevatore dello squash (gaussiane da 2 ottave sui bin della finestra da 2048): solo se raggiungibile
                 sqW.clear();
                 if constexpr (amountMax > amountTone)
@@ -6031,19 +6572,23 @@ namespace AuditionFx
                 for (int c = 0; c < 2; ++c)
                 {
                     std::fill (anaBuf[c].begin(), anaBuf[c].end(), 0.0);
-                    std::fill (hist[c].begin(), hist[c].end(), 0.0);
                     std::fill (inBuf[c].begin(), inBuf[c].end(), 0.0f);
                     std::fill (outBuf[c].begin(), outBuf[c].end(), 0.0f);
                     cutState[c].fill (0.0);
                 }
+                for (int c = 0; c < 4; ++c) { std::fill (histR[c].begin(), histR[c].end(), 0.0); std::fill (histI[c].begin(), histI[c].end(), 0.0); }
                 for (int p = 0; p < 2; ++p)
                 {
                     // filtro iniziale = impulso unitario (spettro piatto a 1), come il modello
-                    std::fill (hPrevR[p].begin(), hPrevR[p].end(), 1.0); std::fill (hPrevI[p].begin(), hPrevI[p].end(), 0.0);
+                    std::fill (hPrev[p].re.begin(), hPrev[p].re.end(), 0.0); std::fill (hPrev[p].im.begin(), hPrev[p].im.end(), 0.0);
+                    std::fill (hPrev[p].re.begin(), hPrev[p].re.begin() + blk + 1, 1.0);
                     std::fill (sqState[p].begin(), sqState[p].end(), 1.0e-14);
                     an[p].fresh = true;
                 }
                 lastStereo = cur.stereo;
+                first = true; netValid = false; modeFade = cutFade = 0; offOn = false; head = 0;
+                firValid[0] = firValid[1] = false;
+                equalBlocks = nFrame[2];                                  // storia a zero: i due canali sono uguali
                 for (auto& c : curve) for (auto& v : c) v.store (0.0f, std::memory_order_relaxed);
             }
 
@@ -6118,13 +6663,6 @@ namespace AuditionFx
                 double sPg = 0.0, sGl = 0.0;
                 bool fresh = true;
             };
-            static inline void smooth (double& s, double x, double cu, double cd, bool fresh)
-            {
-                if (fresh) { s = x; return; }
-                const double c = x > s ? cu : cd;
-                s = c * s + (1.0 - c) * x;
-            }
-
             void applySettings (const Settings& s, bool force)
             {
                 Settings n = s;
@@ -6153,13 +6691,16 @@ namespace AuditionFx
                 {
                     limitMask (n.limLoHz, n.limHiHz, n.limFlip, grid.data(), mask.data());
                     std::memcpy (lastMaskKey, key, sizeof (key));
+                    curveMoved = true;
                 }
                 // ingressi costanti della rete (controlli e vicinanza alle bande di tono), gia' normalizzati
                 bool ctlChanged = force || n.attack != cur.attack || n.release != cur.release;
                 for (int b = 0; b < 4; ++b)
                     ctlChanged = ctlChanged || n.levelV[b] != cur.levelV[b] || n.freqV[b] != cur.freqV[b] || n.bandOn[b] != cur.bandOn[b];
+                if (ctlChanged || n.amount != cur.amount || n.link != cur.link || n.focusV != cur.focusV) curveMoved = true;
                 if (ctlChanged)
                 {
+                    baseStale = true;
                     double ctl[10];
                     ctl[0] = n.attack / 10.0 - 0.5;
                     ctl[1] = n.release / 10.0 - 0.3;
@@ -6182,7 +6723,7 @@ namespace AuditionFx
                             x[23 + b] = ctl[2 + b] * std::exp (-0.5 * d * d);
                         }
                         for (int c = 9; c < numIn; ++c)
-                            if (c != 12) constIn[(size_t) p][(size_t) c] = (float) ((x[c] - (double) TonalBalanceData::mu[c]) / (double) TonalBalanceData::sd[c]);
+                            if (! NetWeights::isVar (c)) constIn[(size_t) ((p + pad) * constStep + NetWeights::slot (c))] = (float) ((x[c] - (double) TonalBalanceData::mu[c]) / (double) TonalBalanceData::sd[c]);
                     }
                 }
                 cur = n;
@@ -6190,180 +6731,118 @@ namespace AuditionFx
 
             //------------------------------------------------------------------------------
             /** Potenza per bin dell'ultima finestra di N campioni del segnale src (|rfft(w*x)|^2 / somma w^2, senza minimo). */
+            template <class S>
             void framePower (int f, const double* src, double* out)
             {
-                const int N = nFrame[f], off = nFrame[2] - N;
-                for (int i = 0; i < N; ++i) tmpA[(size_t) i] = src[off + i] * win[f][(size_t) i];
-                fftA[f].forward (tmpA.data(), specR.data(), specI.data());
+                const int N = nFrame[f];
+                fftA[f].forward<S> (src + nFrame[2] - N, specR.data(), specI.data(), win[f].data());
                 const double k = 1.0 / winSum2[f];
                 for (int b = 0; b <= N / 2; ++b) out[b] = (specR[(size_t) b] * specR[(size_t) b] + specI[(size_t) b] * specI[(size_t) b]) * k;
             }
 
             /** Bande relative (dB) di uno spettro: D = 10log10(banda) - 10log10(media 20 Hz..20 kHz). */
+            template <class S>
             void bandRel (int f, const double* P, double* bp, double& g, double* D) const
             {
                 const double* w = bandW[f].data();
                 for (int i = 0; i < numBands; ++i)
                 {
-                    const int k0 = bandStart[f][(size_t) i], len = bandLen[f][(size_t) i];
-                    double s = 0.0;
-                    for (int k = 0; k < len; ++k) s += w[k] * P[k0 + k];
+                    const int len = bandLen[f][(size_t) i];
+                    bp[i] = VecMath<S>::dot (w, P + bandStart[f][(size_t) i], len) + 1.0e-20;
                     w += len;
-                    bp[i] = s + 1.0e-20;
                 }
-                double sum = 0.0;
-                for (int k = inLo[f]; k < inHi[f]; ++k) sum += P[k];
-                g = sum / (double) std::max (1, inHi[f] - inLo[f]) + 1.0e-20;
-                const double lg = 10.0 * std::log10 (g);
-                for (int i = 0; i < numBands; ++i) D[i] = 10.0 * std::log10 (bp[i]) - lg;
+                g = VecMath<S>::sum (P + inLo[f], std::max (0, inHi[f] - inLo[f])) / (double) std::max (1, inHi[f] - inLo[f]) + 1.0e-20;
+                VecMath<S>::decibels (bp, D, numBands, 10.0 * std::log10 (g));
             }
 
-            /** Analisi di un percorso: aggiorna gli smussatori e riempie gli ingressi dinamici della rete. */
-            void analyze (int p)
+            /** Analisi di un percorso: aggiorna gli smussatori e riempie gli ingressi dinamici della rete.
+                Restituisce false se gli ingressi sono identici a quelli dell'ultima curva calcolata (es. silenzio). */
+            template <class S>
+            bool analyze (int p)
             {
+                using V = VecMath<S>;
                 auto& a = an[p];
                 const bool fr = a.fresh;
-                double bp[numBands], D[numBands], D2[numBands], D3[numBands], tmp[numBands], g = 0.0, g2 = 0.0, g3 = 0.0;
-                bandRel (0, powPath[p][0].data(), bp, g, D);
-                bandRel (1, powPath[p][1].data(), tmp, g2, D2);
-                bandRel (2, powPath[p][2].data(), tmp, g3, D3);
-                smooth (a.sPg, g, cu1, cd1, fr);
-                const double lsg = 10.0 * std::log10 (a.sPg);
-                for (int i = 0; i < numBands; ++i)
-                {
-                    smooth (a.sMain[(size_t) i], D[i], cu1, cd1, fr);
-                    smooth (a.sPb[(size_t) i], bp[i], cu1, cd1, fr);
-                    smooth (a.sFast[(size_t) i], D[i], cu03, cd03, fr);
-                    smooth (a.sSlow[(size_t) i], D[i], cu3, cd3, fr);
-                    smooth (a.s256[(size_t) i], D2[i], cu03, cd03, fr);
-                    smooth (a.s2048[(size_t) i], D3[i], cu1, cd1, fr);
-                    const double ch[numDyn] = { a.sMain[(size_t) i], 10.0 * std::log10 (a.sPb[(size_t) i]) - lsg, a.sFast[(size_t) i], a.sSlow[(size_t) i],
-                                                D[i], D2[i], a.s256[(size_t) i], D3[i], a.s2048[(size_t) i] };
-                    float* x = netIn.data() + (size_t) (i + pad) * numIn;
-                    for (int c = 0; c < numDyn; ++c)
-                        x[c] = (float) ((std::clamp (ch[c], -80.0, 40.0) / 20.0 - (double) TonalBalanceData::mu[c]) / (double) TonalBalanceData::sd[c]);
-                }
-                smooth (a.sGl, 10.0 * std::log10 (g), cu1, cd1, fr);
+                double bp[numBands], D[numBands], D2[numBands], D3[numBands], tmp[numBands], dbPb[numBands], g = 0.0, g2 = 0.0, g3 = 0.0;
+                bandRel<S> (0, powPath[p][0].data(), bp, g, D);
+                bandRel<S> (1, powPath[p][1].data(), tmp, g2, D2);
+                bandRel<S> (2, powPath[p][2].data(), tmp, g3, D3);
+                const auto follow = [fr] (double& s, double x, double cu, double cd) { const double c = x > s ? cu : cd; s = fr ? x : c * s + (1.0 - c) * x; };
+                follow (a.sPg, g, cu1, cd1);
+                V::smooth (a.sMain.data(), D, numBands, cu1, cd1, fr);
+                V::smooth (a.sPb.data(), bp, numBands, cu1, cd1, fr);
+                V::smooth (a.sFast.data(), D, numBands, cu03, cd03, fr);
+                V::smooth (a.sSlow.data(), D, numBands, cu3, cd3, fr);
+                V::smooth (a.s256.data(), D2, numBands, cu03, cd03, fr);
+                V::smooth (a.s2048.data(), D3, numBands, cu1, cd1, fr);
+                V::decibels (a.sPb.data(), dbPb, numBands, 10.0 * std::log10 (a.sPg));
+                follow (a.sGl, 10.0 * std::log10 (g), cu1, cd1);
+
+                const double* ch[numDyn] = { a.sMain.data(), dbPb, a.sFast.data(), a.sSlow.data(), D, D2, a.s256.data(), D3, a.s2048.data() };
                 const double gl = std::clamp ((a.sGl + 50.0) / 20.0, -3.0, 3.0);
                 const float gln = (float) ((gl - (double) TonalBalanceData::mu[12]) / (double) TonalBalanceData::sd[12]);
-                for (int i = 0; i < numBands; ++i)
+                float* net0 = netIn.data() + pad * varStep;
+                bool moved = false;
+                for (int c = 0; c < numDyn; ++c)
                 {
-                    float* x = netIn.data() + (size_t) (i + pad) * numIn;
-                    for (int c = 9; c < numIn; ++c) x[c] = constIn[(size_t) i][(size_t) c];
-                    x[12] = gln;
+                    const double mu = (double) TonalBalanceData::mu[c], sc = 1.0 / (double) TonalBalanceData::sd[c];
+                    for (int i = 0; i < numBands; ++i)
+                    {
+                        const float v = (float) ((std::clamp (ch[c][i], -80.0, 40.0) / 20.0 - mu) * sc);
+                        float& x = net0[i * varStep + c];
+                        moved |= v != x;
+                        x = v;
+                    }
                 }
+                for (int i = 0; i < numBands; ++i) { float& x = net0[i * varStep + numDyn]; moved |= gln != x; x = gln; }
                 a.fresh = false;
+                return moved;
             }
 
             //------------------------------------------------------------------------------
-            /** Strato convolutivo dilatato (kernel 5) + tanh. Ingresso e uscita con 'pad' righe di zeri sopra e sotto
-                (padding a zero sui bordi senza salti). W: [5*cin][numCh]. Nucleo a blocchi di 4 posizioni (pesi caricati
-                una volta per 4 posizioni) con SSE2 / AVX; versione scalare per le altre architetture. */
-            template <int cin>
-            static void convLayer (const float* in, float* out, const float* W, const float* b, int dil)
-            {
-                constexpr int PB = 4;
-               #if TB_SIMD_AVX
-                constexpr int OB = 16;
-               #elif TB_SIMD_SSE
-                constexpr int OB = 12;
-               #else
-                constexpr int OB = numCh;
-               #endif
-                static_assert (numBands % PB == 0 && numCh % OB == 0, "blocchi della rete");
-                for (int p0 = 0; p0 < numBands; p0 += PB)
-                    for (int o0 = 0; o0 < numCh; o0 += OB)
-                    {
-                       #if TB_SIMD_AVX
-                        __m256 a[PB][2];
-                        for (int r = 0; r < PB; ++r) { a[r][0] = _mm256_loadu_ps (b + o0); a[r][1] = _mm256_loadu_ps (b + o0 + 8); }
-                       #elif TB_SIMD_SSE
-                        __m128 a[PB][3];
-                        for (int r = 0; r < PB; ++r) { a[r][0] = _mm_loadu_ps (b + o0); a[r][1] = _mm_loadu_ps (b + o0 + 4); a[r][2] = _mm_loadu_ps (b + o0 + 8); }
-                       #else
-                        float a[PB][OB];
-                        for (int r = 0; r < PB; ++r) for (int o = 0; o < OB; ++o) a[r][o] = b[o0 + o];
-                       #endif
-                        for (int j = 0; j < 5; ++j)
-                        {
-                            const float* x = in + (size_t) (p0 + pad + (j - 2) * dil) * cin;
-                            const float* w = W + (size_t) (j * cin) * numCh + o0;
-                            for (int c = 0; c < cin; ++c)
-                            {
-                                const float* wr = w + (size_t) c * numCh;
-                               #if TB_SIMD_AVX
-                                const __m256 w0 = _mm256_loadu_ps (wr), w1 = _mm256_loadu_ps (wr + 8);
-                                for (int r = 0; r < PB; ++r)
-                                {
-                                    const __m256 xv = _mm256_broadcast_ss (x + r * cin + c);
-                                  #if TB_SIMD_FMA
-                                    a[r][0] = _mm256_fmadd_ps (xv, w0, a[r][0]); a[r][1] = _mm256_fmadd_ps (xv, w1, a[r][1]);
-                                  #else
-                                    a[r][0] = _mm256_add_ps (a[r][0], _mm256_mul_ps (xv, w0)); a[r][1] = _mm256_add_ps (a[r][1], _mm256_mul_ps (xv, w1));
-                                  #endif
-                                }
-                               #elif TB_SIMD_SSE
-                                const __m128 w0 = _mm_loadu_ps (wr), w1 = _mm_loadu_ps (wr + 4), w2 = _mm_loadu_ps (wr + 8);
-                                for (int r = 0; r < PB; ++r)
-                                {
-                                    const __m128 xv = _mm_set1_ps (x[r * cin + c]);
-                                    a[r][0] = _mm_add_ps (a[r][0], _mm_mul_ps (xv, w0));
-                                    a[r][1] = _mm_add_ps (a[r][1], _mm_mul_ps (xv, w1));
-                                    a[r][2] = _mm_add_ps (a[r][2], _mm_mul_ps (xv, w2));
-                                }
-                               #else
-                                for (int r = 0; r < PB; ++r)
-                                {
-                                    const float xv = x[r * cin + c];
-                                    for (int o = 0; o < OB; ++o) a[r][o] += xv * wr[o];
-                                }
-                               #endif
-                            }
-                        }
-                        for (int r = 0; r < PB; ++r)
-                        {
-                            float* y = out + (size_t) (p0 + r + pad) * numCh + o0;
-                           #if TB_SIMD_AVX
-                            _mm256_storeu_ps (y, a[r][0]); _mm256_storeu_ps (y + 8, a[r][1]);
-                           #elif TB_SIMD_SSE
-                            _mm_storeu_ps (y, a[r][0]); _mm_storeu_ps (y + 4, a[r][1]); _mm_storeu_ps (y + 8, a[r][2]);
-                           #else
-                            for (int o = 0; o < OB; ++o) y[o] = a[r][o];
-                           #endif
-                            for (int o = 0; o < OB; ++o) y[o] = fastTanh (y[o]);
-                        }
-                    }
-            }
-
-            /** Rete: ingressi normalizzati [128][27] -> curva C (dB, quantita' 5) sui 128 nodi. */
+            /** Rete: ingressi normalizzati -> curva C (dB, quantita' 5) sui 128 nodi. La parte del primo strato che dipende solo
+                dai controlli (17 ingressi su 27) si ricalcola solo quando si muovono. */
+            template <class S>
             void runCore (double* C)
             {
                 using namespace TonalBalanceData;
-                convLayer<numIn> (netIn.data(), hA.data(), W0, b0, 1);
-                convLayer<numCh> (hA.data(), hB.data(), W1, b1, 2);
-                convLayer<numCh> (hB.data(), hA.data(), W2, b2, 4);
+                using F = typename S::F;
+                const auto& nw = *net;
+                float *a0 = hA.data() + pad * numCh, *b0_ = hB.data() + pad * numCh;
+                if (baseStale)
+                {
+                    convLayer<S, NetWeights::numConst> (nw, nw.wConst, constIn.data() + pad * constStep, base.data(), b0, 0, 1, false, work.data());
+                    baseStale = false;
+                }
+                convLayer<S, NetWeights::numVar> (nw, nw.wVar, netIn.data() + pad * varStep, a0, base.data(), numCh, 1, true, work.data());
+                convLayer<S, numCh> (nw, nw.w1, a0, b0_, b1, 0, 2, true, work.data());
+                convLayer<S, numCh> (nw, nw.w2, b0_, a0, b2, 0, 4, true, work.data());
                 // contesto globale dopo il terzo strato: h += tanh(media_p(h) @ Wg + bg)
-                float m[numCh] {}, gc[numCh];
-                float* h2 = hA.data() + (size_t) pad * numCh;
-                for (int p = 0; p < numBands; ++p)
-                    for (int o = 0; o < numCh; ++o) m[o] += h2[p * numCh + o];
-                for (int o = 0; o < numCh; ++o) m[o] /= (float) numBands;
-                for (int o = 0; o < numCh; ++o)
+                float m[numCh], gc[numCh];
+                for (int o = 0; o < numCh; o += 8)
                 {
-                    float s = bg[o];
-                    for (int i = 0; i < numCh; ++i) s += m[i] * Wg[i * numCh + o];
-                    gc[o] = fastTanh (s);
+                    F s = S::set (0.0f);
+                    for (int p = 0; p < numBands; ++p) s = S::add (s, S::load (a0 + p * numCh + o));
+                    S::store (m + o, S::mul (s, S::set (1.0f / (float) numBands)));
+                }
+                for (int o = 0; o < numCh; o += 8)
+                {
+                    F s = S::load (bg + o);
+                    for (int i = 0; i < numCh; ++i) s = S::madd (S::set (m[i]), S::load (Wg + i * numCh + o), s);
+                    S::store (gc + o, fastTanh<S> (s));
                 }
                 for (int p = 0; p < numBands; ++p)
-                    for (int o = 0; o < numCh; ++o) h2[p * numCh + o] += gc[o];
-                convLayer<numCh> (hA.data(), hB.data(), W3, b3, 8);
+                    for (int o = 0; o < numCh; o += 8) S::store (a0 + p * numCh + o, S::add (S::load (a0 + p * numCh + o), S::load (gc + o)));
+                convLayer<S, numCh> (nw, nw.w3, a0, b0_, b3, 0, 8, true, work.data());
                 for (int p = 0; p < numBands; ++p)
                 {
-                    float s = 0.0f;
-                    const float* h = hB.data() + (size_t) (p + pad) * numCh;
-                    for (int o = 0; o < numCh; ++o) s += h[o] * Wo[o];
-                    C[p] = (double) s + (double) bo + (double) posBias[p];
+                    F s = S::set (0.0f);
+                    for (int o = 0; o < numCh; o += 8) s = S::madd (S::load (b0_ + p * numCh + o), S::load (Wo + o), s);
+                    float t[8];
+                    S::store (t, s);
+                    C[p] = (double) (((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]))) + (double) bo + (double) posBias[p];
                 }
+                S::end();
             }
 
             /** Squash (quantita' > 7): rilevatore per bin + legge softmin misurata. Aggiunge a G. */
@@ -6391,8 +6870,12 @@ namespace AuditionFx
                 }
             }
 
-            /** Curva (dB sui nodi) -> spettro del FIR a fase minima da nFir punti (cepstrum piegato su nFft punti). */
-            void designFir (const double* G, double* HR, double* HI)
+            /** FIR diviso in numPart pezzi da blk campioni: spettri da 2*blk punti (blk+1 valori) uno dopo l'altro. */
+            struct PartFir { std::vector<double> re, im; };
+
+            /** Curva (dB sui nodi) -> FIR a fase minima da nFir punti (cepstrum piegato su nFft punti), diviso in pezzi. */
+            template <class S>
+            void designFir (const double* G, PartFir& H)
             {
                 for (int j = 0; j < nBins; ++j)
                 {
@@ -6401,70 +6884,139 @@ namespace AuditionFx
                     specR[(size_t) j] = ((1.0 - t) * G[i] + t * G[i + 1]) * ln10over20;
                     specI[(size_t) j] = 0.0;
                 }
-                fftC.inverse (specR.data(), specI.data(), tmpA.data());          // cepstrum reale
+                fftC.inverse<S> (specR.data(), specI.data(), tmpA.data());       // cepstrum reale
                 const int h = nFft / 2;
                 for (int k = 1; k < h; ++k) tmpA[(size_t) k] *= 2.0;
-                for (int k = h + 1; k < nFft; ++k) tmpA[(size_t) k] = 0.0;
-                fftC.forward (tmpA.data(), specR.data(), specI.data());
-                for (int j = 0; j < nBins; ++j)
+                std::fill (tmpA.begin() + h + 1, tmpA.end(), 0.0);
+                fftC.forward<S> (tmpA.data(), specR.data(), specI.data());
+                VecMath<S>::complexExp (specR.data(), specI.data(), nBins + 3);
+                fftC.inverse<S> (specR.data(), specI.data(), tmpA.data());       // risposta a fase minima, usata fino a nFir punti
+                std::fill (tmpB.begin(), tmpB.begin() + 2 * blk, 0.0);
+                for (int q = 0; q < numPart; ++q)
                 {
-                    const double e = std::exp (specR[(size_t) j]);
-                    const double im = specI[(size_t) j];
-                    specR[(size_t) j] = e * std::cos (im); specI[(size_t) j] = e * std::sin (im);
+                    std::copy_n (tmpA.begin() + q * blk, blk, tmpB.begin());
+                    fftP.forward<S> (tmpB.data(), H.re.data() + q * partLen, H.im.data() + q * partLen);
                 }
-                fftC.inverse (specR.data(), specI.data(), tmpA.data());          // risposta a fase minima
-                for (int k = nFir; k < nFft; ++k) tmpA[(size_t) k] = 0.0;           // troncata a nFir punti
-                fftC.forward (tmpA.data(), HR, HI);
             }
 
-            /** Convoluzione FFT di un blocco: storia (nFir-1+blk campioni) x filtro, uscita = ultimi blk campioni validi. */
-            void convolve (const double* HR, const double* HI, double* y)
+            /** Uscita del FIR (un filtro per canale) sull'ultimo blocco, nel modo stereo st: L/R, oppure M/S riportato a L/R. */
+            template <class S>
+            void render (int st, const PartFir* H, std::vector<double>* y, bool same)
             {
-                for (int k = 0; k < nBins; ++k)
+                for (int c = 0; c < 2; ++c)
                 {
-                    spec2R[(size_t) k] = xR[(size_t) k] * HR[k] - xI[(size_t) k] * HI[k];
-                    spec2I[(size_t) k] = xR[(size_t) k] * HI[k] + xI[(size_t) k] * HR[k];
+                    if (c == 1 && same && st == 0) { std::copy (y[0].begin(), y[0].end(), y[1].begin()); break; }
+                    const auto& h = H[st == 0 ? 0 : c];
+                    const int src = st == 1 ? c + 2 : c;
+                    std::fill (specR.begin(), specR.begin() + partLen, 0.0); std::fill (specI.begin(), specI.begin() + partLen, 0.0);
+                    for (int q = 0; q < numPart; ++q)
+                    {
+                        const int at = ((head + q) % numPart) * partLen;
+                        VecMath<S>::mulAdd (histR[src].data() + at, histI[src].data() + at, h.re.data() + q * partLen, h.im.data() + q * partLen, specR.data(), specI.data(), partLen);
+                    }
+                    fftP.inverse<S> (specR.data(), specI.data(), tmpB.data());
+                    std::copy_n (tmpB.begin() + blk, blk, y[c].begin());
                 }
-                fftC.inverse (spec2R.data(), spec2I.data(), tmpB.data());
-                for (int i = 0; i < blk; ++i) y[i] = tmpB[(size_t) (nFir - 1 + i)];
+                if (st == 1)
+                    for (int i = 0; i < blk; ++i)
+                    {
+                        const double m = y[0][(size_t) i], d = y[1][(size_t) i];
+                        y[0][(size_t) i] = m + d; y[1][(size_t) i] = m - d;
+                    }
             }
-            /** Spettro della storia (zeri fino a nFft) in xR/xI. */
-            void spectrumOf (const double* x)
+
+            /** Taglio bassi e taglio alti in uscita (3 poli ciascuno). */
+            struct Cuts
             {
-                std::memcpy (tmpA.data(), x, sizeof (double) * (size_t) histLen);
-                std::fill (tmpA.begin() + histLen, tmpA.end(), 0.0);
-                fftC.forward (tmpA.data(), xR.data(), xI.data());
-            }
+                double loHz = 20.0, hiHz = 20000.0, ha = 0.0, hg = 0.0, la = 0.0, lg = 0.0;
+                bool hp = false, lp = false;
+                void set (double lo, double hi, double fs)
+                {
+                    loHz = lo; hiHz = hi; hp = loCutOn (lo); lp = hiCutOn (hi);
+                    if (hp) hpCoef (lo, fs, ha, hg);
+                    if (lp) lpCoef (hi, fs, la, lg);
+                }
+                bool is (double lo, double hi) const { return lo == loHz && hi == hiHz; }
+                void clearUnused (std::array<double, 9>& z) const
+                {
+                    if (! hp) for (int k = 0; k < 6; ++k) z[(size_t) k] = 0.0;
+                    if (! lp) for (int k = 6; k < 9; ++k) z[(size_t) k] = 0.0;
+                }
+                double run (double y, std::array<double, 9>& z) const
+                {
+                    if (hp)
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            const double o = hg * (y - z[(size_t) (2 * k)]) + ha * z[(size_t) (2 * k + 1)];
+                            z[(size_t) (2 * k)] = y; z[(size_t) (2 * k + 1)] = o; y = o;
+                        }
+                    if (lp)
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            const double o = lg * y + la * z[(size_t) (6 + k)];
+                            z[(size_t) (6 + k)] = o; y = o;
+                        }
+                    return y;
+                }
+            };
+            /** Peso 0..1 senza spigoli di una dissolvenza lunga fadeLen, a 'left' campioni dalla fine. */
+            double fadeIn (int left) const { const double x = 1.0 - (double) left / (double) fadeLen; return left <= 0 ? 1.0 : x * x * (3.0 - 2.0 * x); }
 
             //------------------------------------------------------------------------------
-            /** Un blocco completo (blk campioni): analisi, rete, progetto dei FIR, convoluzione, mix e tagli. */
             void runBlock()
             {
-                const int st = cur.stereo, nPaths = st == 0 ? 1 : 2;
+               #if TB_AVX2
+                if (avx2) { runBlockWith<SimdAvx2>(); return; }
+               #endif
+                runBlockWith<SimdBase>();
+            }
+
+            /** Un blocco completo (blk campioni): analisi, rete, progetto dei FIR, convoluzione, mix e tagli. */
+            template <class S>
+            void runBlockWith()
+            {
+                if (first) { lastStereo = cur.stereo; curveMoved = false; }       // primi valori dopo prepare: subito, senza dissolvenze
+                // cambio di modo stereo: il vecchio modo continua col suo ultimo filtro e sfuma nel nuovo (un cambio alla volta)
+                const int st = modeFade > 0 ? lastStereo : cur.stereo, nPaths = st == 0 ? 1 : 2;
                 if (st != lastStereo)
                 {
-                    // cambio di modo stereo: le analisi ripartono, il secondo percorso parte dal filtro del primo
-                    for (auto& a : an) a.fresh = true;
-                    if (lastStereo == 0)
+                    for (int p = 0; p < 2; ++p)
                     {
-                        std::copy (hPrevR[0].begin(), hPrevR[0].end(), hPrevR[1].begin());
-                        std::copy (hPrevI[0].begin(), hPrevI[0].end(), hPrevI[1].begin());
+                        const auto& from = hPrev[lastStereo == 0 ? 0 : p];
+                        std::copy (from.re.begin(), from.re.end(), hFrozen[p].re.begin());
+                        std::copy (from.im.begin(), from.im.end(), hFrozen[p].im.begin());
                     }
+                    frozenStereo = lastStereo; modeFade = fadeLen;
+                    // le analisi ripartono, il secondo percorso parte dal filtro del primo
+                    for (auto& a : an) a.fresh = true;
+                    if (lastStereo == 0) { hPrev[1].re = hFrozen[0].re; hPrev[1].im = hFrozen[0].im; }
+                    netValid = firValid[0] = firValid[1] = false; offOn = curveMoved = false;
                     lastStereo = st;
                 }
-                // 1) finestra di analisi (ultimi nFrame[2] campioni) e storia della convoluzione (nFir-1+blk campioni)
+                // 1) finestra di analisi (ultimi nFrame[2] campioni)
                 const int A = nFrame[2];
+                bool equal = true;
                 for (int c = 0; c < 2; ++c)
                 {
                     double* a = anaBuf[c].data();
                     std::memmove (a, a + blk, sizeof (double) * (size_t) (A - blk));
-                    double* h = hist[c].data();
-                    std::memmove (h, h + blk, sizeof (double) * (size_t) (histLen - blk));
-                    for (int i = 0; i < blk; ++i) a[A - blk + i] = h[histLen - blk + i] = (double) inBuf[c][(size_t) i];
+                    for (int i = 0; i < blk; ++i) a[A - blk + i] = (double) inBuf[c][(size_t) i];
                 }
-                // 2) segnali dei due canali di analisi: L/R (collegato e L/R separati) oppure M = (L+R)/2, S = (L-R)/2
+                for (int i = 0; i < blk; ++i) equal &= inBuf[0][(size_t) i] == inBuf[1][(size_t) i];
+                equalBlocks = equal ? std::min (equalBlocks + 1, A) : 0;
+                const bool same = equalBlocks * blk >= A;                         // canali identici in tutta la storia: si lavora una volta sola
+                // spettri dell'ingresso per la convoluzione a partizioni: L, R e M = (L+R)/2, S = (L-R)/2
+                head = (head + numPart - 1) % numPart;
+                double *hr[4], *hi[4];
+                for (int c = 0; c < 4; ++c) { hr[c] = histR[c].data() + head * partLen; hi[c] = histI[c].data() + head * partLen; }
+                for (int c = 0; c < 2; ++c) fftP.forward<S> (anaBuf[c].data() + A - 2 * blk, hr[c], hi[c]);
+                for (int k = 0; k <= blk; ++k)
+                {
+                    hr[2][k] = 0.5 * (hr[0][k] + hr[1][k]); hi[2][k] = 0.5 * (hi[0][k] + hi[1][k]);
+                    hr[3][k] = 0.5 * (hr[0][k] - hr[1][k]); hi[3][k] = 0.5 * (hi[0][k] - hi[1][k]);
+                }
+                // 2) segnali dei due canali di analisi: L/R (collegato e L/R separati) oppure M/S
                 const double* srcA[2] = { anaBuf[0].data(), anaBuf[1].data() };
-                const double* srcH[2] = { hist[0].data(), hist[1].data() };
                 if (st == 1)
                 {
                     for (int i = 0; i < A; ++i)
@@ -6472,27 +7024,28 @@ namespace AuditionFx
                         const double l = anaBuf[0][(size_t) i], r = anaBuf[1][(size_t) i];
                         msA[0][(size_t) i] = 0.5 * (l + r); msA[1][(size_t) i] = 0.5 * (l - r);
                     }
-                    for (int i = 0; i < histLen; ++i)
-                    {
-                        const double l = hist[0][(size_t) i], r = hist[1][(size_t) i];
-                        msH[0][(size_t) i] = 0.5 * (l + r); msH[1][(size_t) i] = 0.5 * (l - r);
-                    }
                     srcA[0] = msA[0].data(); srcA[1] = msA[1].data();
-                    srcH[0] = msH[0].data(); srcH[1] = msH[1].data();
                 }
-                for (int s = 0; s < 2; ++s)
-                    for (int f = 0; f < 3; ++f) framePower (f, srcA[s], powRaw[s][f].data());
+                for (int c = 0; c < 2; ++c)
+                    for (int f = 0; f < 3; ++f)
+                    {
+                        if (c == 1 && same && st != 1) std::copy (powRaw[0][f].begin(), powRaw[0][f].end(), powRaw[1][f].begin());
+                        else framePower<S> (f, srcA[c], powRaw[c][f].data());
+                    }
 
                 // 3) un percorso (collegato) o due (separati): potenza analizzata -> curva -> FIR
                 const double tone = std::min (cur.amount, amountTone) / 5.0;
                 const double foc[2] = { cur.focusV <= 0.5 ? 1.0 : 2.0 * (1.0 - cur.focusV), cur.focusV <= 0.5 ? 2.0 * cur.focusV : 1.0 };
                 float bMax = -1.0e9f, bMin = 1.0e9f;
+                bool still[2] = { false, false };                                 // curva identica a prima: il filtro non cambia
+                double offMax = 0.0;
+                if (curveMoved) offOn = true;
                 for (int p = 0; p < nPaths; ++p)
                 {
                     // collegato: P_L + P_R; separati: (1-k/2) P_proprio + (k/2) P_altro (k = collegamento)
+                    const int own = p, oth = 1 - p;
                     const double wOwn = nPaths == 1 ? 1.0 : (cur.link <= 0.0 ? 1.0 : (1.0 - cur.link) + 0.5 * cur.link);
                     const double wOth = nPaths == 1 ? 1.0 : (cur.link <= 0.0 ? 0.0 : 0.5 * cur.link);
-                    const int own = p, oth = 1 - p;
                     for (int f = 0; f < 3; ++f)
                     {
                         const int nb = nFrame[f] / 2 + 1;
@@ -6501,10 +7054,10 @@ namespace AuditionFx
                         double* d = powPath[p][f].data();
                         for (int k = 0; k < nb; ++k) d[k] = wOwn * po[k] + wOth * pt[k] + 1.0e-14;
                     }
-                    analyze (p);
-                    double C[numBands], G[numBands];
-                    runCore (C);
-                    for (int i = 0; i < numBands; ++i) G[i] = C[i] * tone;
+                    // con due percorsi netIn e' condiviso: la curva gia' calcolata vale solo con un percorso
+                    if (analyze<S> (p) || baseStale || ! netValid || nPaths == 2) { runCore<S> (coreOut.data()); netValid = nPaths == 1; }
+                    double G[numBands];
+                    for (int i = 0; i < numBands; ++i) G[i] = coreOut[(size_t) i] * tone;
                     if (cur.amount > amountTone && ! sqW.empty())
                     {
                         // rilevatore dello squash: potenza media dei canali (collegato) o del solo canale del percorso
@@ -6519,71 +7072,99 @@ namespace AuditionFx
                         G[i] *= mask[(size_t) i];
                         if (nPaths == 2) G[i] *= foc[p];
                         if (! std::isfinite (G[i])) G[i] = 0.0;
+                        if (offOn)
+                        {
+                            // controllo mosso: la curva riparte da dov'era e raggiunge la nuova in pochi ms
+                            double& off = curveOff[p][(size_t) i];
+                            off = curveK * (curveMoved ? used[p][(size_t) i] - G[i] : off);
+                            offMax = std::max (offMax, std::abs (off));
+                            G[i] += off;
+                        }
                         curve[p][(size_t) i].store ((float) G[i], std::memory_order_relaxed);
                         bMax = std::max (bMax, (float) G[i]); bMin = std::min (bMin, (float) G[i]);
                     }
-                    designFir (G, hNewR[p].data(), hNewI[p].data());
+                    still[p] = firValid[p] && std::memcmp (G, used[p].data(), sizeof (G)) == 0;
+                    if (! still[p])
+                    {
+                        std::memcpy (used[p].data(), G, sizeof (G));
+                        designFir<S> (G, hNew[p]);
+                    }
                 }
+                curveMoved = false;
+                if (offOn && offMax < 1.0e-4) offOn = false;
                 curvePaths.store (nPaths, std::memory_order_relaxed);
                 maxBoost.store (std::max (0.0f, bMax), std::memory_order_relaxed);
                 maxCut.store (std::min (0.0f, bMin), std::memory_order_relaxed);
 
                 // 4) convoluzione: filtro precedente e nuovo sullo stesso blocco, dissolvenza lineare r = (i+1)/blk
-                for (int c = 0; c < 2; ++c)
+                render<S> (st, hPrev, yOld, same);
+                if (still[0] && (nPaths == 1 || still[1]))
+                    for (int c = 0; c < 2; ++c) std::copy (yOld[c].begin(), yOld[c].end(), wet[c].begin());
+                else
                 {
-                    const int pth = nPaths == 1 ? 0 : c;
-                    spectrumOf (srcH[c]);
-                    convolve (hNewR[pth].data(), hNewI[pth].data(), yNew.data());
-                    convolve (hPrevR[pth].data(), hPrevI[pth].data(), yOld.data());
+                    for (int p = 0; p < nPaths; ++p)
+                    {
+                        // scambio dei puntatori: hPrev diventa il filtro nuovo (se la curva e' ferma lo e' gia')
+                        if (! still[p]) { hPrev[p].re.swap (hNew[p].re); hPrev[p].im.swap (hNew[p].im); }
+                        firValid[p] = true;
+                    }
+                    render<S> (st, hPrev, yNew, same);
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 0; i < blk; ++i)
+                        {
+                            const double r = (double) (i + 1) / (double) blk;
+                            wet[c][(size_t) i] = (1.0 - r) * yOld[c][(size_t) i] + r * yNew[c][(size_t) i];
+                        }
+                }
+                if (modeFade > 0)
+                {
+                    render<S> (frozenStereo, hFrozen, yOld, same);
                     for (int i = 0; i < blk; ++i)
                     {
-                        const double r = (double) (i + 1) / (double) blk;
-                        wet[c][(size_t) i] = (1.0 - r) * yOld[(size_t) i] + r * yNew[(size_t) i];
+                        const double w = fadeIn (modeFade - 1 - i);
+                        for (int c = 0; c < 2; ++c) wet[c][(size_t) i] = (1.0 - w) * yOld[c][(size_t) i] + w * wet[c][(size_t) i];
                     }
+                    modeFade = std::max (0, modeFade - blk);
                 }
-                for (int p = 0; p < nPaths; ++p)
-                {
-                    std::copy (hNewR[p].begin(), hNewR[p].end(), hPrevR[p].begin());
-                    std::copy (hNewI[p].begin(), hNewI[p].end(), hPrevI[p].begin());
-                }
-                if (st == 1)
-                    for (int i = 0; i < blk; ++i)
-                    {
-                        const double m = wet[0][(size_t) i], s = wet[1][(size_t) i];
-                        wet[0][(size_t) i] = m + s; wet[1][(size_t) i] = m - s;
-                    }
 
                 // 5) y = ((1-mix)*secco + mix*livello*effetto)*uscita -> taglio bassi -> taglio alti (3 poli ciascuno)
-                const double trim = std::pow (10.0, cur.trimDb / 20.0), outG = std::pow (10.0, cur.outDb / 20.0), mix = cur.mix;
-                const bool hpOn = loCutOn (cur.cutLoHz), lpOn = hiCutOn (cur.cutHiHz);
-                double ha = 0.0, hg = 0.0, la = 0.0, lg = 0.0;
-                if (hpOn) hpCoef (cur.cutLoHz, sr, ha, hg);
-                if (lpOn) lpCoef (cur.cutHiHz, sr, la, lg);
+                if (cur.trimDb != lastTrimDb) { lastTrimDb = cur.trimDb; trimGain = std::pow (10.0, cur.trimDb / 20.0); }
+                if (cur.outDb != lastOutDb) { lastOutDb = cur.outDb; outGain = std::pow (10.0, cur.outDb / 20.0); }
+                if (first) { softMix.jump (cur.mix); softTrim.jump (trimGain); softOut.jump (outGain); cuts.set (cur.cutLoHz, cur.cutHiHz, sr); }
+                softMix.aim (cur.mix); softTrim.aim (trimGain); softOut.aim (outGain);
+                for (int i = 0; i < blk; ++i)
+                {
+                    gainMix[(size_t) i] = softMix.next (softK); gainTrim[(size_t) i] = softTrim.next (softK); gainOut[(size_t) i] = softOut.next (softK);
+                }
+                // tagli mossi: filtro vecchio e nuovo insieme per 12 ms; se la manopola si muove ancora, il passo dopo parte alla fine
+                if (cutFade == 0 && ! cuts.is (cur.cutLoHz, cur.cutHiHz))
+                {
+                    cutsB = cuts;
+                    for (int c = 0; c < 2; ++c) cutStateB[c] = cutState[c];
+                    cuts.set (cur.cutLoHz, cur.cutHiHz, sr);
+                    cutFade = fadeLen;
+                }
+                first = false;
                 bool ok = true;
                 for (int c = 0; c < 2; ++c)
                 {
                     auto& z = cutState[c];
-                    if (! hpOn) for (int k = 0; k < 6; ++k) z[(size_t) k] = 0.0;
-                    if (! lpOn) for (int k = 6; k < 9; ++k) z[(size_t) k] = 0.0;
+                    cuts.clearUnused (z);
                     for (int i = 0; i < blk; ++i)
                     {
-                        double y = ((1.0 - mix) * (double) inBuf[c][(size_t) i] + mix * trim * wet[c][(size_t) i]) * outG;
-                        if (hpOn)
-                            for (int k = 0; k < 3; ++k)
-                            {
-                                const double o = hg * (y - z[(size_t) (2 * k)]) + ha * z[(size_t) (2 * k + 1)];
-                                z[(size_t) (2 * k)] = y; z[(size_t) (2 * k + 1)] = o; y = o;
-                            }
-                        if (lpOn)
-                            for (int k = 0; k < 3; ++k)
-                            {
-                                const double o = lg * y + la * z[(size_t) (6 + k)];
-                                z[(size_t) (6 + k)] = o; y = o;
-                            }
+                        const double mix = gainMix[(size_t) i];
+                        const double x = ((1.0 - mix) * (double) inBuf[c][(size_t) i] + mix * gainTrim[(size_t) i] * wet[c][(size_t) i]) * gainOut[(size_t) i];
+                        double y = cuts.run (x, z);
+                        if (cutFade > 0)
+                        {
+                            const double w = fadeIn (cutFade - 1 - i);
+                            y = (1.0 - w) * cutsB.run (x, cutStateB[c]) + w * y;
+                        }
                         ok = ok && std::isfinite (y);
                         outBuf[c][(size_t) i] = (float) y;
                     }
                 }
+                cutFade = std::max (0, cutFade - blk);
                 if (! ok)
                 {
                     // stato non finito (ingresso esagerato?): si riparte da zero, blocco muto
@@ -6593,9 +7174,9 @@ namespace AuditionFx
 
             //------------------------------------------------------------------------------
             double sr = 48000.0, tauScale = 1.0;
-            int kf = 1, blk = 64, nFir = 1024, nFft = 2048, nBins = 1025, histLen = 1087, pos = 0;
+            int kf = 1, blk = 64, nFir = 1024, nFft = 2048, nBins = 1025, numPart = 16, partLen = 68, pos = 0;
             int nFrame[3] { 1024, 256, 2048 };
-            RealFft fftA[3], fftC;
+            RealFft fftA[3], fftC, fftP;                           // analisi, progetto del FIR, partizioni della convoluzione
             std::vector<double> win[3];
             double winSum2[3] {};
             std::vector<int> bandStart[3], bandLen[3];
@@ -6605,19 +7186,29 @@ namespace AuditionFx
             std::vector<double> binT;
             std::array<double, numBands> grid {}, lp {}, mask {};
             std::array<std::array<double, 3>, numBands> posEnc {};
-            std::array<std::array<float, numIn>, numBands> constIn {};
             // ingressi e strati della rete con 'pad' righe di zeri sopra e sotto (dilatazione massima 8 x 2)
-            static constexpr int pad = 16;
-            std::array<float, (numBands + 2 * pad) * numIn> netIn {};
+            static constexpr int pad = 16, varStep = 16, constStep = 24;
+            std::array<float, (numBands + 2 * pad) * varStep> netIn {};          // ingressi che cambiano a ogni blocco
+            std::array<float, (numBands + 2 * pad) * constStep> constIn {};      // ingressi legati solo ai controlli
+            std::array<float, numBands * numCh> base {};                         // loro contributo al primo strato (con b0)
             std::array<float, (numBands + 2 * pad) * numCh> hA {}, hB {};
-            std::vector<double> anaBuf[2], hist[2], msA[2], msH[2];
+            std::array<float, 2 * netWork> work {};
+            std::array<double, numBands> coreOut {}, used[2] {}, curveOff[2] {}; // curva della rete, curva in uso, scarto da smaltire
+            const NetWeights* net = nullptr;
+            std::vector<double> anaBuf[2], msA[2];
             std::vector<float> inBuf[2], outBuf[2];
-            std::vector<double> wet[2], yNew, yOld;
+            std::vector<double> wet[2], yNew[2], yOld[2], gainMix, gainTrim, gainOut;
             std::vector<double> powRaw[2][3], powPath[2][3];
-            std::vector<double> hPrevR[2], hPrevI[2], hNewR[2], hNewI[2], sqState[2];
-            std::vector<double> tmpA, tmpB, specR, specI, spec2R, spec2I, xR, xI;
+            std::vector<double> histR[4], histI[4];                              // spettri degli ultimi numPart blocchi: L, R, M, S
+            PartFir hPrev[2], hNew[2], hFrozen[2];
+            std::vector<double> sqState[2], tmpA, tmpB, specR, specI;
             std::vector<float> sqW;
-            std::array<std::array<double, 9>, 2> cutState {};
+            std::array<std::array<double, 9>, 2> cutState {}, cutStateB {};
+            Cuts cuts, cutsB;
+            SoftValue softMix, softTrim, softOut;
+            double softK = 0.0, curveK = 0.0, trimGain = 1.0, outGain = 1.0, lastTrimDb = 0.0, lastOutDb = 0.0;
+            int fadeLen = 576, modeFade = 0, cutFade = 0, frozenStereo = 0, head = 0, equalBlocks = 0;
+            bool avx2 = false, first = true, netValid = false, firValid[2] { false, false }, baseStale = true, curveMoved = false, offOn = false;
             Analyzer an[2];
             Settings cur;
             int lastStereo = 0;
@@ -6635,7 +7226,7 @@ namespace AuditionFx
         explicit TonalBalance (const Info& i) : EffectBase (i)
         {
             using namespace TonalBalanceDsp;
-            amount  = addFloat ("amount",  "Quantita'",          0.0f, (float) amountMax, 5.0f, "", 1);
+            amount  = addFloat ("amount",  juce::String (u8"Quantit\u00e0"),          0.0f, (float) amountMax, 5.0f, "", 1);
             attack  = addFloat ("attack",  "Attacco",            0.0f, 10.0f, 5.0f, "", 1);
             release = addFloat ("release", "Rilascio",           0.0f, 10.0f, 3.0f, "", 1);
             static const char* names[4] = { "Bassi", "Medio-bassi", "Medio-alti", "Alti" };

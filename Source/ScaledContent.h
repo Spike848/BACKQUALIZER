@@ -45,7 +45,10 @@ public:
         {
             const float s = juce::jmin (w / (float) dw, h / (float) dh);
             const float x = (w - (float) dw * s) * 0.5f, y = (h - (float) dh * s) * 0.5f;
-            content->setTransform (juce::AffineTransform::scale (s).translated (x, y));
+            // spostamento a multipli di 4: pixel interi a 100, 125, 150 e 200% (altrimenti testi e fondo in cache diventano sfocati)
+            // mai sotto zero: con un margine di -0,00001 (arrotondamento) tutto il contenuto finiva 4 pixel piu' in alto, tagliato
+            auto snap = [] (float v) { return juce::jmax (0.0f, 4.0f * std::floor (v * 0.25f)); };
+            content->setTransform (juce::AffineTransform::scale (s).translated (snap (x), snap (y)));
             content->setBounds (0, 0, dw, dh);
         }
         else

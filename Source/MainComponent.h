@@ -4,10 +4,12 @@
 #include <JuceHeader.h>
 #include "AudioEngine.h"
 #include "LookAndFeel.h"
+#include "SecondaryLook.h"
 #include "PresetIO.h"
 #include "ScaledContent.h"
 #include "DarkTitleBar.h"
 #include "Autostart.h"
+#include "WindowActivity.h"
 
 class MainComponent;
 
@@ -91,24 +93,34 @@ private:
 class DbMeter : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    /** Chiamata 60 volte al secondo. meanSqL/R: energia media dall'ultima chiamata (-1 = nessun dato nuovo). */
-    void setLevels (float l, float r, float meanSqL = -1.0f, float meanSqR = -1.0f)
+    /** Chiamata a ogni giro. meanSqL/R: energia media dall'ultima chiamata (-1 = nessun dato nuovo).
+        ticks: tempo passato in sessantesimi di secondo (le discese non dipendono da quanti fotogrammi si disegnano). */
+    void setLevels (float l, float r, float meanSqL = -1.0f, float meanSqR = -1.0f, float ticks = 1.0f)
     {
+        const float fall = std::pow (0.922f, ticks), holdFall = std::pow (0.959f, ticks);
         // valori non finiti (plugin difettoso): scartati, altrimenti resterebbero nel meter per sempre
         if (! std::isfinite (l)) l = 0.0f;
         if (! std::isfinite (r)) r = 0.0f;
         if (! std::isfinite (meanSqL) || ! std::isfinite (meanSqR)) meanSqL = meanSqR = -1.0f;
         // picco: sale subito, scende di circa 40 dB al secondo
-        levelL = juce::jmax (l, levelL * 0.922f);
-        levelR = juce::jmax (r, levelR * 0.922f);
+        levelL = juce::jmax (l, levelL * fall);
+        levelR = juce::jmax (r, levelR * fall);
         // RMS: media di circa 300 ms (come un VU veloce)
-        if (meanSqL >= 0.0f) { energyL += 0.054f * (meanSqL - energyL); energyR += 0.054f * (meanSqR - energyR); }
+        if (meanSqL >= 0.0f) { const float k = 1.0f - std::pow (0.946f, ticks); energyL += k * (meanSqL - energyL); energyR += k * (meanSqR - energyR); noDataFrames = 0.0f; }
+        else if ((noDataFrames += ticks) > 15.0f) { const float k = std::pow (0.9f, ticks); energyL *= k; energyR *= k; }   // audio fermo: la linea scende invece di restare appesa
         const float pk = juce::jmax (l, r);
-        if (pk >= hold) { hold = pk; holdFrames = 90; }
+        if (pk >= hold) { hold = pk; holdFrames = 90.0f; }
         else
         {
-            if (holdFrames > 0) --holdFrames;   // mai sotto zero
-            if (holdFrames <= 0) hold *= 0.959f;
+            holdFrames = juce::jmax (0.0f, holdFrames - ticks);
+            if (holdFrames <= 0.0f) hold *= holdFall;
+        }
+        const float in[2] = { l, r };   // linea di tenuta di ogni canale, con la stessa regola del numero
+        for (int c = 0; c < 2; ++c)
+        {
+            if (in[c] >= chHold[c]) { chHold[c] = in[c]; chFrames[c] = 90.0f; }
+            else if (chFrames[c] > 0.0f) chFrames[c] -= ticks;
+            else chHold[c] *= holdFall;
         }
         // ridisegna solo se cambia cio' che si vede: segmenti accesi e numero del picco (0,1 dB)
         const auto bar = vertical ? vBars() : barArea();
@@ -116,16 +128,18 @@ public:
         const int holdKey = holdDb <= -60.0f ? 0 : juce::roundToInt (holdDb * 10.0f) + 1001;   // 0 = "-inf", come in paint
         auto lit = [&] (float lv) { return vertical ? litCountV (lv, bar) : litCount (lv, bar); };
         auto rp  = [&] (float e)  { return vertical ? rmsY (e, bar) : rmsX (e, bar); };
-        const MeterKey key { lit (levelL), lit (levelR), rp (std::sqrt (energyL)), rp (std::sqrt (energyR)), holdKey, holdDb >= 0.0f };
+        const MeterKey key { lit (levelL), lit (levelR), rp (std::sqrt (energyL)), rp (std::sqrt (energyR)), holdKey,
+                             vertical ? lit (chHold[0]) : 0, vertical ? lit (chHold[1]) : 0, holdDb >= 0.0f };
         if (! keyValid || ! (key == lastKey)) { lastKey = key; keyValid = true; repaint(); }
     }
 
     DbMeter() { setOpaque (false); }
+    float levelDb() const { return juce::Decibels::gainToDecibels (juce::jmax (levelL, levelR), -60.0f); }
 
     /** Verticale: picco in alto, due barre che salgono e scala a destra (per le colonne del mixer). */
     void setVertical (bool v) { vertical = v; resized(); repaint(); }
 
-    void mouseDown (const juce::MouseEvent&) override { hold = 0.0f; keyValid = false; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override { hold = chHold[0] = chHold[1] = 0.0f; keyValid = false; repaint(); }
 
     void resized() override
     {
@@ -134,25 +148,24 @@ public:
         labels.clear();
         keyValid = false;
         scaleCache = {};
-        segColours.clear();
+        litCache = {};
         if (vertical)
         {
             const auto b = vBars();
             if (b.getHeight() < 12.0f) return;   // troppo piccolo (o dimensione 0): niente scala
-            const float sx = b.getRight() + 2.0f;
-            for (int db : { -48, -36, -24, -18, -12, -6, -3, 0, 6 })
-                ticks.push_back ({ (int) yFor ((float) db, b), db == 0 ? Palette::fireRed : Palette::textDim.withAlpha (0.6f) });
+            const float sx = b.getRight();
             std::vector<juce::Range<float>> used;
             for (int db : { 0, -12, -24, -48, 6, -6, -36, -18, -3 })
             {
-                const float y = juce::jlimit (b.getY(), b.getBottom() - 11.0f, yFor ((float) db, b) - 5.5f);
-                const juce::Range<float> span (y - 1.0f, y + 12.0f);
+                const float y = juce::jlimit (b.getY() - 7.0f, b.getBottom() - 11.0f, yFor ((float) db, b) - 7.0f);
+                const juce::Range<float> span (y, y + 14.0f);
                 bool overlaps = false;
                 for (auto& u : used) if (u.intersects (span)) { overlaps = true; break; }
                 if (overlaps) continue;
                 used.push_back (span);
-                labels.push_back ({ db > 0 ? "+" + juce::String (db) : juce::String (db), juce::Rectangle<float> (sx + 4.0f, y, (float) getWidth() - sx - 4.0f, 11.0f),
-                                    db == 0 ? Palette::fireOrange : Palette::textDim });
+                labels.push_back ({ db > 0 ? "+" + juce::String (db) : juce::String (db), juce::Rectangle<float> (sx + 5.0f, y, (float) getWidth() - sx - 5.0f, 14.0f),
+                                    db == 0 ? Palette::text : Palette::textDim });
+                ticks.push_back ({ juce::roundToInt (yFor ((float) db, b)), juce::Colours::white.withAlpha (db == 0 ? 0.42f : 0.10f) });   // una linea solo dove c'e' il numero
             }
             return;
         }
@@ -206,10 +219,10 @@ public:
 
         // scala dB (precalcolata in resized): tacche per tutti i valori, numeri solo dove c'è spazio.
         // Il testo costa: si disegna una volta in un'immagine e poi si copia.
-        if (! scaleCache.isValid() || scaleCacheScale != scale)
+        if (! scaleCache.isValid() || cacheLost (scaleCache) || scaleCacheScale != scale)
         {
             scaleCacheScale = scale;
-            scaleCache = juce::Image (juce::Image::ARGB, juce::jmax (1, juce::roundToInt ((float) getWidth() * scale)),
+            scaleCache = cachedImage (juce::Image::ARGB, juce::jmax (1, juce::roundToInt ((float) getWidth() * scale)),
                                       juce::jmax (1, juce::roundToInt ((float) getHeight() * scale)), true);
             juce::Graphics sg (scaleCache);
             sg.addTransform (juce::AffineTransform::scale (scale));
@@ -231,12 +244,16 @@ public:
 
 private:
     bool vertical = false;
-    static constexpr float vScaleW = 26.0f;
+public:
+    static constexpr float vScaleW = 27.0f;   // colonna dei numeri a destra delle barre
+private:
 
-    /** Verticale: area delle due barre (sotto il numero del picco, a sinistra della scala). */
+    /** Verticale: area delle due barre, alta quanto la corsa del fader accanto; il numero del picco sta sotto,
+        sulla stessa riga del valore del fader. */
     juce::Rectangle<float> vBars() const
     {
-        return getLocalBounds().toFloat().withTrimmedTop (19.0f).withTrimmedBottom (2.0f).withTrimmedRight (vScaleW);
+        return getLocalBounds().toFloat().withTrimmedTop ((float) StudioLookAndFeel::faderEnd)
+                   .withTrimmedBottom ((float) StudioLookAndFeel::faderEnd + 18.0f).withTrimmedRight (vScaleW);
     }
     static float yFor (float db, juce::Rectangle<float> r)
     {
@@ -247,7 +264,8 @@ private:
         const float litY = yFor (juce::Decibels::gainToDecibels (level, -60.0f), r);
         return juce::roundToInt ((r.getBottom() - juce::jmax (r.getY(), litY)) * 2.0f);   // mezzo pixel: barra fluida
     }
-    static int rmsY (float rms, juce::Rectangle<float> r) { return juce::roundToInt (yFor (juce::Decibels::gainToDecibels (rms, -60.0f), r)); }
+    /** In mezzi pixel, come litCountV. */
+    static int rmsY (float rms, juce::Rectangle<float> r) { return juce::roundToInt (yFor (juce::Decibels::gainToDecibels (rms, -60.0f), r) * 2.0f); }
 
     /** Fondo delle barre: vasca scura arrotondata con un velo caldo. */
     static void paintTrough (juce::Graphics& g, juce::Rectangle<float> r, bool vert)
@@ -261,66 +279,96 @@ private:
         g.drawRoundedRectangle (r.expanded (1.0f), 3.0f, 1.0f);
     }
 
-    void paintVertical (juce::Graphics& g)
+    /** Le due barre verticali dentro vBars(), con un filo di spazio in mezzo. */
+    static juce::Rectangle<float> channelBar (juce::Rectangle<float> bars, int ch)
     {
-        auto r = getLocalBounds().toFloat();
-        auto text = r.removeFromTop (16.0f);
-        const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
-        const bool clipping = holdDb >= 0.0f;
-        if (clipping) { g.setColour (Palette::danger); g.fillRoundedRectangle (text.reduced (2.0f, 0.0f), 4.0f); }
-        g.setColour (clipping ? juce::Colours::white : Palette::fireYellow);
-        g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
-        g.drawText (holdDb <= -60.0f ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centred);
-
-        auto bars = vBars();
-        paintTrough (g, bars, true);
-        auto barL = bars.removeFromLeft (bars.getWidth() * 0.5f).reduced (0.5f, 0.0f), barR = bars.reduced (0.5f, 0.0f);
-        drawBarV (g, barL, levelL);
-        drawBarV (g, barR, levelR);
-        g.setColour (juce::Colours::white);
-        for (auto [bar, e] : { std::pair { barL, energyL }, std::pair { barR, energyR } })
-            if (e > 1.0e-7f) g.fillRect (juce::Rectangle<float> (bar.getX(), (float) rmsY (std::sqrt (e), bar) - 1.0f, bar.getWidth(), 2.0f));
-
-        const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
-        if (! scaleCache.isValid() || scaleCacheScale != scale)
-        {
-            scaleCacheScale = scale;
-            scaleCache = juce::Image (juce::Image::ARGB, juce::jmax (1, juce::roundToInt ((float) getWidth() * scale)),
-                                      juce::jmax (1, juce::roundToInt ((float) getHeight() * scale)), true);
-            juce::Graphics sg (scaleCache);
-            sg.addTransform (juce::AffineTransform::scale (scale));
-            const float sx = vBars().getRight() + 1.0f;
-            for (auto& t : ticks)
-            {
-                sg.setColour (t.colour);
-                sg.drawHorizontalLine (t.x, sx, sx + 3.0f);
-            }
-            sg.setFont (juce::FontOptions (10.0f));
-            for (auto& l : labels)
-            {
-                sg.setColour (l.colour);
-                sg.drawText (l.text, l.area, juce::Justification::centredLeft, false);
-            }
-        }
-        if (scale == 1.0f) g.drawImageAt (scaleCache, 0, 0);
-        else g.drawImageTransformed (scaleCache, juce::AffineTransform::scale (1.0f / scale));
+        const float w = std::floor ((bars.getWidth() - 2.0f) * 0.5f);
+        return ch == 0 ? bars.withWidth (w) : bars.withLeft (bars.getRight() - w);
     }
 
-    /** Come drawBar, dal basso verso l'alto. */
-    void drawBarV (juce::Graphics& g, juce::Rectangle<float> rf, float level)
+    /** Parti che non cambiano, disegnate una volta per dimensione e scala. */
+    void renderVerticalCaches (float scale)
     {
-        // barra continua (niente trattini): sfumatura giallo -> arancio -> rosso, bordo superiore luminoso
-        const float litY = juce::jmax (rf.getY(), yFor (juce::Decibels::gainToDecibels (level, -60.0f), rf));
-        if (litY >= rf.getBottom() - 0.25f) return;
-        auto lit = rf.withTop (litY);
-        juce::ColourGradient cg (Palette::fireYellow, 0.0f, rf.getBottom(), Palette::fireRed, 0.0f, rf.getY(), false);
-        cg.addColour (0.7, Palette::fireOrange);
-        g.setGradientFill (cg);
-        g.fillRect (lit);
-        g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.28f), lit.getX(), 0.0f, juce::Colours::white.withAlpha (0.0f), lit.getCentreX(), 0.0f, false));
-        g.fillRect (lit);
-        g.setColour (juce::Colour (0xfffff0c8));
-        g.fillRect (lit.withHeight (1.5f));
+        scaleCacheScale = scale;
+        const int iw = juce::jmax (1, juce::roundToInt ((float) getWidth() * scale)), ih = juce::jmax (1, juce::roundToInt ((float) getHeight() * scale));
+        scaleCache = cachedImage (juce::Image::ARGB, iw, ih, true);
+        litCache   = cachedImage (juce::Image::ARGB, iw, ih, true);
+        juce::Graphics sg (scaleCache), lg (litCache);
+        sg.addTransform (juce::AffineTransform::scale (scale));
+        lg.addTransform (juce::AffineTransform::scale (scale));
+        const auto bars = vBars();
+        // colore fisso per altezza (viola = misura): calmo in basso, piu' chiaro verso -6, rosso solo sopra lo 0
+        juce::ColourGradient cg (Ui::levelColour (-60.0f), 0.0f, bars.getBottom(), Ui::levelColour (6.0f), 0.0f, bars.getY(), false);
+        for (float db : { -36.0f, -18.0f, -9.0f, -5.0f, -0.05f, 0.0f }) cg.addColour ((db + 60.0f) / 66.0f, Ui::levelColour (db));
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const auto b = channelBar (bars, ch);
+            sg.setColour (juce::Colour (0xff07060b));
+            sg.fillRoundedRectangle (b.expanded (0.0f, 1.0f), 2.5f);
+            sg.setGradientFill (cg);   // ombra dei colori: si vede dove stanno la zona chiara e quella rossa anche a barre spente
+            sg.setOpacity (0.07f);
+            sg.fillRoundedRectangle (b, 2.5f);
+            lg.setGradientFill (cg);
+            lg.fillRoundedRectangle (b, 2.0f);
+            lg.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.14f), b.getX(), 0.0f, juce::Colours::white.withAlpha (0.0f), b.getCentreX(), 0.0f, false));
+            lg.fillRoundedRectangle (b, 2.0f);
+        }
+        for (auto& t : ticks)   // linee della scala, dietro al livello: la barra resta continua
+        {
+            sg.setColour (t.colour);
+            sg.fillRect (juce::Rectangle<float> (bars.getX(), (float) t.x, bars.getWidth() + 3.0f, 1.0f));
+        }
+        sg.setFont (numberFont (11.5f));
+        for (auto& l : labels)
+        {
+            sg.setColour (l.colour);
+            sg.drawText (l.text, l.area, juce::Justification::centredLeft, false);
+        }
+    }
+
+    void paintVertical (juce::Graphics& g)
+    {
+        const auto bars = vBars();
+        const float holdDb = juce::Decibels::gainToDecibels (hold, -60.0f);
+        const bool clipping = holdDb >= 0.0f, silent = holdDb <= -60.0f;
+        const auto text = getLocalBounds().toFloat().removeFromBottom (18.0f).withWidth (juce::jmax (32.0f, bars.getWidth())).reduced (0.0f, 0.5f);
+        if (g.clipRegionIntersects (text.getSmallestIntegerContainer()))
+        {
+            if (clipping) { g.setColour (Palette::danger); g.fillRoundedRectangle (text, 5.0f); }
+            g.setColour (clipping ? juce::Colours::white : silent ? Palette::textDim : Ui::levelColour (juce::jlimit (-12.0f, -0.1f, holdDb)).brighter (0.15f));
+            g.setFont (numberFont (13.0f, clipping));
+            g.drawText (silent ? juce::String ("-inf") : juce::String (holdDb, 1), text, juce::Justification::centred, false);
+        }
+        if (bars.getHeight() < 12.0f || bars.getWidth() < 6.0f) return;
+
+        const float scale = g.getInternalContext().getPhysicalPixelScaleFactor();
+        if (! scaleCache.isValid() || cacheLost (scaleCache) || scaleCacheScale != scale) renderVerticalCaches (scale);
+        const auto toLogical = juce::AffineTransform::scale (1.0f / scale);
+        if (scale == 1.0f) g.drawImageAt (scaleCache, 0, 0);
+        else g.drawImageTransformed (scaleCache, toLogical);
+
+        const float level[2] = { levelL, levelR }, energy[2] = { energyL, energyR };
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const auto b = channelBar (bars, ch);
+            const float y = yFor (juce::Decibels::gainToDecibels (level[ch], -60.0f), b);
+            if (y < b.getBottom() - 0.25f)
+            {
+                g.setFillType (juce::FillType (litCache, toLogical));
+                g.fillRect (b.withTop (y));
+            }
+            if (energy[ch] > 1.0e-6f)   // livello medio (RMS)
+            {
+                g.setColour (juce::Colours::white.withAlpha (0.9f));
+                g.fillRect (b.withTop ((float) rmsY (std::sqrt (energy[ch]), b) * 0.5f - 0.75f).withHeight (1.5f));
+            }
+            const float hdb = juce::Decibels::gainToDecibels (chHold[ch], -60.0f);
+            if (hdb > -59.0f)   // picco tenuto
+            {
+                g.setColour (Ui::levelColour (juce::jmin (6.0f, hdb)).brighter (0.35f));
+                g.fillRect (b.withTop (juce::jmax (b.getY(), yFor (hdb, b) - 0.5f)).withHeight (2.0f));
+            }
+        }
     }
 
     float barsHeight() const { return juce::jmax (12.0f, (float) getHeight() - 13.0f); }   // il resto e' la scala
@@ -346,7 +394,8 @@ private:
     std::vector<Tick> ticks;
     std::vector<Label> labels;
 
-    juce::Image scaleCache;
+    juce::Image scaleCache;   // parti fisse (vasche, linee, numeri)
+    juce::Image litCache;     // verticale: barre tutte accese, se ne copia la parte sotto il livello
     float scaleCacheScale = 0.0f;
 
     /** Segmenti da 3 px (passo 4) con il colore della loro posizione (giallo, arancio, rosso).
@@ -365,66 +414,130 @@ private:
         g.setColour (juce::Colour (0xfffff0c8));
         g.fillRect (lit.withLeft (litX - 1.5f));
     }
-    struct SegColour { juce::Colour lit, unlit; };
-    std::vector<SegColour> segColours;
-
     float levelL = 0.0f, levelR = 0.0f, hold = 0.0f, energyL = 0.0f, energyR = 0.0f;
-    int holdFrames = 0;
+    float holdFrames = 0.0f, noDataFrames = 0.0f;
+    float chHold[2] {};   // picco tenuto di ogni canale (linea sopra la barra)
+    float chFrames[2] {};
     // ultimo stato disegnato: campi separati (una chiave unica combinata poteva collidere)
     struct MeterKey
     {
-        int litL = 0, litR = 0, rmsL = 0, rmsR = 0, hold = 0;
+        int litL = 0, litR = 0, rmsL = 0, rmsR = 0, hold = 0, holdL = 0, holdR = 0;
         bool clip = false;
-        bool operator== (const MeterKey& o) const { return litL == o.litL && litR == o.litR && rmsL == o.rmsL && rmsR == o.rmsR && hold == o.hold && clip == o.clip; }
+        bool operator== (const MeterKey& o) const { return litL == o.litL && litR == o.litR && rmsL == o.rmsL && rmsR == o.rmsR && hold == o.hold && holdL == o.holdL && holdR == o.holdR && clip == o.clip; }
     };
     MeterKey lastKey;
     bool keyValid = false;
 };
 
 //==============================================================================
-/** Barra di stato: CPU, latenza e controllo L/R come "pillole" con un punto colorato. */
+/** Barra di stato: CPU (con una barretta fluida), latenza e controllo L/R in fila. Cliccabile: si illumina al passaggio. */
 class StatusPills : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    struct Pill { juce::String text; juce::Colour dot; };
+    struct Pill { juce::String text; juce::Colour dot; float level = -1.0f; };   // dot trasparente: tutto a posto, niente punto; level 0..1: barretta
 
     void set (std::vector<Pill> p)
     {
         bool same = p.size() == pills.size();
         for (size_t i = 0; same && i < p.size(); ++i) same = p[i].text == pills[i].text && p[i].dot == pills[i].dot;
-        if (same) return;
         pills = std::move (p);
-        repaint();
+        if (! same) { layout(); repaint(); }
     }
+
+    /** Un giro del timer: la barretta scorre verso il valore nuovo; si ridisegna solo lei e solo se si e' mossa. */
+    void animate (float ticks)
+    {
+        for (auto& p : pills)
+            if (p.level >= 0.0f)
+            {
+                level += (juce::jlimit (0.0f, 1.0f, p.level) - level) * (1.0f - std::pow (0.88f, ticks));
+                if (std::abs (level - shown) * barW > 0.25f) { shown = level; repaint (barArea.expanded (2.0f).getSmallestIntegerContainer()); }
+            }
+    }
+
+    void resized() override { layout(); }
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override  { repaint(); }
+    void mouseDown (const juce::MouseEvent&) override  { repaint(); }
+    void mouseUp (const juce::MouseEvent&) override    { repaint(); }
 
     void paint (juce::Graphics& g) override
     {
-        const juce::Font f (juce::FontOptions (12.0f));
-        g.setFont (f);
-        float x = (float) getWidth();
-        const float h = juce::jmin (22.0f, (float) getHeight()), y = ((float) getHeight() - h) * 0.5f;
-        for (auto it = pills.rbegin(); it != pills.rend(); ++it)
+        const float h = (float) getHeight(), cy = h * 0.5f;
+        if (isMouseOver() && ! places.empty())
         {
-            const float w = juce::GlyphArrangement::getStringWidth (f, it->text) + 34.0f;
-            x -= w;
-            juce::Rectangle<float> r (x, y, w, h);
-            g.setColour (juce::Colour (0xcc17141f));
-            g.fillRoundedRectangle (r, 8.0f);
-            g.setColour (juce::Colours::white.withAlpha (0.09f));
-            g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f);
-            const auto c = juce::Point<float> (r.getX() + 13.0f, r.getCentreY());
-            g.setColour (it->dot.withAlpha (0.3f));
-            g.fillEllipse (juce::Rectangle<float> (13.0f, 13.0f).withCentre (c));
-            g.setColour (it->dot);
-            g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre (c));
-            g.setColour (Palette::text);
-            g.drawText (it->text, r.withTrimmedLeft (24.0f).withTrimmedRight (6.0f), juce::Justification::centredLeft, false);
-            x -= 6.0f;
+            const auto hot = juce::Rectangle<float>::leftTopRightBottom (juce::jmax (0.0f, places.front().x - 9.0f), 4.0f, (float) getWidth(), h - 4.0f);
+            g.setColour (juce::Colours::white.withAlpha (isMouseButtonDown() ? 0.13f : 0.065f));
+            g.fillRoundedRectangle (hot, 6.0f);
+        }
+        for (size_t i = 0; i < places.size(); ++i)
+        {
+            const auto& p = pills[places[i].index];
+            const float x = places[i].x;
+            float tx = x + dotW;
+            if (p.level >= 0.0f)
+            {
+                g.setColour (juce::Colour (0xff050406));
+                g.fillRoundedRectangle (barArea, 3.0f);
+                g.setColour (Ui::hairline (0.14f));
+                g.drawRoundedRectangle (barArea, 3.0f, 1.0f);
+                const auto in = barArea.reduced (1.0f);
+                const float w = juce::jmax (4.0f, in.getWidth() * shown);
+                g.setGradientFill (juce::ColourGradient (p.dot.brighter (0.25f), in.getX(), 0.0f, p.dot, in.getX() + w, 0.0f, false));
+                g.fillRoundedRectangle (in.withWidth (w), 2.0f);
+                tx = x + barW + 8.0f;
+            }
+            else if (! p.dot.isTransparent())   // solo cio' che chiede attenzione ha il punto
+            {
+                const juce::Point<float> c (x + 4.0f, cy);
+                g.setColour (p.dot);
+                g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (c));
+            }
+            // il numero della CPU prende il colore dell'avviso quando e' alta
+            g.setColour (p.level >= 0.5f || (p.level >= 0.0f && p.dot == Palette::danger) ? p.dot.brighter (0.25f) : Palette::text.withAlpha (0.88f));
+            Ui::readout (&g, p.text, juce::Rectangle<float> (tx, 0.0f, places[i].right - tx + 2.0f, h), textH);
         }
     }
 
+    /** Larghezza occupata dalle voci (allineate a destra). */
+    int usedWidth() const { return places.empty() ? 0 : juce::roundToInt ((float) getWidth() - places.front().x + 9.0f); }
+    /** Larghezza che servirebbe per mostrare tutte le voci. */
+    int wantedWidth() const
+    {
+        float w = 18.0f;
+        for (auto& p : pills) w += widthOf (p) + gap;
+        return juce::roundToInt (w - gap);
+    }
+
 private:
+    static constexpr float dotW = 14.0f, gap = 14.0f, barW = 54.0f, rightPad = 9.0f, textH = 13.0f;
+    static float widthOf (const Pill& p)
+    {
+        // la CPU cambia di continuo: spazio fisso per il numero, le altre voci non ballano
+        const float tw = Ui::readout (nullptr, p.text, {}, textH) + 2.0f;
+        return p.level >= 0.0f ? barW + 8.0f + juce::jmax (tw, Ui::readout (nullptr, "CPU 88.8%", {}, textH) + 2.0f) : dotW + tw;
+    }
+    struct Place { size_t index; float x, right; };
+    void layout()
+    {
+        places.clear();
+        // da destra; se non ci stanno tutte resta fuori l'ultima (L/R), mai la CPU
+        size_t n = pills.size();
+        auto total = [this] (size_t count) { float w = rightPad * 2.0f; for (size_t i = 0; i < count; ++i) w += widthOf (pills[i]) + (i > 0 ? gap : 0.0f); return w; };
+        while (n > 1 && total (n) > (float) getWidth()) --n;
+        float x = (float) getWidth() - rightPad;
+        for (size_t i = n; i-- > 0;)
+        {
+            const float w = widthOf (pills[i]);
+            places.insert (places.begin(), { i, x - w, x });
+            if (pills[i].level >= 0.0f) barArea = { x - w, (float) getHeight() * 0.5f - 3.0f, barW, 6.0f };
+            x -= w + gap;
+        }
+    }
     std::vector<Pill> pills;
+    std::vector<Place> places;
+    juce::Rectangle<float> barArea;
+    float level = 0.0f, shown = 0.0f;
 };
 
 //==============================================================================
@@ -523,8 +636,16 @@ public:
         power.setClickingTogglesState (false);
         addMouseListener (this, true);
     }
-    void mouseEnter (const juce::MouseEvent&) override { remove.setVisible (true); }
-    void mouseExit (const juce::MouseEvent&) override { remove.setVisible (isMouseOver (true)); }
+    void mouseEnter (const juce::MouseEvent&) override { showRemove (true); }
+    void mouseExit (const juce::MouseEvent&) override { showRemove (isMouseOver (true)); }
+    /** La X prende il posto della latenza: il testo del nome si ferma prima, niente scritte sovrapposte. */
+    void showRemove (bool b)
+    {
+        if (remove.isVisible() == b) return;
+        remove.setVisible (b);
+        name.getProperties().set ("bq.closeShown", b);
+        name.repaint();
+    }
     void resized() override
     {
         auto r = getLocalBounds();
@@ -557,23 +678,13 @@ public:
     void paintOverChildren (juce::Graphics& g) override
     {
         if (! canScroll()) return;
-        // barra di scorrimento sottile e sfumature ai bordi: si capisce che c'e' altro sopra o sotto
+        // barra di scorrimento sottile: si capisce che c'e' altro sopra o sotto
         const float h = (float) getHeight(), frac = h / (float) contentH;
         const float th = juce::jmax (16.0f, h * frac), ty = (h - th) * (float) scroll / (float) juce::jmax (1, contentH - getHeight());
-        g.setColour (juce::Colours::white.withAlpha (0.06f));
+        g.setColour (Ui::hairline (0.07f));
         g.fillRoundedRectangle (juce::Rectangle<float> ((float) getWidth() - 3.0f, 0.0f, 3.0f, h), 1.5f);
-        g.setGradientFill (juce::ColourGradient (Palette::fireOrange, 0.0f, ty, Palette::violet, 0.0f, ty + th, false));
+        g.setColour (Palette::fireOrange.withAlpha (0.85f));
         g.fillRoundedRectangle (juce::Rectangle<float> ((float) getWidth() - 3.0f, ty, 3.0f, th), 1.5f);
-        if (scroll > 0)
-        {
-            g.setGradientFill (juce::ColourGradient (Palette::fireOrange.withAlpha (0.35f), 0.0f, 0.0f, Palette::fireOrange.withAlpha (0.0f), 0.0f, 8.0f, false));
-            g.fillRect (0.0f, 0.0f, (float) getWidth() - 4.0f, 8.0f);
-        }
-        if (scroll < contentH - getHeight())
-        {
-            g.setGradientFill (juce::ColourGradient (Palette::violet.withAlpha (0.0f), 0.0f, h - 8.0f, Palette::violet.withAlpha (0.4f), 0.0f, h, false));
-            g.fillRect (0.0f, h - 8.0f, (float) getWidth() - 4.0f, 8.0f);
-        }
     }
 };
 
@@ -605,20 +716,30 @@ public:
     int dropTargetAt (juce::Point<int> p, juce::Rectangle<int>& line, juce::Rectangle<int>& header) const;
     /** Larghezza di una colonna (traccia o master); "colonne strette" la riduce. */
     static inline bool narrowStrips = false;
-    static int stripWidth() { return narrowStrips ? 112 : 156; }
-    void updateMeter()
+    static int stripWidth() { return narrowStrips ? 116 : 160; }
+    static constexpr int inset = 3;   // margine del pannello dentro il componente (ci sta l'alone della selezione)
+    void updateMeter (float ticks)
     {
         const float l = track.peakL.exchange (0.0f);
         const float r = track.peakR.exchange (0.0f);
         const int ns = track.energySamples.exchange (0);
         const float eL = track.energyL.exchange (0.0f), eR = track.energyR.exchange (0.0f);
-        dbMeter.setLevels (l, r, ns > 0 ? eL / (float) ns : -1.0f, ns > 0 ? eR / (float) ns : -1.0f);
+        dbMeter.setLevels (l, r, ns > 0 ? eL / (float) ns : -1.0f, ns > 0 ? eR / (float) ns : -1.0f, ticks);
         if (track.asleep.load() != shownAsleep) { shownAsleep = ! shownAsleep; repaint(); }
+        // la luce di fader e pan segue il livello vero, a scatti piccoli e al massimo 15 volte al secondo
+        if ((lightTicks += ticks) < 3.5f) return;
+        lightTicks = 0.0f;
+        const int step = juce::roundToInt (juce::jlimit (0.0f, 1.0f, (dbMeter.levelDb() + 48.0f) / 42.0f) * 8.0f);
+        if (step == lightStep) return;
+        lightStep = step;
+        for (auto* s : { &fader, &panKnob }) { s->getProperties().set (Ui::audioLight, step / 8.0); s->repaint(); }
     }
 
     Track& track;
 
 private:
+    friend struct DialogsTest;
+    friend struct StripTest;
     void showTrackMenu();
     void refreshPresets();
     void updateTitles();   // titoli di accessibilita' dei controlli (contengono il nome della traccia)
@@ -636,13 +757,23 @@ private:
     juce::OwnedArray<FxSlotButton> chips;   // effetti come chip quando l'elenco e' chiuso
     FxSlotButton moreChip;                  // "+N" quando non ci stanno tutti
     juce::TextButton fxToggle, addFxButton { "+ FX" };
+    juce::TextButton addSlotButton { "Aggiungi effetto" };   // posto libero sotto l'ultimo effetto, quando c'e' spazio
     juce::Rectangle<int> inCaption, outCaption, panCaption;
-    bool silenced = false, shownAsleep = false;
+    bool inMissing = false, outMissing = false;   // dispositivo scelto non collegato: icona e nome in ambra
+    juce::Rectangle<int> headIcon;          // icona accanto al nome (diventa "muta" o "in pausa")
+    float lightTicks = 0.0f;
+    int lightStep = -1;      // livello mostrato dalla luce di fader e pan
+    int fxRowH = 22, fxGap = 3;
+    bool silenced = false, shownAsleep = false, hovered = false;
+    void updateHover();
+    void paintVeil (juce::Graphics&, float amount);
     /** Clic in qualsiasi punto della riga (anche sui controlli): la traccia diventa quella selezionata. */
     struct SelectOnClick : juce::MouseListener
     {
         explicit SelectOnClick (TrackRow& r) : row (r) {}
         void mouseDown (const juce::MouseEvent&) override;
+        void mouseEnter (const juce::MouseEvent&) override { row.updateHover(); }
+        void mouseExit (const juce::MouseEvent&) override  { row.updateHover(); }
         TrackRow& row;
     } selector { *this };
 };
@@ -697,25 +828,26 @@ public:
     {
         if (! header.isEmpty())
         {
-            g.setColour (Palette::text.withAlpha (0.12f));
-            g.fillRect (header);
-            g.setColour (Palette::text);
-            g.drawRect (header, 2);
+            const auto hr = header.toFloat();
+            g.setColour (Palette::fireOrange.withAlpha (0.18f));
+            g.fillRoundedRectangle (hr, Ui::controlRadius);
+            g.setColour (Palette::fireOrange);
+            g.drawRoundedRectangle (hr.reduced (0.75f), Ui::controlRadius, 1.5f);
         }
         if (! line.isEmpty())
         {
-            g.setColour (Palette::text);
-            g.fillRect (line);
-            // tacche alle estremita': la linea si vede anche sopra un effetto chiaro
-            g.fillRect (line.withWidth (2).expanded (0, 2));
-            g.fillRect (line.withLeft (line.getRight() - 2).expanded (0, 2));
+            g.setColour (Palette::fireYellow);
+            g.fillRoundedRectangle (line.toFloat(), 1.0f);
+            // punti alle estremita': la linea si vede anche sopra un effetto chiaro
+            for (int x : { line.getX() + 2, line.getRight() - 2 })
+                g.fillEllipse (juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ (float) x, line.toFloat().getCentreY() }));
         }
         const auto gb = ghostBounds().toFloat();
         const float a = hasTarget ? 0.85f : 0.5f;
-        g.setColour (Palette::panelLight.withAlpha (a));
-        g.fillRect (gb);
-        g.setColour (Palette::text.withAlpha (a * 0.7f));
-        g.drawRect (gb, 1.0f);
+        g.setColour (Ui::controlFill().brighter (0.1f).withAlpha (a));
+        g.fillRoundedRectangle (gb, Ui::controlRadius);
+        g.setColour (Palette::fireOrange.withAlpha (a));
+        g.drawRoundedRectangle (gb.reduced (0.5f), Ui::controlRadius, 1.0f);
         g.setColour (Palette::text.withAlpha (a));
         g.setFont (font());
         g.drawText (label, gb.reduced (8.0f, 0.0f), juce::Justification::centredLeft, true);
@@ -744,47 +876,140 @@ private:
 };
 
 //==============================================================================
+/** Posizione e misura delle finestre degli effetti, nelle impostazioni del programma (mai nella sessione):
+    una voce per effetto e traccia, le piu' recenti in fondo. */
+struct WindowMemory
+{
+    static constexpr int maxEntries = 300;
+    static constexpr const char* setting = "pluginWindows";
+    struct Entry { juce::Rectangle<int> bounds; bool samePlace = false; };
+
+    /** La voce di questa chiave; se non c'e', l'ultima misura usata per lo stesso effetto (samePlace = false). */
+    static std::optional<Entry> find (juce::PropertiesFile& props, const juce::String& key, const juce::String& effect)
+    {
+        const auto xml = props.getXmlValue (setting);
+        std::optional<Entry> found;
+        if (xml != nullptr)
+            for (auto* e : xml->getChildWithTagNameIterator ("W"))
+            {
+                const bool same = e->getStringAttribute ("key") == key;
+                if (! same && e->getStringAttribute ("fx") != effect) continue;
+                const juce::Rectangle<int> r (e->getIntAttribute ("x"), e->getIntAttribute ("y"), e->getIntAttribute ("w"), e->getIntAttribute ("h"));
+                if (r.getWidth() < 40 || r.getHeight() < 40) continue;
+                found = Entry { r, same };
+                if (same) break;
+            }
+        return found;
+    }
+    static void store (juce::PropertiesFile& props, const juce::String& key, const juce::String& effect, juce::Rectangle<int> r)
+    {
+        auto xml = props.getXmlValue (setting);
+        if (xml == nullptr) xml = std::make_unique<juce::XmlElement> ("PLUGINWINDOWS");
+        if (auto* old = xml->getChildByAttribute ("key", key)) xml->removeChildElement (old, true);
+        while (xml->getNumChildElements() >= maxEntries) xml->removeChildElement (xml->getChildElement (0), true);
+        auto* e = xml->createNewChildElement ("W");
+        e->setAttribute ("key", key); e->setAttribute ("fx", effect);
+        e->setAttribute ("x", r.getX()); e->setAttribute ("y", r.getY());
+        e->setAttribute ("w", r.getWidth()); e->setAttribute ("h", r.getHeight());
+        props.setValue (setting, xml.get());
+    }
+    /** Lascia la finestra dov'e' se la barra del titolo si puo' ancora prendere; altrimenti la riporta tutta sullo schermo piu' vicino. */
+    static juce::Rectangle<int> onScreen (juce::Rectangle<int> r, int titleH, const juce::Array<juce::Rectangle<int>>& screens)
+    {
+        if (screens.isEmpty()) return r;
+        const auto bar = r.withY (r.getY() - titleH).withHeight (titleH);
+        for (auto& s : screens)
+        {
+            const auto seen = s.getIntersection (bar);
+            if (seen.getHeight() >= titleH - 2 && seen.getWidth() >= juce::jmin (160, r.getWidth())) return r;
+        }
+        const auto* best = &screens.getReference (0);
+        double bestDist = 1.0e12;
+        for (auto& s : screens)
+            if (const double d = s.getConstrainedPoint (r.getCentre()).toDouble().getDistanceFrom (r.getCentre().toDouble()); d < bestDist) { bestDist = d; best = &s; }
+        return r.withPosition (juce::jlimit (best->getX(), juce::jmax (best->getX(), best->getRight() - r.getWidth()), r.getX()),
+                               juce::jlimit (best->getY() + titleH, juce::jmax (best->getY() + titleH, best->getBottom() - r.getHeight()), r.getY()));
+    }
+    static juce::Array<juce::Rectangle<int>> screens()
+    {
+        juce::Array<juce::Rectangle<int>> a;
+        for (auto& d : juce::Desktop::getInstance().getDisplays().displays) a.add (d.userBounds.toNearestInt());
+        return a;
+    }
+};
+
 class PluginWindow : public juce::DocumentWindow
 {
 public:
-    PluginWindow (PluginSlot& s, const juce::String& title, std::function<void (PluginWindow*)> onCloseIn)
-        : DocumentWindow (title, Palette::panel, DocumentWindow::closeButton | DocumentWindow::minimiseButton),
-          slot (s), onClose (std::move (onCloseIn))
+    /** Dove aprire la finestra. Senza impostazioni (prove) si apre al centro e non ricorda niente. */
+    struct Placement
     {
+        juce::PropertiesFile* props = nullptr;
+        juce::String key, effect;
+        juce::Component* near = nullptr;   // finestra del programma: la prima volta si apre qui sopra
+        int alreadyOpen = 0;               // finestre gia' aperte: ognuna un po' piu' in basso a destra
+    };
+
+    PluginWindow (PluginSlot& s, const juce::String& title, std::function<void (PluginWindow*)> onCloseIn, Placement where = {})
+        : DocumentWindow (title, Dlg::bg, DocumentWindow::closeButton | DocumentWindow::minimiseButton),
+          slot (s), onClose (std::move (onCloseIn)), place (std::move (where))
+    {
+        getProperties().set ("bq.secondary", true);
         setUsingNativeTitleBar (true);
 
         juce::AudioProcessorEditor* ed = nullptr;
         if (s.instance->hasEditor())
             ed = s.instance->createEditorAndMakeActive();
         if (ed == nullptr)
-            ed = new juce::GenericAudioProcessorEditor (*s.instance);
+            ed = makeGenericEditor (*s.instance);
 
         if (dynamic_cast<AuditionFx::EffectBase*> (s.instance.get()) != nullptr)
         {
             // effetti integrati: finestra ridimensionabile, tutto scala in proporzione
             const int w = ed->getWidth(), h = ed->getHeight();
+            designW = w; designH = h;
+            fxEditor = dynamic_cast<AuditionFx::EditorBase*> (ed);
+            if (fxEditor != nullptr) fxEditor->setCompareState (compareFor (s.uid));
             setContentOwned (new ScaledContent (ed, w, h, ScaledContent::Mode::fit), true);
             setResizable (true, true);
-            getConstrainer()->setFixedAspectRatio ((double) w / (double) h);
-            setResizeLimits (w / 2, h / 2, w * 3, h * 3);
+            aspect.setFixedAspectRatio ((double) w / (double) h);
+            aspect.setSizeLimits (w / 2, h / 2, w * 3, h * 3);
+            setConstrainer (&aspect);
         }
         else
         {
             setContentOwned (ed, true);
             setResizable (ed->isResizable(), false);
         }
-        setTopLeftPosition (juce::Random::getSystemRandom().nextInt (200) + 120,
-                            juce::Random::getSystemRandom().nextInt (150) + 120);
+        openAtPlace (ed);
         setVisible (true);
-        DarkTitleBar::apply (*this);
+        DarkTitleBar::applySecondary (*this);
+        saver.action = [this] { savePlace(); };
+        remembering = place.props != nullptr;
     }
+
+    /** Pulsante di accensione nella testata degli effetti integrati: stesso bypass e stesso annulla della finestra principale. */
+    void linkPower (std::function<void()> toggle, std::function<bool()> allowed)
+    {
+        if (fxEditor != nullptr)
+            fxEditor->setPowerLink ({ [this] { return ! slot.bypassed.load() && ! slot.crashed.load(); }, std::move (allowed), std::move (toggle) });
+    }
+    /** La traccia ha cambiato nome o l'effetto ha cambiato traccia: da qui in poi si ricorda con la chiave nuova. */
+    void setPlaceKey (const juce::String& key) { if (key != place.key) { place.key = key; if (remembering) savePlace(); } }
+
+    void moved() override   { DocumentWindow::moved();   if (remembering) saver.startTimer (600); }
+    void resized() override { DocumentWindow::resized(); if (remembering) saver.startTimer (600); }
 
     ~PluginWindow() override
     {
+        if (saver.isTimerRunning()) savePlace();
+        saver.stopTimer();
+        remembering = false;
         // come fanno gli host: si avvisa il plugin prima di distruggere il suo editor, cosi' alla prossima apertura ne crea uno nuovo
         if (slot.instance != nullptr)
             if (auto* ed = slot.instance->getActiveEditor()) slot.instance->editorBeingDeleted (ed);
         clearContentComponent();
+        setConstrainer (nullptr);
     }
 
     void closeButtonPressed() override { onClose (this); }
@@ -792,7 +1017,69 @@ public:
     PluginSlot& slot;
 
 private:
+    struct Saver : public juce::Timer
+    {
+        std::function<void()> action;
+        void timerCallback() override { stopTimer(); if (action) action(); }
+    };
+    /** Le impostazioni A/B di ogni effetto restano finche' il programma e' aperto (l'uid non viene mai riusato). */
+    static std::shared_ptr<AuditionFx::CompareState> compareFor (int uid)
+    {
+        static std::map<int, std::shared_ptr<AuditionFx::CompareState>> all;
+        auto& c = all[uid];
+        if (c == nullptr) c = std::make_shared<AuditionFx::CompareState>();
+        return c;
+    }
+    void savePlace()
+    {
+        if (place.props == nullptr || isMinimised() || getWidth() < 40) return;
+        WindowMemory::store (*place.props, place.key, place.effect, getBounds());
+    }
+    void openAtPlace (juce::AudioProcessorEditor* ed)
+    {
+        const auto screens = WindowMemory::screens();
+        int titleH = 32;
+        if (auto* peer = getPeer()) if (const auto f = peer->getFrameSizeIfPresent()) titleH = juce::jmax (24, f->getTop());
+        const auto known = place.props != nullptr ? WindowMemory::find (*place.props, place.key, place.effect) : std::nullopt;
+
+        // schermo dove si apre: quello ricordato, altrimenti quello della finestra principale
+        auto* top = place.near != nullptr ? place.near->getTopLevelComponent() : nullptr;
+        const auto home = top != nullptr && top->isShowing() ? top->getScreenBounds() : screens.isEmpty() ? juce::Rectangle<int> (0, 0, 1280, 720) : screens[0];
+        const auto target = known && known->samePlace ? known->bounds : home;
+        juce::Rectangle<int> area = screens.isEmpty() ? home : screens[0];
+        int bestSeen = -1;
+        for (auto& s : screens)
+            if (const auto i = s.getIntersection (target); i.getWidth() * i.getHeight() > bestSeen) { bestSeen = i.getWidth() * i.getHeight(); area = s; }
+
+        if (designW > 0)
+        {
+            // misura ricordata, sempre nelle proporzioni dell'effetto; mai piu' grande dello schermo
+            double k = known ? (double) known->bounds.getWidth() / designW : 1.0;
+            k = juce::jlimit (0.5, 3.0, juce::jmin (k, (double) area.getWidth() / designW, (double) (area.getHeight() - titleH) / designH));
+            setSize (juce::roundToInt (designW * k), juce::roundToInt (designH * k));
+        }
+        else if (known && ed->isResizable())
+            ed->setBoundsConstrained (ed->getBounds().withSize (known->bounds.getWidth(), known->bounds.getHeight()));   // la finestra segue l'editor
+
+        auto r = getBounds();
+        if (known && known->samePlace) r.setPosition (known->bounds.getPosition());
+        else
+        {
+            const int step = 30 * (place.alreadyOpen % 8);
+            r = r.withCentre (home.getCentre()).translated (step, step);
+            r.setPosition (juce::jlimit (area.getX(), juce::jmax (area.getX(), area.getRight() - r.getWidth()), r.getX()),
+                           juce::jlimit (area.getY() + titleH, juce::jmax (area.getY() + titleH, area.getBottom() - r.getHeight()), r.getY()));
+        }
+        setTopLeftPosition (WindowMemory::onScreen (r, titleH, screens).getPosition());
+    }
+
+    ContentAspectConstrainer aspect { *this };
     std::function<void (PluginWindow*)> onClose;
+    Placement place;
+    Saver saver;
+    AuditionFx::EditorBase* fxEditor = nullptr;   // solo effetti integrati
+    int designW = 0, designH = 0;
+    bool remembering = false;
 };
 
 //==============================================================================
@@ -801,12 +1088,10 @@ class PluginManagerPanel : public juce::Component, private juce::Timer
 public:
     PluginManagerPanel (juce::AudioPluginFormatManager& fmIn, juce::KnownPluginList& list,
                         const juce::File& deadMansPedal, juce::PropertiesFile* propsIn)
-        : fm (fmIn), props (propsIn), listComponent (fmIn, list, deadMansPedal, propsIn, true)
+        : fm (fmIn), props (propsIn), listComponent (fmIn, list, deadMansPedal, propsIn)
     {
         using namespace juce;
-        title.setText ("Cartelle da cui leggere i plugin", dontSendNotification);
-        title.setFont (FontOptions (16.0f, Font::bold));
-        title.setColour (Label::textColourId, Palette::fireYellow);
+        Dlg::heading (title, "Cartelle da cui leggere i plugin", 17.0f);
         addAndMakeVisible (title);
 
         for (auto* f : fm.getFormats())
@@ -815,14 +1100,12 @@ public:
             auto* e = entries.add (new Entry());
             e->format = f;
             e->label.setText (f->getName() == "VST3" ? "VST3" : "VST2 (.dll)", dontSendNotification);
-            e->label.setFont (FontOptions (14.0f, Font::bold));
-            e->label.setColour (Label::textColourId, Palette::text);
-            e->paths = std::make_unique<FileSearchPathListComponent>();
+            Dlg::heading (e->label, e->label.getText());
+            e->paths = std::make_unique<FolderList>();
             e->paths->setPath (props != nullptr ? PluginListComponent::getLastSearchPath (*props, *f) : f->getDefaultLocationsToSearch());
             e->paths->setTooltip ("Aggiungi (+), togli (-) o riordina le cartelle. Le sottocartelle vengono lette automaticamente.");
             e->lastSaved = e->paths->getPath().toString();
             e->scan.setButtonText ("Scansiona " + e->label.getText());
-            e->scan.setColour (TextButton::textColourOffId, Palette::accent);
             e->scan.onClick = [this, e]
             {
                 save();
@@ -838,14 +1121,13 @@ public:
             addAndMakeVisible (e->scan);
             addAndMakeVisible (e->reset);
         }
-        scanAll.setColour (TextButton::buttonColourId, Palette::fireRed.darker (0.3f));
+        Ui::style (scanAll, "primary");
         scanAll.onClick = [this] { save(); queue.clear(); for (auto* e : entries) queue.add (e); };   // uno alla volta
         addAndMakeVisible (scanAll);
 
         info.setText ("Le cartelle vengono salvate da sole. Se un plugin manda in crash la scansione, "
                       "al riavvio viene messo nella lista nera automaticamente.", dontSendNotification);
-        info.setColour (Label::textColourId, Palette::textDim);
-        info.setFont (FontOptions (13.0f));
+        Dlg::note (info, info.getText());
         addAndMakeVisible (info);
         addAndMakeVisible (listComponent);
         startTimerHz (4);
@@ -854,31 +1136,39 @@ public:
 
     ~PluginManagerPanel() override { save(); }
 
+    void paint (juce::Graphics& g) override
+    {
+        for (auto* e : entries) Dlg::drawCard (g, e->card);
+        Dlg::drawCard (g, tableCard);
+    }
+
     void resized() override
     {
-        auto r = getLocalBounds().reduced (10);
-        auto head = r.removeFromTop (26);
-        scanAll.setBounds (head.removeFromRight (170));
+        auto r = getLocalBounds().reduced (Dlg::margin);
+        auto head = r.removeFromTop (34);
+        scanAll.setBounds (head.removeFromRight (150));
         title.setBounds (head);
-        r.removeFromTop (4);
-        auto folders = r.removeFromTop (190);
-        const int w = entries.isEmpty() ? folders.getWidth() : (folders.getWidth() - 10 * (entries.size() - 1)) / entries.size();
+        r.removeFromTop (Dlg::gap);
+        auto folders = r.removeFromTop (198);
+        const int n = entries.size(), w = n == 0 ? folders.getWidth() : (folders.getWidth() - Dlg::gap * (n - 1)) / n;
         for (auto* e : entries)
         {
-            auto c = folders.removeFromLeft (w);
-            folders.removeFromLeft (10);
-            auto top = c.removeFromTop (26);
+            e->card = e == entries.getLast() ? folders : folders.removeFromLeft (w);
+            folders.removeFromLeft (Dlg::gap);
+            auto c = e->card.reduced (Dlg::gap);
+            auto top = c.removeFromTop (Dlg::buttonH);
+            e->scan.setBounds (top.removeFromRight (148));
+            top.removeFromRight (8);
             e->reset.setBounds (top.removeFromRight (100));
-            top.removeFromRight (6);
-            e->scan.setBounds (top.removeFromRight (140));
-            e->label.setBounds (top);
-            c.removeFromTop (4);
+            e->label.setBounds (top.withTrimmedLeft (2));
+            c.removeFromTop (8);
             e->paths->setBounds (c);
         }
         r.removeFromTop (6);
-        info.setBounds (r.removeFromTop (22));
-        r.removeFromTop (4);
-        listComponent.setBounds (r);
+        info.setBounds (r.removeFromTop (24).withTrimmedLeft (2));
+        r.removeFromTop (6);
+        tableCard = r;
+        listComponent.setBounds (r.reduced (Dlg::gap).withTrimmedTop (-6));
     }
 
 private:
@@ -889,6 +1179,7 @@ private:
         std::unique_ptr<juce::FileSearchPathListComponent> paths;
         juce::TextButton scan, reset;
         juce::String lastSaved;
+        juce::Rectangle<int> card;
     };
 
     void timerCallback() override
@@ -928,7 +1219,8 @@ private:
 
     juce::AudioPluginFormatManager& fm;
     juce::PropertiesFile* props;
-    juce::PluginListComponent listComponent;
+    PluginTable listComponent;
+    juce::Rectangle<int> tableCard;
     juce::OwnedArray<Entry> entries;
     juce::Array<Entry*> queue;
     juce::TextButton scanAll { "Scansiona tutto" };
@@ -940,21 +1232,33 @@ class SimpleWindow : public juce::DocumentWindow
 {
 public:
     SimpleWindow (const juce::String& title, juce::Component* content, std::function<void()> onCloseIn)
-        : DocumentWindow (title, Palette::panel, DocumentWindow::closeButton), onClose (std::move (onCloseIn))
+        : DocumentWindow (title, Dlg::bg, DocumentWindow::closeButton), onClose (std::move (onCloseIn))
     {
+        getProperties().set ("bq.secondary", true);
+        setLookAndFeel (&look.get());
         setUsingNativeTitleBar (true);
         const int w = content->getWidth() > 0 ? content->getWidth() : 600, h = content->getHeight() > 0 ? content->getHeight() : 400;
         setContentOwned (new ScaledContent (content, w, h, ScaledContent::Mode::fill), true);
         setResizable (true, false);
         setResizeLimits (w / 3, h / 3, 10000, 10000);
         centreWithSize (w, h);
+        setWantsKeyboardFocus (true);
         setVisible (true);
-        DarkTitleBar::apply (*this);
+        DarkTitleBar::applySecondary (*this);
     }
+    ~SimpleWindow() override { clearContentComponent(); setLookAndFeel (nullptr); }
 
     void closeButtonPressed() override { if (onClose) onClose(); }
+    /** Esc chiude, come la X. Rimandato: chiudere distrugge la finestra che sta ancora gestendo il tasto. */
+    bool keyPressed (const juce::KeyPress& k) override
+    {
+        if (k != juce::KeyPress::escapeKey) return DocumentWindow::keyPressed (k);
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<SimpleWindow> (this)] { if (safe != nullptr) safe->closeButtonPressed(); });
+        return true;
+    }
 
 private:
+    juce::SharedResourcePointer<DialogLookAndFeel> look;
     std::function<void()> onClose;
 };
 
@@ -1065,149 +1369,125 @@ private:
 
 
 //==============================================================================
-/** Analizzatore al centro: spettro (barre luminose + curva media), curva morbida o forma d'onda della traccia scelta. */
+/** Analizzatore al centro: spettro (istantaneo + media), curva morbida o forma d'onda della traccia scelta.
+    Passandoci sopra: frequenza, nota e livello. "Picchi": linea dei massimi che scende piano. */
 class SpectrumView : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    static constexpr int fftOrder = 12, fftSize = 1 << fftOrder, numPoints = 220;
+    static constexpr int fftOrder = 12, fftSize = 1 << fftOrder, numPoints = 220, waveSize = 1024;
     std::function<void (juce::Rectangle<int> screenArea)> onSourceMenu;
+    std::function<void (bool)> onPeaksChanged;
     juce::String sourceName { "Master" };
-    int mode = 1;   // 0 = onda, 1 = spettro, 2 = curva
+    bool hasSource = true;      // false: non c'e' nessuna traccia da mostrare
+    int mode = 1;               // 0 = onda, 1 = spettro, 2 = curva
+    bool showPeaks = true;
 
     SpectrumView()
     {
-        spec.assign (numPoints, -100.0f);
-        slow.assign (numPoints, -100.0f);
+        spec.assign (numPoints, -110.0f);
+        slow.assign (numPoints, -110.0f);
+        hold.assign (numPoints, -110.0f);
+        holdMs.assign (numPoints, 0.0f);
         setTooltip ("Analizzatore: di base la traccia 1, si cambia dal menu in alto a sinistra");
     }
 
-    void pushFrame (const float* samples, double sr)
+    void pushFrame (const float* samples, double sr);
+    /** Cambio di vista con dissolvenza breve tra i due disegni. */
+    void setMode (int m);
+    void setPeaks (bool on)
     {
-        sampleRate = sr > 0.0 ? sr : 48000.0;
-        std::fill (fftData.begin(), fftData.end(), 0.0f);
-        std::copy (samples, samples + fftSize, fftData.begin());
-        // onda: ultimi 2048 campioni, agganciati a uno zero in salita (l'onda resta ferma)
-        int start = fftSize - 2048 - 1;
-        for (int i = fftSize - 1200; i > fftSize - 2048; --i)
-            if (samples[i - 1] < 0.0f && samples[i] >= 0.0f) { start = i - 1024; break; }
-        start = juce::jlimit (0, fftSize - 1024, start);
-        for (int i = 0; i < 1024; ++i) wave[(size_t) i] = samples[start + i];
-
-        window.multiplyWithWindowingTable (fftData.data(), (size_t) fftSize);
-        fft.performFrequencyOnlyForwardTransform (fftData.data(), true);
-        // potenza per bin (con inclinazione +3 dB/ottava: voce e musica appaiono "piatte" come negli analizzatori da studio)
-        const float norm = 4.0f / (float) fftSize;
-        const int half = fftSize / 2;
-        if (tiltRate != sampleRate)   // tabella dell'inclinazione: ricalcolata solo se cambia la frequenza di campionamento
-        {
-            tiltRate = sampleRate;
-            for (int k = 1; k < half; ++k)
-                tilt[(size_t) k] = std::pow (10.0f, 0.3f * std::log2 ((float) k * (float) sampleRate / (float) fftSize / 1000.0f));   // +3 dB per ottava
-        }
-        for (int k = 1; k < half; ++k)
-        {
-            const float m = fftData[(size_t) k] * norm;
-            power[(size_t) k] = m * m * tilt[(size_t) k];
-        }
-        power[0] = power[1];
-        // media su una banda in frazioni d'ottava; sotto i due bin si interpola tra i bin vicini (niente gradini nei bassi)
-        auto bandDb = [&] (float hz, float octaves)
-        {
-            const float binHz = (float) sampleRate / (float) fftSize;
-            const float lo = hz * std::pow (2.0f, -octaves * 0.5f) / binHz, hi = hz * std::pow (2.0f, octaves * 0.5f) / binHz;
-            float p = 0.0f;
-            if (hi - lo < 2.0f)
-            {
-                const float x = juce::jlimit (1.0f, (float) half - 2.0f, hz / binHz);
-                const int k = (int) x; const float t = x - (float) k;
-                p = power[(size_t) k] * (1.0f - t) + power[(size_t) k + 1] * t;
-            }
-            else
-            {
-                const int k0 = juce::jlimit (1, half - 1, (int) std::ceil (lo)), k1 = juce::jlimit (k0, half - 1, (int) std::floor (hi));
-                for (int k = k0; k <= k1; ++k) p += power[(size_t) k];
-                p /= (float) (k1 - k0 + 1);
-            }
-            return juce::jmax (-110.0f, 10.0f * std::log10 (p + 1.0e-14f));
-        };
-        // coefficienti tarati a 60 fotogrammi/s, corretti col tempo reale trascorso (stessa velocita' anche se un fotogramma salta)
-        const double nowMs = juce::Time::getMillisecondCounterHiRes();
-        const float frames = lastFrameMs > 0.0 ? (float) juce::jlimit (0.25, 6.0, (nowMs - lastFrameMs) * 0.06) : 1.0f;
-        lastFrameMs = nowMs;
-        const float kUp = 1.0f - std::pow (1.0f - 0.33f, frames), kDown = 1.0f - std::pow (1.0f - 0.083f, frames);
-        const float kSlow = 1.0f - std::pow (1.0f - 0.036f, frames);
-        for (int i = 0; i < numPoints; ++i)
-        {
-            const float hz = freqAt ((float) i);
-            const float fastT = bandDb (hz, 1.0f / 6.0f), slowT = bandDb (hz, 1.0f);
-            auto& s = spec[(size_t) i];
-            s += (fastT - s) * (fastT > s ? kUp : kDown);         // sale svelto, scende morbido
-            auto& w = slow[(size_t) i];
-            w += (slowT - w) * (w < -105.0f ? 1.0f : kSlow);       // media lenta (curva arancio)
-        }
+        showPeaks = on;
+        std::fill (hold.begin(), hold.end(), -110.0f);
         repaint();
     }
 
     void paint (juce::Graphics& g) override;
+    void resized() override { cross = { -1.0f, -1.0f }; }
     void mouseUp (const juce::MouseEvent& e) override
     {
         for (int k = 0; k < 3; ++k)
-            if (modeRect (k).contains (e.position)) { mode = k; repaint(); return; }
+            if (modeRect (k).contains (e.position)) { setMode (k); return; }
+        if (peaksRect().contains (e.position)) { setPeaks (! showPeaks); if (onPeaksChanged) onPeaksChanged (showPeaks); return; }
         if (sourceRect.contains (e.position) && onSourceMenu)
             onSourceMenu (localAreaToGlobal (sourceRect.toNearestInt()));
     }
-    void mouseMove (const juce::MouseEvent& e) override
+    void mouseMove (const juce::MouseEvent& e) override { pointAt (e.position); }
+    void mouseDrag (const juce::MouseEvent& e) override { pointAt (e.position); }
+    void mouseExit (const juce::MouseEvent&) override   { pointAt ({ -1.0f, -1.0f }); }
+    /** Posizione del mouse (anche dagli autotest): comandi in alto o mirino sul grafico. */
+    void pointAt (juce::Point<float> p)
     {
-        const bool over = sourceRect.contains (e.position) || modeRect (0).contains (e.position) || modeRect (1).contains (e.position) || modeRect (2).contains (e.position);
-        setMouseCursor (over ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
-        hover = e.position;
-        repaint (getLocalBounds().removeFromTop (48));
+        hover = p;
+        const int h = hoverIndex();
+        setMouseCursor (h >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+        if (h != hoverShown) { hoverShown = h; repaint (getLocalBounds().removeFromTop (48)); }
+        const auto c = plotArea (mode).contains (p) ? p : juce::Point<float> (-1.0f, -1.0f);
+        if (c != cross) { cross = c; repaint(); }
     }
-    void mouseExit (const juce::MouseEvent&) override { hover = { -1.0f, -1.0f }; repaint (getLocalBounds().removeFromTop (48)); }
+    juce::String getTooltip() override
+    {
+        if (cross.x >= 0.0f) return {};   // sul grafico parla il mirino
+        if (hoverIndex() == 4) return "Picchi: linea dei livelli massimi, scende piano";
+        return juce::SettableTooltipClient::getTooltip();
+    }
 
 private:
     juce::dsp::FFT fft { fftOrder };
     juce::dsp::WindowingFunction<float> window { (size_t) fftSize, juce::dsp::WindowingFunction<float>::hann };
     std::array<float, fftSize * 2> fftData {};
-    std::array<float, 1024> wave {};
-    std::vector<float> spec, slow;
+    std::array<float, waveSize> wave {};
+    std::vector<float> spec, slow, hold, holdMs;
     std::array<float, fftSize / 2> power {};
     std::array<float, fftSize / 2> tilt {};   // +3 dB/ottava per bin (dipende solo dalla frequenza di campionamento)
     double tiltRate = 0.0, lastFrameMs = 0.0;
     double sampleRate = 48000.0;
+    float waveGain = 1.0f;                    // ingrandimento dell'onda (segue il volume con calma)
+    bool resting = false;                     // silenzio e curve gia' a fondo scala: niente calcoli ne' ridisegni
+    std::array<float, numPoints> shownDb {};  // curva istantanea come disegnata (il punto del mirino ci sta sopra)
     juce::Rectangle<float> sourceRect;
-    juce::Point<float> hover { -1.0f, -1.0f };
+    juce::Point<float> hover { -1.0f, -1.0f }, cross { -1.0f, -1.0f };
+    juce::Path line, area;                    // riusati a ogni fotogramma
 
     static float freqAt (float i) { return 20.0f * std::pow (1000.0f, i / (float) (numPoints - 1)); }   // 20 Hz .. 20 kHz
     juce::Rectangle<float> modeRect (int k) const
     {
-        return { (float) getWidth() - 18.0f - (float) (3 - k) * 50.0f, 16.0f, 44.0f, 30.0f };
+        return { (float) getWidth() - 12.0f - (float) (3 - k) * 40.0f, 12.0f, 40.0f, 28.0f };   // un solo controllo a tre posizioni
     }
+    juce::Rectangle<float> peaksRect() const   // interruttore dei picchi: non serve nell'onda e non c'e' se manca il posto
+    {
+        return mode == 0 || getWidth() < 350 ? juce::Rectangle<float>() : juce::Rectangle<float> (modeRect (0).getX() - 8.0f - 62.0f, 12.0f, 62.0f, 28.0f);
+    }
+    /** Cio' che sta sotto il mouse nell'intestazione: 0..2 modalita', 3 sorgente, 4 picchi, -1 niente. */
+    int hoverIndex() const
+    {
+        for (int k = 0; k < 3; ++k) if (modeRect (k).contains (hover)) return k;
+        if (peaksRect().contains (hover)) return 4;
+        return sourceRect.contains (hover) ? 3 : -1;
+    }
+    juce::Rectangle<float> plotArea (int m) const
+    {
+        return getLocalBounds().toFloat().withTrimmedTop (54.0f).withTrimmedBottom (28.0f).withTrimmedLeft (m == 0 ? 18.0f : 42.0f).withTrimmedRight (18.0f);
+    }
+    // pannello, intestazione, griglia e scale: disegnati una volta in un'immagine, si rifanno solo se cambia qualcosa
+    void renderStatic (float px);
+    void drawMode (juce::Graphics& g, int m, float alpha);
+    void drawCross (juce::Graphics& g);
+    void drawSilence (juce::Graphics& g);
+    juce::Image staticLayer, previousLayer;   // previousLayer: solo durante la dissolvenza tra due viste
+    float staticScale = 0.0f;
+    int staticMode = -1, staticHover = -2, hoverShown = -1, previousMode = 1;
+    bool staticPeaks = false;
+    double modeChangedMs = 0.0, staticRate = 0.0;
+    juce::String staticName;
+    static constexpr float floorDb = -96.0f, topDb = 6.0f;
+    static constexpr double fadeMs = 140.0;
+    float glow = 0.0f;                        // 0..1: livello vero, smussato (alone delle curve)
+    static inline const juce::Colour peakColour { 0xffc9a6ff }, averageColour { 0xfff1e9ff };   // tutto cio' che si misura e' nella famiglia del viola
 };
 
 //==============================================================================
 class MainComponent;
-/** Riquadro di un effetto nella catena in basso: nome, accensione e un disegno che ricorda cosa fa. */
-class FxCard : public juce::Component, public juce::SettableTooltipClient
-{
-public:
-    juce::String name;
-    bool bypassed = false;
-    int kind = 0;
-    std::function<void()> onOpen, onPower, onMenu;
-    void paint (juce::Graphics& g) override;
-    void mouseUp (const juce::MouseEvent& e) override
-    {
-        if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); return; }
-        if (! e.mouseWasClicked()) return;
-        if (powerRect().contains (e.position)) { if (onPower) onPower(); }
-        else if (onOpen) onOpen();
-    }
-    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
-    void mouseExit (const juce::MouseEvent&) override  { repaint(); }
-    juce::Rectangle<float> powerRect() const { return { (float) getWidth() - 36.0f, 8.0f, 28.0f, 28.0f }; }
-    static int kindFor (const juce::String& n);
-};
+#include "ChainCard.h"   // FxCard: riquadro di un effetto, disegnato dai suoi dati veri
 
 /** Catena effetti della traccia selezionata, in orizzontale sotto le tracce. */
 class ChainStrip : public juce::Component
@@ -1215,6 +1495,7 @@ class ChainStrip : public juce::Component
 public:
     explicit ChainStrip (MainComponent& o);
     void refresh (Track* t);              // ricostruisce solo se la catena e' cambiata
+    void tick (bool running);             // subito dopo refresh: aggiorna i riquadri con i dati degli effetti
     void resized() override;
     void paint (juce::Graphics& g) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
@@ -1225,11 +1506,30 @@ public:
 private:
     MainComponent& owner;
     Track* track = nullptr;
-    juce::String signature;
+    juce::int64 signature = 0;
     juce::TextButton chainButton { "Catena effetti" }, addCard { "Aggiungi effetto" };
+    /** Contenitore dei riquadri: li ritaglia (scorrendo non passano sopra il titolo) e li unisce con una freccia. */
+    struct CardRow : juce::Component
+    {
+        CardRow() { setInterceptsMouseClicks (false, true); }
+        void paint (juce::Graphics& g) override
+        {
+            for (auto& l : links) Ui::drawIcon (g, "chev-right", l, Palette::textDim.withAlpha (0.7f));
+        }
+        void paintOverChildren (juce::Graphics& g) override
+        {
+            // catena piu' lunga dello spazio: barra sottile, si capisce che si scorre con la rotella
+            if (contentW <= getWidth()) return;
+            const float w = (float) getWidth(), tw = juce::jmax (30.0f, w * w / (float) contentW), x = (w - tw) * (float) scroll / (float) juce::jmax (1, contentW - getWidth());
+            g.setColour (Palette::fireOrange.withAlpha (0.85f));
+            g.fillRoundedRectangle (juce::Rectangle<float> (x, (float) getHeight() - 3.0f, tw, 3.0f), 1.5f);
+        }
+        int scroll = 0, contentW = 0;
+        std::vector<juce::Rectangle<float>> links;
+    } cardRow;
     juce::OwnedArray<FxCard> cards;
     juce::Rectangle<int> cardsArea;
-    int scrollX = 0, contentW = 0;
+    int scrollX = 0, contentW = 0, tickCount = 0;
 };
 
 class MainComponent : public juce::Component,
@@ -1244,7 +1544,10 @@ public:
     /** Anteprima per gli autotest grafici: niente scheda audio, impostazioni separate, nessun salvataggio,
         progetto dimostrativo. Va impostata prima di creare il componente. */
     static inline bool previewMode = false;
-    void refreshMetersNow() { timerCallback(); }
+    static inline bool benchLive = false;     // --test-background: anteprima, ma con i tempi e i segnali del programma vero
+    friend struct StripTest;     // foto e prove delle colonne (--test-strips)
+    friend struct DialogsTest;   // foto delle finestre secondarie (--test-dialogs)
+    void refreshMetersNow() { runFrame (1.0f); }   // prove: un giro da un sessantesimo di secondo
     juce::String testProgressiveLoad (const juce::File& tmp);
     juce::Component* rowForIndex (int i) { return juce::isPositiveAndBelow (i, rows.size()) ? rows[i] : nullptr; }
 
@@ -1259,11 +1562,12 @@ public:
     std::unique_ptr<ChainStrip> chainStrip;
     juce::Rectangle<int> chainArea;
     int analysisTick = 0;
-    int lastTapUid = -2, tapFresh = 0, tapStall = 0;   // analizzatore: sorgente e campioni nuovi arrivati dalla presa
+    int lastTapUid = -2, tapFresh = 0;
+    float tapStall = 0.0f;   // analizzatore: sorgente e campioni nuovi arrivati dalla presa
     uint32_t lastTapWrite = 0;
     Track* analysisSource = nullptr;   // traccia dell'analizzatore (scelta dal suo menu; di base la traccia 1, mai il master)
     double demoPhase = 0.0;
-    void updateAnalysis();
+    void updateAnalysis (float ticks);
     SparkOverlay sparkLayer;   // scintille ai clic e animazione d'apertura (sopra tutto, non prende i clic)
 
     // usati dalle TrackRow
@@ -1297,6 +1601,9 @@ public:
     bool isInterestedInFileDrag (const juce::StringArray&) override;
     void filesDropped (const juce::StringArray&, int x, int y) override;
     void openPluginWindow (PluginSlot&, const juce::String& trackName);
+    /** Accende/spegne un effetto dalla sua finestra: stesso passo di annulla dei pulsanti della traccia. */
+    void toggleSlotPower (int slotUid);
+    juce::String windowPlaceKey (const PluginSlot&, const Track&) const;
     void showLatencyPanel();
     void checkCrashedPlugins();
     bool logoTextVisible = true;
@@ -1353,18 +1660,14 @@ public:
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
+    void runFrame (float ticks);        // ticks: tempo dall'ultimo giro, in sessantesimi di secondo
+    double lastFrameAt = 0.0;
     void updateWatermark (float physicalScale);
 
     /** Avvisa quando la finestra (o un genitore) torna visibile, per riavviare subito i meter. */
-    struct ShowWatcher : juce::ComponentMovementWatcher
-    {
-        ShowWatcher (juce::Component* c, std::function<void()> f) : juce::ComponentMovementWatcher (c), onShow (std::move (f)) {}
-        void componentMovedOrResized (bool, bool) override {}
-        void componentPeerChanged() override {}
-        void componentVisibilityChanged() override { if (onShow) onShow(); }
-        std::function<void()> onShow;
-    };
-    std::unique_ptr<ShowWatcher> showWatcher;
+    /** La finestra torna a vedersi: subito a piena velocita', anche se si sta usando altro. Quando sparisce ci pensa il giro dopo. */
+    void followWindow() { if (! activity.hidden()) startTimer (16); }
+    WindowActivity::Watch activity { *this, [this] { followWindow(); } };
 
     void rebuildRows();
     void buildPreviewSession();
@@ -1417,7 +1720,7 @@ private:
     juce::File getSessionFile() const { return getAppDataFolder().getChildFile ("UltimaSessione.bmlive"); }
 
     //==============================================================================
-    StudioLookAndFeel lnf;
+    AppLookAndFeel lnf;
     juce::ApplicationProperties appProperties;
     juce::AudioDeviceManager deviceManager;
     juce::AudioPluginFormatManager formatManager;
@@ -1447,27 +1750,32 @@ private:
     AudioEngine engine { formatManager };
 
     juce::TextButton newButton { "Nuovo" }, openButton { "Apri" }, saveButton { "Salva" }, saveAsButton { "Salva come" },
-                     addTrackButton { "Traccia" }, audioButton { "Audio" }, pluginsButton { "Plugin" },
+                     addTrackButton { "Aggiungi traccia" }, audioButton { "Audio" }, pluginsButton { "Plugin" },
                      presetButton { "Preset" }, testButton { "Test L/R" }, zoomButton { "100%" }, lockButton { "Blocca" };
     juce::TextButton projectButton;     // nome del progetto nella barra in alto: clic = menu del progetto
     StudioLookAndFeel::TitleBarButton minButton { 1 }, maxButton { 2 }, closeButton { 4 };   // pulsanti della finestra
     juce::ComponentDragger windowDragger;   // la barra in alto sposta la finestra (niente barra del titolo di Windows)
     bool draggingWindow = false;
     bool locked = false;
-    int statusCounter = 0;
-    static constexpr int toolbarHeight = 38;
+    float statusTicks = 30.0f;   // il primo giro aggiorna subito la barra di stato
+    static constexpr int toolbarHeight = 40, statusBarHeight = 30;
+    static constexpr int addRowW = 34;               // colonna "aggiungi traccia"
+    static constexpr int margin = 8, panelGap = 6;   // bordo della finestra e spazio tra i pannelli
     std::vector<int> toolbarSeparators;   // x dei separatori tra i gruppi della barra (calcolate in resized)
     juce::Rectangle<int> statusBarArea;
     juce::Label statusLabel, titleLabel;
     StatusPills cpuLabel;
     juce::TextButton configureAudioButton { "Configura audio" };
+    juce::TextButton emptyAddButton { "Aggiungi traccia" }, emptyOpenButton { "Apri un progetto" };   // progetto senza tracce
+    juce::Rectangle<int> emptyArea;
+    void paintEmptyProject (juce::Graphics&);
+    void updatePrimary();   // un solo pulsante pieno per volta: quello del prossimo passo da fare
     juce::Rectangle<int> noDeviceArea;
     bool showNoDeviceBanner = false;
     juce::TextButton addRowButton { "Aggiungi traccia" };
     juce::Image logo, watermark, watermarkScaled;   // filigrana gia' alla dimensione di disegno
     juce::Image backdrop;                  // sfondo con le onde, disegnato una volta per dimensione
     float backdropScale = 0.0f;
-    juce::Rectangle<int> toolbarGroup;     // riquadro dei pulsanti principali della barra in alto
     void renderBackdrop (float px);
     juce::Rectangle<float> watermarkDest;
     float watermarkScale = 0.0f;
@@ -1481,7 +1789,7 @@ private:
     juce::OwnedArray<PluginWindow> pluginWindows;
     std::unique_ptr<SimpleWindow> pluginManagerWindow, audioSettingsWindow, apoWindow;
     std::unique_ptr<juce::FileChooser> chooser;
-    juce::TooltipWindow tooltips { this, 600 };
+    RoundTooltipWindow tooltips { this, 600 };
 
     juce::File currentFile;
     int trackCounter = 0;
@@ -1522,6 +1830,9 @@ public:
     void showStatus (const juce::String& message);   // messaggio breve nella barra di stato
     bool isLocked() const;
     void setLocked (bool);
+    /** Effetti della traccia che ne ha di piu' (master compreso): da qui dipende quanto spazio va ai fader di tutte le colonne. */
+    int maxFxCount() const;
+    void fxCountChanged (const TrackRow& changed);
     void redoLast();
 private:
     void setDeviceStatus (const juce::String&);
@@ -1530,6 +1841,7 @@ private:
 public:
 private:
     juce::uint32 undoUntil = 0;
+    void showToast (bool);   // nella barra di stato, al posto del messaggio del dispositivo: non copre fader ne' catena
     struct UndoToast : juce::Component
     {
         UndoToast()
@@ -1539,21 +1851,20 @@ private:
             text.setFont (juce::FontOptions (13.0f));
             text.setColour (juce::Label::textColourId, Palette::text);
             setOpaque (false);
-            Ui::style (button, "primary");
-            button.setColour (juce::TextButton::textColourOffId, juce::Colours::black);
+            button.setColour (juce::TextButton::textColourOffId, Palette::fireOrange.brighter (0.25f));   // un solo pulsante pieno per volta: non e' questo
         }
         void paint (juce::Graphics& g) override
         {
             auto r = getLocalBounds().toFloat().reduced (0.5f);
-            g.setColour (juce::Colour (0xf0181522));
-            g.fillRoundedRectangle (r, 10.0f);
-            g.setGradientFill (juce::ColourGradient (Palette::fireOrange, r.getX(), 0.0f, Palette::violet, r.getRight(), 0.0f, false));
-            g.drawRoundedRectangle (r, 10.0f, 1.2f);
+            g.setColour (juce::Colour (0xff221d2c));
+            g.fillRoundedRectangle (r, Ui::controlRadius);
+            g.setColour (Ui::hairline (0.16f));
+            g.drawRoundedRectangle (r, Ui::controlRadius, 1.0f);
         }
         void resized() override
         {
-            auto r = getLocalBounds().reduced (6, 5);
-            button.setBounds (r.removeFromRight (150));
+            auto r = getLocalBounds().reduced (2, 2);
+            button.setBounds (r.removeFromRight (124));
             text.setBounds (r);
         }
         juce::Label text;
@@ -1569,6 +1880,7 @@ private:
         juce::Point<int> lastScreen;
     } fxDrag;
     FxDragOverlay fxDragOverlay;
+    int shownMaxFx = -1;
     TrackRow* rowAtScreen (juce::Point<int> screenPos) const;
     void finishFxDrag();
     void fxDragTick();

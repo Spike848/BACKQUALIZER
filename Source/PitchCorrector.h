@@ -11,7 +11,7 @@ namespace AuditionFx
     public:
         explicit PitchCorrector (const Info& i) : EffectBase (i)
         {
-            key       = addChoice ("key", "Tonalita'", keyNames(), 0);
+            key       = addChoice ("key", juce::String (u8"Tonalit\u00e0"), keyNames(), 0);
             scale     = addChoice ("scale", "Scala", scaleNames(), 0);
             speed     = addFloat ("speed", "Retune speed", -3.0f, 400.0f, 20.0f, "ms", 1, 30.0f);
             sustain   = addFloat ("sustain", "Sustain", -100.0f, 100.0f, 0.0f, "", 0);
@@ -90,6 +90,7 @@ namespace AuditionFx
         void prepareToPlay (double sr, int) override
         {
             sampleRate = sr;
+            sincTable();   // calcolata qui, mai nel thread audio
             const double tMaxAll = sr / 50.0;
             const int need = (int) (4.0 * tMaxAll) + 2048;
             int size = 1; while (size < need) size <<= 1;
@@ -116,13 +117,13 @@ namespace AuditionFx
 
             latency.update();
             centre = latency.get();
-            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f; spliceWait = spliceTries = 0; voiceRef = inRef = 0.0; patternMul = 1;
+            dA = dB = (double) centre; fadePos = -1; drift = false; inLevel = 0.0f; spliceWait = 0; voiceRef = inRef = 0.0; patternMul = 1;
             r = rTarget = 1.0; rStep = 0.0;
             period = 0.0; voiced = false; unvoicedTime = 1.0;
             corr = over = 0.0; curTarget = -1; heldTime = 0.0;
             for (auto& h : hist) h = 0.0; histN = 0; jumpCount = 0; rawPrev = 0.0;
-            wasVoiced = false; pendingTarget = -1; pendingTime = 0.0; noteLP = lastNote = 0.0;
-            gainNow = (float) fromDb (outGain->get());
+            wasVoiced = false; pendingTarget = -1; pendingTime = edgeTime = 0.0; noteLP = lastNote = 0.0;
+            for (auto* q : { gainRamp, mixRamp, widRamp }) { q[0].reset(); q[1].reset(); }
             meterA = -1.0f; meterB = 0.0f; meterC = -1.0f;
         }
 
@@ -137,7 +138,8 @@ namespace AuditionFx
             if (c0 != centre) { centre = c0; if (fadePos < 0) startFade (dA, (double) centre, 0.005 * sampleRate); }
             ScopedNoDenormals noDenormals;
             const float outTarget = (float) fromDb (outGain->get());
-            const float dMix = dblMix->get() * 0.01f, dWid = dblWidth->get() * 0.01f;
+            const float mixT = dblMix->get() * 0.01f, widT = dblWidth->get() * 0.01f;
+            const float kRamp = (float) coef (5.0, sampleRate);   // due poli da 5 ms: partenza e arrivo senza spigoli
 
             for (int i = 0; i < n; ++i)
             {
@@ -163,7 +165,9 @@ namespace AuditionFx
 
                 if (fadePos < 0) maybeSplice();
 
-                gainNow += 0.002f * (outTarget - gainNow);   // guadagno senza gradini (circa 10 ms)
+                const float gainNow = gainRamp[1].next (gainRamp[0].next (outTarget, kRamp), kRamp);   // guadagno senza gradini
+                const float dMix = mixRamp[1].next (mixRamp[0].next (mixT, kRamp), kRamp);
+                const float dWid = widRamp[1].next (widRamp[0].next (widT, kRamp), kRamp);
                 float y[2];
                 for (int c = 0; c < np; ++c)
                 {
@@ -177,6 +181,8 @@ namespace AuditionFx
                     y[c] = v * gainNow;
                 }
                 if (np == 1) y[1] = y[0];
+                // la voce entra sempre nella memoria del doubler: accendendolo le copie ci sono gia', senza attacco secco
+                dbl[(size_t) (dw & mask)] = np == 1 ? y[0] : 0.5f * (y[0] + y[1]); ++dw;
                 if (dMix > 0.0f) doubler (y, np, dMix, dWid);
                 // mai piu' vicino di 3 campioni alla scrittura (la lettura cubica guarda 2 campioni avanti)
                 dA = jmax (3.0, dA + 1.0 - r);
@@ -197,9 +203,6 @@ namespace AuditionFx
             +-10 cent, come due riprese cantate), aperte a sinistra e destra secondo l'ampiezza. Nessuna latenza in piu'. */
         void doubler (float* y, int np, float mix, float width)
         {
-            const float m = np == 1 ? y[0] : 0.5f * (y[0] + y[1]);
-            const int wi = (int) (dw & mask);
-            dbl[(size_t) wi] = m; ++dw;
             float v[2];
             for (int k = 0; k < 2; ++k)
             {
@@ -267,14 +270,14 @@ namespace AuditionFx
 
         int centre = 0;
         double dA = 0.0, dB = 0.0;
-        int fadePos = -1, fadeLen = 1, spliceWait = 0, spliceTries = 0, patternMul = 1;
+        int fadePos = -1, fadeLen = 1, spliceWait = 0, patternMul = 1;
         double patternDiff = 0.0;
         double r = 1.0, rTarget = 1.0, rStep = 0.0;
 
         double period = 0.0;        // periodo della voce (campioni a piena frequenza), 0 = sconosciuto
         bool voiced = false;
         double unvoicedTime = 1.0;
-        double corr = 0.0, over = 0.0, heldTime = 0.0, pendingTime = 0.0, noteLP = 0.0, lastNote = 0.0;
+        double corr = 0.0, over = 0.0, heldTime = 0.0, pendingTime = 0.0, edgeTime = 0.0, noteLP = 0.0, lastNote = 0.0;
         bool wasVoiced = false;
     public:
         static inline bool resetOnChange = true;   // solo per i test di confronto
@@ -284,11 +287,39 @@ namespace AuditionFx
     private:
         int curTarget = -1, pendingTarget = -1;
         double hist[2] {}; int histN = 0; int jumpCount = 0; double rawPrev = 0.0;
-        float gainNow = 1.0f;
+        GainRamp gainRamp[2], mixRamp[2], widRamp[2];
         float inLevel = 0.0f;   // potenza media dell'ingresso (~10 ms)
         double voiceRef = 0.0, inRef = 0.0;   // massimi recenti (decadono in ~4 s): soglie relative al livello della voce
         bool drift = false;     // senza voce: la testina rientra al centro scorrendo, senza sfumature
         std::vector<float> dbl; int64 dw = 0; double lfo[2] {}, lfoInc[2] {}; float dTone[2] {};
+
+    public:   // usata anche da Voce profonda
+        static constexpr int sincHalf = 8, sincPhases = 256;
+        /** Coefficienti della lettura: per ogni frazione di campione 16 pesi (finestra di Kaiser), somma 1. */
+        static const std::vector<float>& sincTable()
+        {
+            static const std::vector<float> table = []
+            {
+                std::vector<float> t ((size_t) ((sincPhases + 1) * 2 * sincHalf));
+                auto i0 = [] (double x) { double a = 1.0, y = 1.0; for (int k = 1; k < 30; ++k) { a *= (x * 0.5 / k) * (x * 0.5 / k); y += a; } return y; };
+                const double beta = 6.0;
+                for (int p = 0; p <= sincPhases; ++p)
+                {
+                    double sum = 0.0, h[2 * sincHalf];
+                    for (int k = 0; k < 2 * sincHalf; ++k)
+                    {
+                        const double x = (double) (k - sincHalf + 1) - (double) p / sincPhases, u = x / sincHalf;
+                        const double sn = std::abs (x) < 1.0e-9 ? 1.0 : std::sin (MathConstants<double>::pi * x) / (MathConstants<double>::pi * x);
+                        h[k] = std::abs (u) >= 1.0 ? 0.0 : sn * i0 (beta * std::sqrt (1.0 - u * u)) / i0 (beta);
+                        sum += h[k];
+                    }
+                    for (int k = 0; k < 2 * sincHalf; ++k) t[(size_t) (p * 2 * sincHalf + k)] = (float) (h[k] / sum);
+                }
+                return t;
+            }();
+            return table;
+        }
+    private:
 
         /** Campione di "d" campioni fa (d = 0: quello appena scritto; w e' gia' avanzato). */
         inline float read (int c, double d) const
@@ -297,6 +328,19 @@ namespace AuditionFx
             const int64 i = (int64) std::floor (pos);
             const float f = (float) (pos - (double) i);
             const float* s = buf[(size_t) c].data();
+            // lettura a 16 punti (seno cardinale finestrato): acuti intatti. La cubica li smorzava (-1,6 dB a 16 kHz) e
+            // aggiungeva sporco sopra i 10 kHz. Servono 8 campioni avanti: vicinissimo alla scrittura resta la cubica
+            if (d >= (double) sincHalf)
+            {
+                const auto& t = sincTable();
+                const float ph = f * (float) sincPhases;
+                const int p = jmin (sincPhases - 1, (int) ph);
+                const float g = ph - (float) p;
+                const float *h0 = t.data() + p * 2 * sincHalf, *h1 = h0 + 2 * sincHalf;
+                float y = 0.0f;
+                for (int k = 0; k < 2 * sincHalf; ++k) y += s[(i - sincHalf + 1 + k) & mask] * (h0[k] + g * (h1[k] - h0[k]));
+                return y;
+            }
             const float xm1 = s[(i - 1) & mask], x0 = s[i & mask], x1 = s[(i + 1) & mask], x2 = s[(i + 2) & mask];
             const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
             return ((c3 * f + c2) * f + c1) * f + x0;
@@ -323,6 +367,8 @@ namespace AuditionFx
                 // centro cambiato (gamma della voce): un solo passaggio sfumato, niente giunte in serie
                 // (o periodo cambiato di colpo, es. un'ottava): si salta di un numero intero di periodi verso il centro,
                 // nel punto dove il segnale combacia; una sfumatura tra due punti qualsiasi gracchierebbe
+                // attesa dopo un punto di giunta poco simile (vedi splice): si riprova poco piu' avanti
+                if (spliceWait > 0) { --spliceWait; return; }
                 if (std::abs (dA - c) > 1.5 * T + upShift (T))
                 {
                     const int k = (int) std::round (std::abs (dA - c) / T);
@@ -331,8 +377,6 @@ namespace AuditionFx
                 }
                 // correzioni ampie verso l'alto: la testina scende in fretta, la giunta parte prima cosi' durante la
                 // sfumatura resta sempre lontana dalla scrittura
-                // attesa dopo un punto di giunta poco simile (vedi splice): si riprova poco piu' avanti
-                if (spliceWait > 0) { --spliceWait; return; }
                 if (dA < lowEdge (T)) { splice (+1, T); return; }
                 // isteresi: una giunta verso l'alto atterra appena sopra c + T/2, quindi la soglia alta sta un quarto di
                 // periodo piu' in la'. Senza, la testina rimbalzava avanti e indietro con giunte ogni 5 ms (il gracchio)
@@ -443,16 +487,15 @@ namespace AuditionFx
             // durata della giunta: un periodo (1,5-6 ms), mai tanto da portare una testina a meno di 4 campioni
             double len = fadeFor (T);
             if (r > 1.0) len = jmin (len, (jmin (dA, dA + dir * L) - 4.0) / (r - 1.0));
-            // nessun punto davvero simile (voce graffiata, periodo incerto): se c'e' ancora margine si aspetta un
-            // quarto di periodo e si riprova (il segnale cambia e spesso combacia meglio); solo quando il margine
-            // finisce si sfuma, e piu' a lungo, che si sente meno
-            if (bestS < 0.55)
+            // punto poco simile (cambio di nota, voce graffiata, fine parola): la giunta si sentirebbe. Si aspetta un punto
+            // che combacia finche' la testina ha spazio vero (non solo fino alla soglia): sulle note medie e acute sono
+            // diversi periodi, e la latenza non cambia. Solo a spazio finito si sfuma comunque
+            if (bestS < 0.9)
             {
-                const bool room = dir < 0 ? dA < highEdge (T) + 0.35 * T && dA < c + 1.1 * tMaxForCentre()
-                                          : dA - jmax (1.0, r - 1.0) * 0.3 * T > 6.0 + upShift (T) && dA > lowEdge (T) - 0.25 * T;
-                if (room && periods == 1 && spliceTries < 6) { ++spliceTries; spliceWait = jmax (8, (int) (0.25 * T)); dbg ("attesa", L, T, bestS); return; }
+                const bool room = dir < 0 ? dA < c + 1.1 * tMaxForCentre()
+                                          : dA > 8.0 + upShift (T) + 0.25 * T;
+                if (room) { spliceWait = jmax (8, (int) (0.12 * T)); dbg ("attesa", L, T, bestS); return; }
             }
-            spliceTries = 0;
             if (bestS < 0.4) len = jmax (len, fadeMaxFor (sampleRate));
             dbg (dir > 0 ? "giunta+" : "giunta-", L, T, bestS, len);
             startFade (dA, dA + dir * L, jmax (16.0, len));
@@ -524,8 +567,9 @@ namespace AuditionFx
                 const double a = diff[(size_t) found - 1], c = diff[(size_t) found], e = diff[(size_t) found + 1], den = a - 2.0 * c + e;
                 if (den > 1.0e-12) tauF += jlimit (-0.5, 0.5, 0.5 * (a - e) / den);
             }
-            const double T = refine (tauF * dec, W * dec);
+            double T = refine (tauF * dec, W * dec);
             if (T <= 0.0) { noVoice (dt); return; }
+            T = fixOctave (T);
 
             // un salto oltre 0,7 semitoni dal valore accettato vale solo se confermato da 3 analisi di fila coerenti
             // (4 ms): errori d'ottava o di periodo isolati non passano, i cambi di nota veri si'
@@ -545,6 +589,26 @@ namespace AuditionFx
             voiced = true;
             unvoicedTime = 0.0;
             control (sampleRate / period, dt);
+        }
+
+        /** Ottava giusta: il rilevatore lavora sotto 1,5 kHz e puo' prendere meta' periodo (seconda armonica forte) o il doppio
+            (voce graffiata). Si confrontano i tre periodi sul segnale intero, con un vantaggio per quello gia' seguito. */
+        double fixOctave (double T) const
+        {
+            const double tLo = sampleRate / 1100.0, tHi = sampleRate / minFreq (range->getIndex());
+            const bool known = period > 0.0 && unvoicedTime < 0.05;
+            double best = T, bestS = -10.0;
+            for (double m : { 1.0, 0.5, 2.0 })
+            {
+                const double t = T * m;
+                if (t < tLo || t > tHi) continue;
+                const int win = jlimit (64, (int) (0.02 * sampleRate), (int) (2.0 * jmax (T, t)));
+                double s = similarityAt ((int) std::round (t), win);
+                if (known) { if (std::abs (std::log2 (t / period)) < 0.12) s += 0.05; }
+                if (m != 1.0) s -= 0.05;
+                if (s > bestS) { bestS = s; best = t; }
+            }
+            return best;
         }
 
         /** Rifinitura del periodo a piena frequenza (differenza quadratica attorno alla stima, poi parabola). */
@@ -600,6 +664,17 @@ namespace AuditionFx
             const int act = activeNotes();
             if (act == 0) { noVoice (dt); meterA = (float) note; meterC = -1.0f; return; }   // nessuna nota attiva: nessuna correzione
             auto allowed = [&] (int nt) { return ((act >> ((nt % 12 + 12) % 12)) & 1) != 0; };
+            // stessa nota un'ottava sopra o sotto (voce graffiata, armonica forte): la classe non cambia, quindi la nota
+            // agganciata si sposta con lei e la correzione prosegue. Ripartire da zero faceva uno scatto a ogni salto
+            if (curTarget >= 0)
+            {
+                const double oct = 12.0 * std::round ((note - lastNote) / 12.0);
+                if (oct != 0.0 && std::abs (note - lastNote - oct) < 1.0)
+                {
+                    curTarget += (int) oct; noteLP += oct; lastNote += oct;
+                    if (pendingTarget >= 0) pendingTarget += (int) oct;
+                }
+            }
             // nota della scala piu' vicina (il cambio cade a meta' strada tra due note, come nei tuner commerciali)
             int cand = (int) std::round (note);
             for (int d = 0; d <= 6; ++d)
@@ -614,7 +689,17 @@ namespace AuditionFx
             const int stab = stabilizer->getIndex();
             int target = cand;
             bool waiting = false;   // nota nuova in attesa di conferma
-            if (curTarget >= 0 && cand != curTarget && allowed (curTarget) && stab > 0)
+            if (cand == curTarget) edgeTime = 0.0;
+            if (curTarget >= 0 && cand != curTarget && allowed (curTarget) && stab == 0)
+            {
+                // anche senza stabilizer: la nota nuova e' presa subito se la voce passa il confine di 0,25 semitoni.
+                // Appena oltre il confine si resta sulla vecchia (la correzione rimbalzava tra le due note ogni pochi ms),
+                // ma non per sempre: dopo 150 ms di fila vale la nuova
+                edgeTime += dt;
+                if (std::abs (note - curTarget) - std::abs (note - cand) < 0.5 && edgeTime < 0.15) target = curTarget;
+                else edgeTime = 0.0;
+            }
+            else if (curTarget >= 0 && cand != curTarget && allowed (curTarget) && stab > 0)
             {
                 // la nuova nota vale solo se la voce va oltre la meta' di "margine" e ci resta per "hold"
                 const bool clear = std::abs (note - curTarget) - std::abs (note - cand) >= 2.0 * marginS[stab];
@@ -634,7 +719,7 @@ namespace AuditionFx
                 // cambio di nota: la correzione riparte da zero (come MetaTune e Auto-Tune), la voce parte da dove e'
                 // e raggiunge la nota nuova con la retune speed
                 // (solo sui salti veri; in un glissando continuo la correzione resta continua)
-                if (curTarget >= 0 && resetOnChange && wasVoiced && (std::abs (note - lastNote) > 0.35 || confirmed)) corr = 0.0;
+                if (curTarget >= 0 && resetOnChange && wasVoiced && (std::abs (note - lastNote) > 0.7 || confirmed)) corr = 0.0;
                 curTarget = target;
                 heldTime = 0.0; pendingTarget = -1; pendingTime = 0.0;
             }

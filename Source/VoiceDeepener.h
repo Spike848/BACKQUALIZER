@@ -11,8 +11,8 @@ namespace AuditionFx
     public:
         explicit VoiceDeepener (const Info& i) : EffectBase (i)
         {
-            amount  = addFloat ("amount", "Intensita'", 0.0f, 100.0f, 50.0f, "%", 0);
-            mode    = addChoice ("mode", "Modalita'", { "Normale", "Incisiva (piu' bassi e piu' presenza)" }, 0);
+            amount  = addFloat ("amount", juce::String (u8"Intensit\u00e0"), 0.0f, 100.0f, 50.0f, "%", 0);
+            mode    = addChoice ("mode", juce::String (u8"Modalit\u00e0"), { "Normale", juce::String (u8"Incisiva (pi\u00f9 bassi e pi\u00f9 presenza)") }, 0);
             outGain = addFloat ("gain", "Guadagno di output", -24.0f, 24.0f, 0.0f, "dB", 1);
         }
 
@@ -30,7 +30,10 @@ namespace AuditionFx
             jumpMin = jumpMinMs * sr / 1000.0;
             jumpMax = jumpMaxMs * sr / 1000.0;
             fadeLen = jmax (16, (int) (fadeMs * sr / 1000.0));
-            dTrigger = dMin + jumpMax;
+            // salti fino a 17 ms (voci fino a 60 Hz): con 12,5 ms le voci sotto 80 Hz non trovavano mai un ciclo intero e
+            // diventavano ruvide. Il ritardo cresce solo mentre serve: centro e latenza dichiarata non cambiano
+            jumpLong = jmax (jumpMax, 0.017 * sr);
+            dTrigger = dMin + jumpLong;
             dCentre = dMin + 0.5 * jumpMax;
             lastJump = 0.006 * sr; spliceWait = 0;
             lookahead = jmax (1, (int) std::round (0.001 * sr));
@@ -41,6 +44,8 @@ namespace AuditionFx
             detX1.set (sr, xLow); detX2.set (sr, xHigh); bandX1.set (sr, xLow); bandX2.set (sr, xHigh); bandAp.set (sr, xHigh);
             detX1.reset(); detX2.reset(); bandX1.reset(); bandX2.reset(); bandAp.reset();
             for (auto& s : lp) s.reset();
+            aNow = -1.0f; outNow = -1.0f; lpMix = -1.0f;
+            PitchCorrector::sincTable();   // calcolata qui, mai nel thread audio
             holdT.assign ((size_t) lookahead + 2, 0); holdV.assign ((size_t) lookahead + 2, 1.0f); holdHead = holdTail = 0;
             boxV.assign ((size_t) lookahead, 1.0f); boxSum = (double) lookahead; boxPos = 0; limT = 0;
             limRing = jmax (1, lookahead - 1);   // ritardo del limitatore: la rampa del guadagno finisce esattamente sul picco
@@ -61,13 +66,17 @@ namespace AuditionFx
             if (n == 0 || nc == 0) return;
             // in mono i due canali interni sono identici: si calcola il primo e si copia (stesso risultato)
             const int np = nc == 1 ? 1 : 2;
-            const float a = amount->get() * 0.01f;
+            // controlli sfumati: intensita' in ~30 ms, guadagno in ~8 ms, passa-basso acceso e spento in 10 ms
+            const float aT = amount->get() * 0.01f;
             const int m = mode->getIndex();
-            if (a != lastAmount || m != lastMode) updateCurves (a, m);
-            const double r = std::pow (2.0, -a / 12.0);   // 100% = un semitono sotto
+            if (aNow < 0.0f) { aNow = aT; lpMix = aT > 0.0f ? 1.0f : 0.0f; }
+            if (aNow != lastAmount || m != lastMode) updateCurves (aNow, m);
+            double r = std::pow (2.0, -aNow / 12.0);   // 100% = un semitono sotto
+            const float aStep = 1.0f - (float) std::exp (-16.0 / (0.030 * sampleRate)), mixStep = (float) (1.0 / (0.010 * sampleRate));
             // +0,25 dB a regime (pari al riferimento sulla voce vera), che sparisce verso 0%: a 0% l'effetto e' trasparente
-            const double trim = 0.25 * jmin (1.0, a * 4.0);
-            const float out = (float) fromDb (outGain->get());
+            double trim = 0.25 * jmin (1.0, aNow * 4.0);
+            const float outT = (float) fromDb (outGain->get()), kOut = (float) coef (8.0, sampleRate);
+            if (outNow < 0.0f) outNow = outT;
             const double atk = std::exp (-1.0 / (atkMs * 0.001 * sampleRate)), rel = std::exp (-1.0 / (relMs * 0.001 * sampleRate));
             const double envC = std::exp (-1.0 / (envMs * 0.001 * sampleRate));
             const double limRel = std::exp (-1.0 / (0.050 * sampleRate));
@@ -76,6 +85,18 @@ namespace AuditionFx
 
             for (int i = 0; i < n; ++i)
             {
+                if (aNow != aT && --aWait <= 0)
+                {
+                    aWait = 16;
+                    aNow += aStep * (aT - aNow);
+                    if (std::abs (aT - aNow) < 0.0005f) aNow = aT;
+                    updateCurves (aNow, m);
+                    r = std::pow (2.0, -aNow / 12.0);
+                    trim = 0.25 * jmin (1.0, aNow * 4.0);
+                }
+                outNow = std::abs (outNow - outT) < 1.0e-6f ? outT : outT + kOut * (outNow - outT);
+                const float out = outNow;
+                lpMix += jlimit (-mixStep, mixStep, (aNow > 0.0f ? 1.0f : 0.0f) - lpMix);
                 float x[2];
                 for (int c = 0; c < 2; ++c) x[c] = b.getSample (jmin (c, nc - 1), i);
                 for (int c = 0; c < 2; ++c) buf[c][w & mask] = x[c];
@@ -96,9 +117,9 @@ namespace AuditionFx
                 // 1) intonazione: testina che legge piu' lenta; quando il ritardo e' troppo, giunta su un punto che combacia
                 float y[2];
                 // giunta quando il ritardo supera il centro di mezzo periodo: cosi' oscilla sempre attorno allo stesso valore
-                if (fadePos < 0 && r < 1.0 && dA >= dCentre + 0.5 * lastJump && --spliceWait <= 0) startSplice();
+                if (fadePos < 0 && r < 1.0 && dA >= jmax (dCentre + 0.5 * lastJump, dMin + lastJump + 0.0005 * sampleRate) && --spliceWait <= 0) startSplice();
                 // intonazione invariata (0%): il ritardo torna al valore centrale dichiarato, con una sfumatura
-                if (fadePos < 0 && r >= 1.0 && std::abs (dA - dCentre) > 0.5) { dFade = dCentre; fadePos = 0; }
+                if (fadePos < 0 && r >= 1.0 && std::abs (dA - dCentre) > 0.5) { dFade = dCentre; fadeCorr = 1.0f; fadePos = 0; }
                 for (int c = 0; c < np; ++c)
                 {
                     float v = read (c, dA + preDelay);
@@ -106,7 +127,9 @@ namespace AuditionFx
                     {
                         const float t = (float) fadePos / (float) fadeLen;
                         const float g = 0.5f - 0.5f * std::cos (MathConstants<float>::pi * t);
-                        v = v * (1.0f - g) + read (c, dFade + preDelay) * g;
+                        // punti che combaciano poco ("s", soffi): volume tenuto pari, senza il buco a meta' dissolvenza
+                        const float norm = 1.0f / std::sqrt (1.0f - 2.0f * g * (1.0f - g) * (1.0f - fadeCorr));
+                        v = (v * (1.0f - g) + read (c, dFade + preDelay) * g) * norm;
                     }
                     y[c] = v;
                 }
@@ -134,7 +157,8 @@ namespace AuditionFx
                         bandX1.split (y[c], c, lo, rest);
                         bandX2.split (rest, c, mi, hi);
                         lo = bandAp.process (lo, c);   // stessa fase delle altre due bande
-                        y[c] = lp[c].process (g[0] * lo + g[1] * mi + g[2] * hi, 0);
+                        const float s = g[0] * lo + g[1] * mi + g[2] * hi, f = lp[c].process (s, 0);
+                        y[c] = lpMix >= 1.0f ? f : s + lpMix * (f - s);
                     }
                     if (np == 1) y[1] = y[0];
                     // 3) limitatore d'uscita (look-ahead 1 ms)
@@ -193,8 +217,9 @@ namespace AuditionFx
             // filtro" a passa-basso con lo stato vecchio si sentiva un click (44,1 kHz sopra circa il 65%).
             // A 48 kHz e oltre il limite non interviene mai (20,6 kHz < 21,6 kHz): suono invariato.
             const double lpHz = jmin (20600.0 * std::pow (2.0, -a / 12.0), 0.45 * sampleRate);
-            // a 0% nessun filtro: l'effetto resta trasparente anche a 44,1 kHz
-            for (auto& s : lp) s.c = a <= 0.0 ? Biquad{} : Biquad::pass2 (sampleRate, lpHz, 0.7071, false);
+            // a 0% il filtro esce dal percorso in dissolvenza (lpMix): l'effetto resta trasparente anche a 44,1 kHz.
+            // Toglierlo di colpo lasciava il suo stato vecchio nel segnale: un click forte
+            for (auto& s : lp) s.c = Biquad::pass2 (sampleRate, lpHz, 0.7071, false);
         }
 
     private:
@@ -203,7 +228,9 @@ namespace AuditionFx
         int64 w = 0;
         double sampleRate = 48000.0, dMin = 192, jumpMin = 240, jumpMax = 720, dTrigger = 912;
         double dA = 600, dFade = 600, preDelay = 0, dCentre = 492, lastJump = 288;
-        int spliceWait = 0;
+        int spliceWait = 0, aWait = 0;
+        float aNow = -1.0f, outNow = -1.0f, lpMix = -1.0f, fadeCorr = 1.0f;   // -1 = da impostare al primo blocco
+        double jumpLong = 816;
         int fadeLen = 240, fadePos = -1;
         StereoBiquad lp[2];
         LR4 detX1, detX2, bandX1, bandX2;
@@ -255,6 +282,18 @@ namespace AuditionFx
             const int64 i = (int64) std::floor (pos);
             const float f = (float) (pos - (double) i);
             const float* s = buf[c];
+            // 16 punti (seno cardinale finestrato): acuti interi e puliti. A 4 punti perdeva fino a 2 dB e sporcava sopra 10 kHz
+            constexpr int half = PitchCorrector::sincHalf, phases = PitchCorrector::sincPhases;
+            if (d >= (double) half)
+            {
+                const float ph = f * (float) phases;
+                const int p = jmin (phases - 1, (int) ph);
+                const float g = ph - (float) p;
+                const float *h0 = PitchCorrector::sincTable().data() + p * 2 * half, *h1 = h0 + 2 * half;
+                float y = 0.0f;
+                for (int k = 0; k < 2 * half; ++k) y += s[(i - half + 1 + k) & mask] * (h0[k] + g * (h1[k] - h0[k]));
+                return y;
+            }
             const float xm1 = s[(i - 1) & mask], x0 = s[i & mask], x1 = s[(i + 1) & mask], x2 = s[(i + 2) & mask];
             // Hermite a 4 punti
             const float c1 = 0.5f * (x1 - xm1), c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2, c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
@@ -266,7 +305,8 @@ namespace AuditionFx
         void startSplice()
         {
             const int win = fadeLen;
-            const int lMax = (int) jmin (jumpMax, dA - dMin), lMin = (int) jumpMin;
+            fadeCorr = 1.0f;
+            const int lMax = (int) jmin (jumpLong, dA - dMin), lMin = (int) jumpMin;
             if (lMax <= lMin) { dFade = jmax (dMin, dA - jumpMin); fadePos = 0; lastJump = dA - dFade; return; }
             const double base = (double) w - dA - preDelay;
             const int64 b0 = (int64) std::floor (base);
@@ -325,18 +365,21 @@ namespace AuditionFx
                 const double cm = corrAt (L - 1), cp = corrAt (L + 1), den = cm - 2.0 * cBest + cp;
                 if (den < -1.0e-9) frac = jlimit (-0.5, 0.5, 0.5 * (cm - cp) / den);
             }
-            // nessun punto che combacia bene nel tratto disponibile (voce piu' grave del salto possibile): si aspetta un po'
-            if (cBest < 0.7 && dA < dTrigger) { spliceWait = 64; return; }
+            // nessun punto che combacia bene nel tratto disponibile (voce piu' grave del salto possibile): si aspetta un po'.
+            // 0,9 e non 0,7: a 70 Hz un falso ciclo corto passava 0,7 e il ciclo vero non si raggiungeva mai
+            if (cBest < 0.9 && dA < dTrigger) { spliceWait = (int) (0.004 * sampleRate); return; }
             if (cBest < 0.7)
             {
                 // nessun punto buono neanche aspettando (suono non periodico): si torna al ritardo centrale
                 const double Lc = jlimit ((double) lMin, (double) lMax, dA - dCentre);
+                fadeCorr = (float) jlimit (0.0, 1.0, corrAt ((int) Lc));
                 dFade = dA - Lc; lastJump = Lc; fadePos = 0;
                 return;
             }
             // il punto di partenza dell'analisi e' "base" (frazionario): si salta della stessa quantita'
             dFade = dA - ((double) L + frac);
             lastJump = (double) L + frac;
+            fadeCorr = (float) jlimit (0.0, 1.0, cBest);
             fadePos = 0;
         }
     };

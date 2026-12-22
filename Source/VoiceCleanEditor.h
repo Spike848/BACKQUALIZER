@@ -1,56 +1,66 @@
 #pragma once
-// Interfaccia di "Pulisci voce" (VoiceClean.h). Va inclusa dopo BuiltinEffectsEditors.h (usa EditorBase, Palette,
+// Interfaccia di "Pulisci voce" (VoiceClean.h). Va inclusa dopo BuiltinEffectsEditors.h (usa PanelEditor, Palette,
 // PluginLook e uiFont), per esempio in fondo ad AuditionEffects.h: #include "VoiceCleanEditor.h".
 
 namespace AuditionFx
 {
     //==============================================================================
-    class VoiceCleanEditor : public EditorBase
+    class VoiceCleanEditor : public PanelEditor
     {
     public:
-        explicit VoiceCleanEditor (VoiceClean& v) : EditorBase (v, 1000, 340), p (v)
+        explicit VoiceCleanEditor (VoiceClean& v) : PanelEditor (v, 1014, 470), p (v)
         {
-            rows = { &knob (*v.amount, "Riduzione"), &knob (*v.outGain, "Guadagno di output") };
-            deltaBtn = &toggle (*v.listen, "Ascolta rimosso");
-            rows[0]->setTooltip ("0 % = comportamento di riferimento. Aumentando: taglio dei rimbombi sotto ~60 Hz e del fruscio "
-                                 "sopra ~16 kHz, e pause piu' silenziose (fondo fino a circa -31 dB al 100 %).");
-            rows[1]->setTooltip ("Guadagno applicato all'uscita dell'effetto.");
+            rows = { &knob (*v.amount, "Riduzione"), &knob (*v.outGain, "Uscita") };
+            makeBig (*rows[0]);
+            deltaBtn = &toggle (*v.listen, "Ascolta cosa viene tolto");
+            rows[0]->setTooltip (juce::String (u8"Quanto pulire. 0% = pulizia di base; aumentando toglie anche rimbombi (sotto 60 Hz) e fruscio (sopra 16 kHz) e rende pi\u00f9 silenziose le pause."));
+            rows[1]->setTooltip ("Volume dopo l'effetto (0 dB = invariato). Regolalo per avere lo stesso volume con l'effetto acceso e spento.");
             deltaBtn->setTooltip ("Fa sentire solo quello che l'effetto toglie: utile per regolare la Riduzione senza mangiare la voce.");
             displayOverlay = [this] (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf) { drawCurve (g, r, xOf); };
+            graphKeys.push_back ({ Colours::white, "Guadagno" });
+            graphTicks.clear();   // la scala a destra e' quella del guadagno
+            for (int db : { 0, -12, -24, -36 }) graphTicks.push_back ({ zeroAt + spanAt * (float) -db / curveRange, db });
+            setPointerScale (curveRange * zeroAt / spanAt, -curveRange * (1.0f - zeroAt) / spanAt);
             resized();
         }
 
         void resized() override
         {
-            auto r = splitDisplay (content(), content().getHeight() + 60, DisplayKind::spectrum);
-            placeKnobs (rows, r.removeFromTop (130), 130);
-            r.removeFromTop (6);
-            auto t = r.removeFromTop (30);
-            deltaBtn->setBounds (t.withSizeKeepingCentre (jmin (220, t.getWidth()), 30).reduced (6, 0));
-            r.removeFromTop (8);
-            meters = r.removeFromTop (42).toFloat();
+            beginPanels();
+            auto r = content();
+            showGraph (r.removeFromLeft (480));
+            r.removeFromLeft (gap);
+            auto k = panel (r.removeFromTop (cellH (152) + 24), {}, Weight::primary);
+            seat (*rows[0], k.removeFromLeft (k.getWidth() / 2), 152);
+            // a destra: ascolto in alto, guadagno sotto con il nome allineato a quello della manopola grande
+            deltaBtn->setBounds (k.removeFromTop (32));
+            seat (*rows[1], k, 104);
+            r.removeFromTop (gap);
+            meters = panel (r, "Riduzione per banda", Weight::bare);
         }
 
         void paintExtra (Graphics& g) override
         {
-            // riduzione di ogni banda (0..-30 dB); etichetta accesa quando nella banda c'e' voce (cancello aperto)
+            paintPanels (g);
+            if (! g.clipRegionIntersects (meters.expanded (8, 34))) return;
+            // riduzione di ogni banda (0..-30 dB), dall'alto verso il basso; nome acceso quando nella banda c'e' voce (cancello aperto)
             const int mask = p.openMask.load (std::memory_order_relaxed);
-            const float w = meters.getWidth() / (float) VoiceClean::numBands;
             for (int k = 0; k < VoiceClean::numBands; ++k)
             {
+                const int x0 = meters.getX() + meters.getWidth() * k / VoiceClean::numBands, x1 = meters.getX() + meters.getWidth() * (k + 1) / VoiceClean::numBands;
+                auto cell = meters.withX (x0).withWidth (x1 - x0);
                 const float db = p.bandDb[k].load (std::memory_order_relaxed);
-                const float frac = jlimit (0.0f, 1.0f, -db / 30.0f);
-                auto cell = Rectangle<float> (meters.getX() + w * (float) k, meters.getY(), w, meters.getHeight()).reduced (6.0f, 0.0f);
-                PluginLook::ledBar (g, cell.withHeight (8.0f), 1.0f - frac, 1.0f, frac);
                 const bool open = ((mask >> k) & 1) != 0;
-                g.setColour (open ? Palette::accentLight : Palette::textDim);
-                g.setFont (uiFont (11.0f, open ? Font::bold : Font::plain));
-                g.drawText (bandName (k) + "  " + String (db, 1) + " dB", cell.withTrimmedTop (10.0f).withHeight (13.0f), Justification::centred);
+                g.setColour (open ? EditorArt::measureLight() : Palette::text.withAlpha (0.8f));
+                g.setFont (numberFont (12.5f, open));
+                g.drawText (bandHz (k), cell.removeFromBottom (18), Justification::centred);
+                g.setColour (Palette::text);
+                g.setFont (numberFont (13.5f, true));
+                g.drawText (dbText (db), cell.removeFromTop (20), Justification::centred);
+                const auto bar = cell.toFloat().reduced (0.0f, 5.0f).withSizeKeepingCentre (22.0f, (float) cell.getHeight() - 10.0f);
+                const float shown = glide (bar, jlimit (0.0f, 1.0f, -db / 30.0f));
+                EditorArt::measureBar (g, bar, 1.0f - shown, 1.0f, true);
             }
-            g.setColour (Palette::textDim);
-            g.setFont (uiFont (12.0f));
-            g.drawText ("riduzione massima " + String (p.meterA.load(), 1) + " dB  -  latenza 0 ms",
-                        meters.withTrimmedTop (27.0f).withHeight (14.0f), Justification::centred);
         }
 
         void repaintChanged() override
@@ -58,25 +68,27 @@ namespace AuditionFx
             float key = (float) p.openMask.load (std::memory_order_relaxed);
             for (int k = 0; k < VoiceClean::numBands; ++k)
                 key += std::round (p.bandDb[k].load (std::memory_order_relaxed) * 10.0f) * (float) (k + 2) * 97.0f;
-            if (key != last) { last = key; repaint (meters.expanded (8.0f, 4.0f).getSmallestIntegerContainer()); }
+            if (key != last) { last = key; repaint (meters.withTop (meters.getY() - titleH + 6).expanded (6, 4)); }
         }
 
     private:
-        static String bandName (int k)
+        static constexpr float zeroAt = 0.12f, spanAt = 0.80f;   // riga dello 0 dB e altezza della scala, in parti del grafico
+        static constexpr float curveRange = 36.0f;   // fondo scala della curva di guadagno (dB)
+        static String bandHz (int k)
         {
-            static const char* names[] { "60 Hz", "180 Hz", "560 Hz", "1,7 kHz", "5,2 kHz", "16 kHz" };
+            static const char* names[] { "60 Hz", "180 Hz", "560 Hz", "1.7 kHz", "5.2 kHz", "16 kHz" };
             return names[jlimit (0, VoiceClean::numBands - 1, k)];
         }
 
         /** Curva del guadagno attuale dell'effetto (bande + filtro di bordo) sopra lo spettro, con i centri delle bande. */
         void drawCurve (Graphics& g, Rectangle<float> r, const std::function<float (float)>& xOf)
         {
-            const Colour violet (0xff9a5cff);
+            const auto curveCol = Colours::white;   // bianca come la curva di Equilibrio tonale: il viola e' lo spettro
             double vLin[VoiceClean::numBands];
             for (int k = 0; k < VoiceClean::numBands; ++k)
                 vLin[k] = std::pow (10.0, (double) p.bandDb[k].load (std::memory_order_relaxed) / 20.0);
             const double amt = jlimit (0.0, 1.0, (double) p.amount->get() / 100.0);
-            const float y0 = r.getY() + r.getHeight() * 0.20f, span = r.getHeight() * 0.62f, rangeDb = 36.0f;
+            const float y0 = r.getY() + r.getHeight() * zeroAt, span = r.getHeight() * spanAt, rangeDb = curveRange;
             auto yOf = [=] (double db) { return y0 + span * jlimit (0.0f, 1.0f, (float) -db / rangeDb); };
 
             Graphics::ScopedSaveState save (g);
@@ -94,13 +106,13 @@ namespace AuditionFx
             }
             fill.lineTo (xLast, y0);
             fill.closeSubPath();
-            g.setGradientFill (ColourGradient (violet.withAlpha (0.10f), 0.0f, y0, violet.withAlpha (0.38f), 0.0f, y0 + span, false));
+            g.setGradientFill (ColourGradient (curveCol.withAlpha (0.04f), 0.0f, y0, curveCol.withAlpha (0.14f), 0.0f, y0 + span, false));
             g.fillPath (fill);
             g.setColour (Palette::textDim.withAlpha (0.45f));
             g.drawHorizontalLine ((int) y0, jmax (r.getX(), xFirst), jmin (r.getRight(), xLast));
-            g.setColour (violet.withAlpha (0.35f + 0.5f * glow()));
+            g.setColour (curveCol.withAlpha (0.30f * glow()));
             g.strokePath (curve, PathStrokeType (4.0f, PathStrokeType::curved, PathStrokeType::rounded));
-            g.setColour (violet.brighter (0.3f));
+            g.setColour (curveCol.withAlpha (0.9f));
             g.strokePath (curve, PathStrokeType (1.8f, PathStrokeType::curved, PathStrokeType::rounded));
 
             // centri delle bande: punto acceso quando la banda e' aperta (voce), spento quando il cancello e' chiuso
@@ -110,19 +122,16 @@ namespace AuditionFx
                 const float x = xOf ((float) jmin (VoiceClean::k_FC[k], 20000.0));
                 const bool open = ((mask >> k) & 1) != 0;
                 auto dot = Rectangle<float> (8.0f, 8.0f).withCentre ({ x, y0 - 9.0f });
-                if (open) { g.setColour (Palette::accentLight.withAlpha (0.35f)); g.fillEllipse (dot.expanded (3.0f)); }
-                g.setColour (open ? Palette::accentLight : Palette::panelLight);
+                if (open) { g.setColour (EditorArt::measure().withAlpha (0.45f)); g.fillEllipse (dot.expanded (3.0f)); }
+                g.setColour (open ? EditorArt::measureLight() : Palette::panelLight);
                 g.fillEllipse (dot);
             }
-            g.setFont (uiFont (10.5f, Font::bold));
-            g.setColour (violet);
-            g.drawText ("GUADAGNO  0 / -" + String ((int) rangeDb) + " dB", r.reduced (8.0f, 5.0f), Justification::topRight);
         }
 
         VoiceClean& p;
         std::vector<Slider*> rows;
         ToggleButton* deltaBtn = nullptr;
-        Rectangle<float> meters;
+        Rectangle<int> meters;
         float last = std::numeric_limits<float>::quiet_NaN();
     };
     inline AudioProcessorEditor* VoiceClean::createEditor() { return new VoiceCleanEditor (*this); }

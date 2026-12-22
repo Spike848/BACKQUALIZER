@@ -198,7 +198,7 @@ namespace PresetIO
     {
         std::vector<AuditionTrack> result;
         auto xml = XmlDocument::parse (f);
-        if (xml == nullptr || ! xml->hasTagName ("sesx")) { error = "Non e' una sessione Audition (.sesx) valida"; return result; }
+        if (xml == nullptr || ! xml->hasTagName ("sesx")) { error = juce::String (u8"Non \u00e8 una sessione Audition (.sesx) valida"); return result; }
 
         auto* tracks = xml->getChildByName ("session") != nullptr ? xml->getChildByName ("session")->getChildByName ("tracks") : nullptr;
         if (tracks == nullptr) { error = "Nessuna traccia nella sessione"; return result; }
@@ -366,7 +366,7 @@ namespace PresetIO
         for (auto& s : t.plugins)
         {
             if (s->instance == nullptr) continue;
-            if (s->crashed.load()) { warnings.add (s->description.name + ": si e' bloccato, non esportato"); continue; }
+            if (s->crashed.load()) { warnings.add (s->description.name + juce::String (u8": si \u00e8 bloccato, non esportato")); continue; }
             if (auto* fx = dynamic_cast<AuditionFx::EffectBase*> (s->instance.get()); fx != nullptr && ! fx->info.audition)
             {
                 warnings.add (s->description.name + ": non esiste in Audition, non esportato");
@@ -392,7 +392,7 @@ namespace PresetIO
             bool chunkCrashed = false;
             auto chunk = toAuditionChunk (*s->instance, &chunkCrashed);
             if (chunkCrashed)
-                warnings.add (s->description.name + ": il plugin si e' bloccato leggendo lo stato (preset non salvato)");
+                warnings.add (s->description.name + juce::String (u8": il plugin si \u00e8 bloccato leggendo lo stato (preset non salvato)"));
             if (chunk.getSize() > 0)
                 c->createNewChildElement ("presetChunkData")->addTextElement (Base64::toBase64 (chunk.getData(), chunk.getSize()));
         }
@@ -582,7 +582,7 @@ namespace PresetIO
         auto crashedFail = [&fail, slot]
         {
             if (slot != nullptr) slot->crashed = true;
-            return fail ("il plugin si e' bloccato caricando il preset");
+            return fail (juce::String (u8"il plugin si \u00e8 bloccato caricando il preset"));
         };
         auto setState = [&p] (const void* d, int size)
         {
@@ -632,12 +632,12 @@ namespace PresetIO
             is.skipNextBytes (8);
             const int version = is.readInt();
             if (version < 1) return fail ("preset danneggiato");
-            if (version > bmpresetVersion) return fail ("preset creato da una versione piu' recente");
+            if (version > bmpresetVersion) return fail (juce::String (u8"preset creato da una versione pi\u00f9 recente"));
             const auto id = is.readString();
             const auto name = is.readString();
             const int64 size = is.readInt64();
             if (id != presetIdentity (p))
-                return fail ("il preset e' di un altro plugin (" + name + ")");
+                return fail (juce::String (u8"il preset \u00e8 di un altro plugin (") + name + ")");
             if (size <= 0 || size > is.getNumBytesRemaining() || size > (int64) std::numeric_limits<int>::max()) return fail ("preset danneggiato");
             const auto offset = (size_t) is.getPosition();
             return setState (static_cast<const char*> (data.getData()) + offset, (int) size) || crashedFail();
@@ -645,7 +645,7 @@ namespace PresetIO
 
         // .bmpreset vecchio (solo stato): caricato solo se appartiene a questo plugin
         if (isVST3 (p) && dynamic_cast<AuditionFx::EffectBase*> (&p) == nullptr)
-            return fail ("preset vecchio di un plugin VST3: non si puo' verificare di quale plugin sia (risalvalo)");
+            return fail (juce::String (u8"preset vecchio di un plugin VST3: non si pu\u00f2 verificare di quale plugin sia (risalvalo)"));
         if (! legacyStateMatches (p, data))
             return fail ("preset vecchio non compatibile con questo plugin");
         return setState (data.getData(), (int) data.getSize()) || crashedFail();

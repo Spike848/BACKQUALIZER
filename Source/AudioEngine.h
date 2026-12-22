@@ -886,7 +886,7 @@ public:
         if (failed)
         {
             (void) instance.release();   // distruggerlo potrebbe bloccare o mandare in crash il programma
-            error = "Il plugin si e' bloccato durante il caricamento";
+            error = juce::String (u8"Il plugin si \u00e8 bloccato durante il caricamento");
             return nullptr;
         }
 
@@ -1382,6 +1382,7 @@ private:
             if (testSamplesRemaining.compare_exchange_strong (remaining, next) && next == 0) testPosition = 0;
         }
 
+        if (uiWatching.load (std::memory_order_relaxed))   // spia L/R della barra di stato
         {
             auto* l = mb.getReadPointer (0);
             auto* r = mb.getReadPointer (1);
@@ -1581,6 +1582,7 @@ private:
         t.lastGainL = gL;
         t.lastGainR = gR;
 
+        if (! uiWatching.load (std::memory_order_relaxed)) return;   // solo misure da qui in poi: il suono e' gia' fatto
         // i meter ricevono solo valori finiti (un NaN resterebbe nel picco e nell'energia)
         const float mL = finiteOrZero (b.getMagnitude (0, 0, n));
         const float mR = finiteOrZero (b.getMagnitude (1, 0, n));
@@ -1595,6 +1597,7 @@ private:
     }
 public:
     static inline AnalysisTap analysisTap;   // analizzatore dell'interfaccia
+    static inline std::atomic<bool> uiWatching { true };   // la finestra principale si vede: servono livelli e campioni
     static inline DiagRecorder diag;         // registrazione di diagnosi (menu della traccia)
 private:
 

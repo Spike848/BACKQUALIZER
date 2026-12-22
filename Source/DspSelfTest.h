@@ -682,6 +682,97 @@ namespace DspSelfTest
                     << (std::abs (off) <= 3.0 ? "" : "  <-- FUORI") << (fin ? "" : "  VALORI NON VALIDI") << "\n";
             }
         }
+        // stabilita' sulle note: voce che oscilla sul confine tra due note, e ottave rilevate a tratti (voce graffiata)
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            auto fx = AuditionFx::create (AuditionFx::describe (*inf));
+            setParam (*fx, "key", 0.0f); setParam (*fx, "scale", 1.0f); setParam (*fx, "speed", 20.0f);
+            fx->setRateAndBufferSizeDetails (48000.0, 64);
+            fx->prepareToPlay (48000.0, 64);
+            auto* pcx = static_cast<AuditionFx::PitchCorrector*> (fx.get());
+            AudioBuffer<float> b (2, 64);
+            double ph = 0, last = 0, worst = 0, lastHz = 0;
+            int changes = 0, octaves = 0; float lastTarget = -1.0f;
+            for (int pos = 0; pos < 144000; pos += 64)
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    const double t = (pos + i) / 48000.0;
+                    // 0: 61 +-0,2 semitoni a 5 Hz (confine tra C e D); 1: 61,6 con cicli alterni accesi ogni 150 ms
+                    const double midi = mode == 0 ? 61.0 + 0.2 * std::sin (MathConstants<double>::twoPi * 5.0 * t) : 61.6;
+                    ph += 440.0 * std::pow (2.0, (midi - 69.0) / 12.0) / 48000.0;
+                    double s = 0; for (int k = 1; k <= 6; ++k) s += std::sin (MathConstants<double>::twoPi * ph * k) / (k * k);
+                    if (mode == 1) s += (0.5 + 0.5 * std::tanh (20.0 * std::sin (MathConstants<double>::twoPi * t / 0.3))) * 0.9 * std::sin (MathConstants<double>::pi * ph);
+                    b.setSample (0, i, (float) (0.1 * s)); b.setSample (1, i, (float) (0.1 * s));
+                }
+                fx->processBlock (b, midi);
+                const double c = pcx->currentCorrection(), hz = pcx->detectedHz();
+                const float tg = pcx->meterC.load();
+                if (pos > 24000)
+                {
+                    worst = jmax (worst, std::abs (c - last));
+                    if (tg >= 0 && lastTarget >= 0 && std::abs (tg - lastTarget) > 0.5f && std::abs (std::abs (tg - lastTarget) - 12.0f) > 0.5f) ++changes;
+                    if (hz > 0 && lastHz > 0 && std::abs (std::abs (std::log2 (hz / lastHz)) - 1.0) < 0.1) ++octaves;
+                }
+                last = c; if (tg >= 0) lastTarget = tg; if (hz > 0) lastHz = hz;
+            }
+            log << "Autotune, " << (mode == 0 ? "voce sul confine tra due note" : "ottave a tratti") << ": cambi di nota " << changes
+                << ", salti d'ottava del rilevatore " << octaves << ", scatto massimo della correzione " << String (worst, 3) << " semitoni"
+                << (changes <= 2 && worst < 0.2 ? "" : "  <-- INSTABILE") << "\n";
+        }
+        // acuti intatti mentre corregge: armonica a 13,2 kHz sopra una voce a 220 Hz +40 cent
+        {
+            auto fx = AuditionFx::create (AuditionFx::describe (*inf));
+            setParam (*fx, "speed", 0.0f);
+            fx->setRateAndBufferSizeDetails (48000.0, 64);
+            fx->prepareToPlay (48000.0, 64);
+            AudioBuffer<float> b (2, 64);
+            const double f = 220.0 * std::pow (2.0, 0.4 / 12.0), fo = 13200.0;
+            double ph = 0, re = 0, im = 0, sumW = 0; const int n0 = 24000, n1 = 72000;
+            for (int pos = 0; pos < n1; pos += 64)
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    ph += f / 48000.0;
+                    double s = 0; for (int k = 1; k <= 6; ++k) s += 0.15 * std::sin (MathConstants<double>::twoPi * ph * k) / (k * k);
+                    s += 0.02 * std::sin (MathConstants<double>::twoPi * ph * 60.0);
+                    b.setSample (0, i, (float) s); b.setSample (1, i, (float) s);
+                }
+                fx->processBlock (b, midi);
+                for (int i = 0; i < 64; ++i)
+                    if (const int t = pos + i; t >= n0)
+                    {
+                        const double wn = 0.5 - 0.5 * std::cos (MathConstants<double>::twoPi * (t - n0) / (n1 - n0)), a = MathConstants<double>::twoPi * fo * t / 48000.0;
+                        re += wn * b.getSample (0, i) * std::cos (a); im += wn * b.getSample (0, i) * std::sin (a); sumW += wn;
+                    }
+            }
+            const double dB = 20.0 * std::log10 (2.0 * std::sqrt (re * re + im * im) / sumW / 0.02 + 1e-9);
+            log << "Autotune, acuti durante la correzione: 13,2 kHz a " << String (dB, 2) << " dB"
+                << (std::abs (dB) < 0.3 ? "" : "  <-- ACUTI ALTERATI") << "\n";
+        }
+        // seconda armonica dominante (vocali aperte): l'ottava rilevata deve restare quella vera
+        {
+            auto fx = AuditionFx::create (AuditionFx::describe (*inf));
+            fx->setRateAndBufferSizeDetails (48000.0, 64);
+            fx->prepareToPlay (48000.0, 64);
+            auto* pcx = static_cast<AuditionFx::PitchCorrector*> (fx.get());
+            AudioBuffer<float> b (2, 64);
+            const double f = 220.0;
+            double ph = 0; int wrong = 0, total = 0;
+            for (int pos = 0; pos < 96000; pos += 64)
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    ph += f / 48000.0;
+                    double s = 0; for (int k = 1; k <= 6; ++k) s += (k % 2 == 0 ? 1.0 / k : 0.07) * std::sin (MathConstants<double>::twoPi * ph * k);
+                    b.setSample (0, i, (float) (0.2 * s)); b.setSample (1, i, (float) (0.2 * s));
+                }
+                fx->processBlock (b, midi);
+                if (pos > 12000) { ++total; if (std::abs (std::log2 (jmax (1.0, pcx->detectedHz()) / f)) > 0.05) ++wrong; }
+            }
+            log << "Autotune, seconda armonica dominante: ottava sbagliata nel " << String (100.0 * wrong / jmax (1, total), 1) << "% dei blocchi"
+                << (wrong * 50 < total ? "" : "  <-- OTTAVA SBAGLIATA") << "\n";
+        }
         // ritardo reale = dichiarato (rumore: niente voce, passa invariato) e stereo
         {
             auto fx = AuditionFx::create (AuditionFx::describe (*inf));
@@ -716,6 +807,269 @@ namespace DspSelfTest
             log << "Autotune, rumore (nessuna voce): latenza dichiarata " << L << " campioni (" << String (L / 48.0, 2) << " ms), differenza dall'ingresso ritardato "
                 << String (10.0 * std::log10 ((e + 1e-20) / (ee + 1e-20)), 1) << " dB" << (e < ee * 1e-4 ? "" : "  <-- RITARDO DIVERSO")
                 << "; L+R con canali opposti " << String (10.0 * std::log10 (side / (ee + 1e-20) + 1e-20), 1) << " dB (canali indipendenti: atteso molto basso)\n";
+        }
+        return log;
+    }
+
+    /** Controllo a tappeto di tutti gli effetti (--test-fx-audit): ogni comando mosso a meta' ascolto (click), NaN in
+        ingresso, buffer diversi, ritardo dichiarato contro quello vero, CPU. "solo" = nome di un effetto, vuoto = tutti. */
+    inline String fxAudit (const String& only)
+    {
+        String log;
+        const double sr = 48000.0, tp = MathConstants<double>::twoPi;
+        for (auto& info : AuditionFx::infos())
+        {
+            if (only.isNotEmpty() && ! String (info.name).containsIgnoreCase (only)) continue;
+            log << "\n== " << info.name << " ==\n";
+            auto fresh = [&] (double rate, int bs) { auto p = AuditionFx::create (AuditionFx::describe (info)); p->setRateAndBufferSizeDetails (rate, bs); p->prepareToPlay (rate, bs); return p; };
+            const auto low = [tp] (double t) { return (float) (0.25 * std::sin (tp * 70.0 * t) + 0.1 * std::sin (tp * 400.0 * t)); };
+            // 1) click: energia sopra 2,5 kHz attorno alla mossa, contro quella a regime prima e dopo
+            const int count = fresh (sr, 480)->getParameters().size();
+            struct Hit { String text; double db; };
+            std::vector<Hit> hits;
+            for (int allOn = 0; allOn < 2; ++allOn)
+                for (int k = 0; k < count; ++k)
+                {
+                    auto fx = fresh (sr, 480);
+                    if (allOn) for (auto* q : fx->getParameters()) if (dynamic_cast<AudioParameterBool*> (q) != nullptr) q->setValue (1.0f);
+                    auto* p = fx->getParameters()[k];
+                    const float def = p->getValue();
+                    std::vector<float> moves;
+                    if (auto* c = dynamic_cast<AudioParameterChoice*> (p)) { for (int i = 0; i < c->choices.size(); ++i) moves.push_back (c->convertTo0to1 ((float) i)); moves.push_back (def); }
+                    else if (dynamic_cast<AudioParameterBool*> (p) != nullptr) moves = { 1.0f - def, def };
+                    else moves = { 1.0f, 0.0f, def, 0.5f * (def + 1.0f) };
+                    AudioBuffer<float> b (2, 480); MidiBuffer mb;
+                    const int seg = 60;   // blocchi per mossa: 0,6 s
+                    AuditionFx::Biquad h = AuditionFx::Biquad::pass2 (sr, 2500.0, 0.7071, true);
+                    double z[4][2] {};
+                    std::vector<float> pk;   // picco sopra 2,5 kHz per blocco
+                    for (int blk = 0; blk < seg * (int) (moves.size() + 1); ++blk)
+                    {
+                        if (blk > 0 && blk % seg == 0) { p->setValueNotifyingHost (moves[(size_t) (blk / seg - 1)]); }
+                        for (int i = 0; i < 480; ++i) { const float v = low ((blk * 480 + i) / sr); b.setSample (0, i, v); b.setSample (1, i, 0.8f * v); }
+                        fx->processBlock (b, mb);
+                        double m = 0;
+                        for (int i = 0; i < 480; ++i) { double x = b.getSample (0, i); for (auto& s : z) { const double y = h.b0 * x + s[0]; s[0] = h.b1 * x - h.a1 * y + s[1]; s[1] = h.b2 * x - h.a2 * y; x = y; } m = jmax (m, std::abs (x)); }
+                        pk.push_back ((float) m);
+                    }
+                    double worst = 0; int wi = 0;
+                    for (int j = 0; j < (int) moves.size(); ++j)
+                    {
+                        const int at = (j + 1) * seg;
+                        double steady = 1.0e-9, now = 0;
+                        for (int i = 20; i < 58; ++i) steady = jmax (steady, (double) pk[(size_t) (at - seg + i)], (double) pk[(size_t) (at + i)]);
+                        for (int i = 0; i < 18; ++i) now = jmax (now, (double) pk[(size_t) (at + i)]);
+                        if (now > steady * 2.0 && now > worst) { worst = now; wi = j; }
+                    }
+                    const double db = 20.0 * std::log10 (worst + 1.0e-9);
+                    if (db > -66.0) hits.push_back ({ p->getName (40) + " (" + p->getText (wi > 0 ? moves[(size_t) wi - 1] : def, 20) + " -> " + p->getText (moves[(size_t) wi], 20) + (allOn ? ", tutto acceso)" : ")"), db });
+                }
+            std::sort (hits.begin(), hits.end(), [] (const Hit& a, const Hit& b) { return a.db > b.db; });
+            log << "comandi " << count << ", con click " << (int) hits.size() << "\n";
+            for (auto& x : hits) log << "  click " << String (x.db, 1) << " dBFS  " << x.text << "\n";
+            // 2) NaN per un blocco: dopo un secondo il suono deve essere tornato
+            auto rnd = [] { return Random (11); };
+            {
+                auto fx = fresh (sr, 480);
+                AudioBuffer<float> b (2, 480); MidiBuffer mb; double before = 0, after = 0; bool finite = true;
+                for (int blk = 0; blk < 400; ++blk)
+                {
+                    for (int i = 0; i < 480; ++i) { const float v = low ((blk * 480 + i) / sr); b.setSample (0, i, v); b.setSample (1, i, v); }
+                    if (blk == 200) b.setSample (0, 100, std::numeric_limits<float>::quiet_NaN());
+                    fx->processBlock (b, mb);
+                    for (int i = 0; i < 480; ++i) { const double v = b.getSample (0, i); if (! std::isfinite (v)) { if (blk > 210) finite = false; continue; } if (blk >= 100 && blk < 200) before += v * v; if (blk >= 300) after += v * v; }
+                }
+                log << "NaN: " << (finite ? "si riprende" : "RESTA ROTTO") << ", livello " << String (10.0 * std::log10 ((after + 1e-12) / (before + 1e-12)), 2) << " dB\n";
+            }
+            // 3) buffer da 64 e da 480: stesso suono
+            {
+                std::vector<float> o[2]; const int sizes[2] = { 64, 480 };
+                for (int v = 0; v < 2; ++v)
+                {
+                    auto fx = fresh (sr, sizes[v]); auto rr = rnd(); MidiBuffer mb; AudioBuffer<float> b (2, sizes[v]);
+                    for (int pos = 0; pos + sizes[v] <= 96000; pos += sizes[v])
+                    {
+                        for (int i = 0; i < sizes[v]; ++i) { const float x = low ((pos + i) / sr) + 0.02f * (rr.nextFloat() - 0.5f); b.setSample (0, i, x); b.setSample (1, i, x); }
+                        fx->processBlock (b, mb);
+                        for (int i = 0; i < sizes[v]; ++i) o[v].push_back (b.getSample (0, i));
+                    }
+                }
+                double d = 0, s = 1e-12; for (size_t i = 48000; i < jmin (o[0].size(), o[1].size()); ++i) { d += std::pow ((double) o[0][i] - o[1][i], 2.0); s += (double) o[1][i] * o[1][i]; }
+                log << "buffer 64 contro 480: differenza " << String (10.0 * std::log10 (d / s + 1e-15), 1) << " dB\n";
+            }
+            // 4) ritardo vero (correlazione su rumore) contro dichiarato, e CPU
+            for (double rate : { 44100.0, 48000.0, 96000.0 })
+            {
+                auto fx = fresh (rate, 256); auto rr = rnd(); MidiBuffer mb; AudioBuffer<float> b (2, 256);
+                const int n = 1 << 17; std::vector<float> in ((size_t) n * 2, 0.0f), out ((size_t) n * 2, 0.0f);
+                double cpu = 0;
+                for (int pos = 0; pos + 256 <= n; pos += 256)
+                {
+                    for (int i = 0; i < 256; ++i) { const float x = 0.1f * (rr.nextFloat() - 0.5f); in[(size_t) (pos + i)] = x; b.setSample (0, i, x); b.setSample (1, i, x); }
+                    const double t0 = Time::getMillisecondCounterHiRes(); fx->processBlock (b, mb); cpu += Time::getMillisecondCounterHiRes() - t0;
+                    for (int i = 0; i < 256; ++i) out[(size_t) (pos + i)] = b.getSample (0, i);
+                }
+                double bestC = 0, e = 1e-12, ei = 1e-12; int best = 0;
+                for (int i = n / 2; i < n / 2 + 24000; ++i) { e += (double) out[(size_t) i] * out[(size_t) i]; ei += (double) in[(size_t) i] * in[(size_t) i]; }
+                for (int lag = 0; lag < 9000; ++lag) { double c = 0; for (int i = n / 2; i < n / 2 + 24000; i += 1) c += (double) out[(size_t) i] * in[(size_t) (i - lag)]; if (std::abs (c) > bestC) { bestC = std::abs (c); best = lag; } }
+                log << String (rate, 0) << " Hz: ritardo dichiarato " << fx->getLatencySamples() << ", vero " << best << " (certezza " << String (bestC / std::sqrt (e * ei), 2) << "), CPU " << String (cpu / (n / rate * 1000.0) * 100.0, 2) << " %\n";
+            }
+        }
+        return log;
+    }
+
+    /** EQ, compressore a banda singola, de-esser e riduzione rumore: controlli mossi senza click (anche con buffer
+        piccoli), curva e distorsione del compressore, progetti vecchi invariati, conversione di frequenza pulita. */
+    inline String coreEffectsTest()
+    {
+        String log;
+        auto make = [] (AuditionFx::Kind k) -> std::unique_ptr<AudioPluginInstance>
+        {
+            for (auto& i : AuditionFx::infos()) if (i.kind == k) return AuditionFx::create (AuditionFx::describe (i));
+            return nullptr;
+        };
+        using Sig = std::function<double (double)>;
+        using Move = std::function<void (AudioPluginInstance&)>;
+        auto run = [] (AudioPluginInstance& fx, double sr, int bs, double secs, const Sig& sig, double moveAt, const Move& move)
+        {
+            fx.setRateAndBufferSizeDetails (sr, bs);
+            fx.prepareToPlay (sr, bs);
+            AudioBuffer<float> b (2, bs);
+            MidiBuffer mb;
+            std::vector<float> o;
+            bool moved = false;
+            for (int pos = 0; pos < (int) (secs * sr); pos += bs)
+            {
+                if (! moved && moveAt > 0 && pos >= moveAt * sr) { move (fx); moved = true; }
+                for (int i = 0; i < bs; ++i) { const float v = (float) sig ((pos + i) / sr); b.setSample (0, i, v); b.setSample (1, i, v); }
+                fx.processBlock (b, mb);
+                for (int i = 0; i < bs; ++i) o.push_back (b.getSample (0, i));
+            }
+            return o;
+        };
+        const double tp = MathConstants<double>::twoPi;
+        // click: picco sopra 2,5 kHz (tre passa-alto in serie) attorno alla mossa; il segnale ha solo 70 e 400 Hz
+        auto clickDb = [] (const std::vector<float>& o, double sr, double at)
+        {
+            AuditionFx::Biquad h = AuditionFx::Biquad::pass2 (sr, 2500.0, 0.7071, true);
+            double s[4][2] {}, pk = 0.0;
+            for (size_t i = 0; i < o.size(); ++i)
+            {
+                double x = o[i];
+                for (auto& z : s) { const double y = h.b0 * x + z[0]; z[0] = h.b1 * x - h.a1 * y + z[1]; z[1] = h.b2 * x - h.a2 * y; x = y; }
+                if (i > (size_t) (at * sr) - 200 && i < (size_t) ((at + 0.1) * sr)) pk = jmax (pk, std::abs (x));
+            }
+            return 20.0 * std::log10 (pk + 1.0e-9);
+        };
+        auto reportAt = [&log] (const String& what, double db, double limit)
+        { log << what << ": click " << String (db, 1) << " dBFS" << (db < limit ? "" : "  <-- CLICK") << "\n"; };
+        const Sig low = [tp] (double t) { return 0.25 * std::sin (tp * 70.0 * t) + 0.1 * std::sin (tp * 400.0 * t); };
+        auto report = [&log] (const String& what, double db)
+        { log << what << ": click " << String (db, 1) << " dBFS" << (db < -80.0 ? "" : "  <-- CLICK") << "\n"; };
+        for (int bs : { 64, 480 })
+        {
+            auto eq = make (AuditionFx::Kind::parametricEQ);
+            setParam (*eq, "b1On", 1.0f); setParam (*eq, "b1Freq", 80.0f); setParam (*eq, "b1Gain", 12.0f);
+            report ("EQ, banda da +12 a -12 dB, buffer " + String (bs), clickDb (run (*eq, 48000.0, bs, 1.5, low, 1.0, [] (AudioPluginInstance& f) { setParam (f, "b1Gain", -12.0f); }), 48000.0, 1.0));
+            auto co = make (AuditionFx::Kind::compressor);
+            report ("Compressore, guadagno da 0 a -12 dB, buffer " + String (bs), clickDb (run (*co, 48000.0, bs, 1.5, low, 1.0, [] (AudioPluginInstance& f) { setParam (f, "gain", -12.0f); }), 48000.0, 1.0));
+        }
+        {
+            // de-esser: "s" fissa a 7 kHz, si passa a "Tutto il segnale". Il salto massimo tra campioni non deve crescere
+            auto de = make (AuditionFx::Kind::deesser);
+            const auto o = run (*de, 48000.0, 64, 1.5, [tp] (double t) { return 0.2 * std::sin (tp * 200.0 * t) + 0.02 * std::sin (tp * 7000.0 * t); }, 1.0,
+                                [] (AudioPluginInstance& f) { setParam (f, "listen", 1.0f); });
+            double before = 0, at = 0;
+            for (size_t i = 40000; i < 52000; ++i) { const double d = std::abs ((double) o[i] - o[i - 1]); (i < 47900 ? before : at) = jmax (i < 47900 ? before : at, d); }
+            log << "De-esser, ascolto acceso: salto massimo " << String (at / before, 2) << " volte quello di prima" << (at < before * 1.3 ? "" : "  <-- CLICK") << "\n";
+        }
+        {
+            // voce profonda: guadagno e intensita' a zero senza click; voce a 70 Hz senza ruvidita' (energia fuori dalle armoniche)
+            auto vp = make (AuditionFx::Kind::deepener);
+            reportAt ("Voce profonda, guadagno da 0 a -12 dB", clickDb (run (*vp, 48000.0, 480, 1.5, low, 1.0, [] (AudioPluginInstance& f) { setParam (f, "gain", -12.0f); }), 48000.0, 1.0), -60.0);
+            auto vz = make (AuditionFx::Kind::deepener);
+            setParam (*vz, "amount", 50.0f);
+            reportAt ("Voce profonda, intensita' da 50 a 0%", clickDb (run (*vz, 48000.0, 480, 1.5, low, 1.0, [] (AudioPluginInstance& f) { setParam (f, "amount", 0.0f); }), 48000.0, 1.0), -60.0);
+            auto vg = make (AuditionFx::Kind::deepener);
+            setParam (*vg, "amount", 50.0f);
+            const auto o = run (*vg, 48000.0, 480, 3.5, [tp] (double t) { double s = 0; for (int k = 1; k <= 20; ++k) s += std::sin (tp * 70.0 * k * t + 0.7 * k * k) / k; return 0.12 * s; }, -1.0, {});
+            const double f0 = 70.0 * std::pow (2.0, -0.5 / 12.0); const int n0 = 48000, len = 96000;
+            double tot = 0, sw = 0, harm = 0;
+            for (int i = 0; i < len; ++i) { const double w = 0.5 - 0.5 * std::cos (tp * i / len), x = w * o[(size_t) (n0 + i)]; tot += x * x; sw += w * w; }
+            for (int k = 1; k <= 20; ++k)
+            {
+                double re = 0, im = 0;
+                for (int i = 0; i < len; ++i) { const double w = 0.5 - 0.5 * std::cos (tp * i / len), a = tp * f0 * k * i / 48000.0; re += w * o[(size_t) (n0 + i)] * std::cos (a); im += w * o[(size_t) (n0 + i)] * std::sin (a); }
+                harm += 0.5 * (re * re + im * im) * 4.0 / ((double) len * len * 0.25) * sw;
+            }
+            const double rough = 10.0 * std::log10 (std::abs (tot - harm) / tot + 1e-9);
+            log << "Voce profonda, voce a 70 Hz: ruvidita' " << String (rough, 1) << " dB" << (rough < -35.0 ? "" : "  <-- RUVIDA") << "\n";
+        }
+        // compressore: seno a -8 dBFS, soglia -20, 4:1 -> uscita -17 dBFS senza distorsione
+        for (double f : { 60.0, 200.0 })
+        {
+            auto co = make (AuditionFx::Kind::compressor);
+            setParam (*co, "threshold", -20.0f); setParam (*co, "ratio", 4.0f); setParam (*co, "attack", 1.0f); setParam (*co, "release", 30.0f);
+            const auto o = run (*co, 48000.0, 480, 2.0, [tp, f] (double t) { return 0.398107 * std::sin (tp * f * t); }, -1.0, {});
+            double re = 0, im = 0, e = 0; const int n0 = 48000, len = 48000;   // cicli interi: altrimenti la misura stessa sembra distorsione
+            for (int i = 0; i < len; ++i) { const double a = tp * f * (n0 + i) / 48000.0, x = o[(size_t) (n0 + i)]; re += x * std::sin (a); im += x * std::cos (a); }
+            re *= 2.0 / len; im *= 2.0 / len;
+            for (int i = 0; i < len; ++i) { const double a = tp * f * (n0 + i) / 48000.0, d = o[(size_t) (n0 + i)] - re * std::sin (a) - im * std::cos (a); e += d * d; }
+            const double amp = std::sqrt (re * re + im * im), out = 20.0 * std::log10 (amp), thd = 10.0 * std::log10 (2.0 * e / len / (amp * amp) + 1e-14);
+            log << "Compressore a " << String (f, 0) << " Hz: uscita " << String (out, 2) << " dBFS (attesa -17), distorsione " << String (thd, 1) << " dB"
+                << (std::abs (out + 17.0) < 0.1 && thd < -80.0 ? "" : "  <-- FUORI CURVA O DISTORTO") << "\n";
+        }
+        {
+            // progetto salvato prima del rilevatore pulito: resta classico
+            auto co = make (AuditionFx::Kind::compressor);
+            XmlElement x ("BMLIVE_AUDITIONFX");
+            x.setAttribute ("threshold", -30.0);
+            MemoryBlock mb; AudioProcessor::copyXmlToBinary (x, mb);
+            co->setStateInformation (mb.getData(), (int) mb.getSize());
+            auto isClean = [] (AudioPluginInstance& f) { for (auto* q : f.getParameters()) if (q->getName (64) == "Rilevatore pulito") return q->getValue() > 0.5f; return false; };
+            const bool oldClassic = ! isClean (*co);
+            // un progetto nuovo invece lo conserva acceso
+            auto c1 = make (AuditionFx::Kind::compressor), c2 = make (AuditionFx::Kind::compressor);
+            MemoryBlock now; c1->getStateInformation (now);
+            c2->setStateInformation (now.getData(), (int) now.getSize());
+            log << "Compressore: progetto vecchio " << (oldClassic ? "classico" : "pulito") << ", progetto nuovo " << (isClean (*c2) ? "pulito" : "classico")
+                << (oldClassic && isClean (*c2) ? "" : "  <-- RILEVATORE SBAGLIATO") << "\n";
+        }
+        {
+            // misure IN e OUT della finestra: picco vero per canale (seno a -12 dBFS a sinistra, -30 a destra, guadagno -6)
+            auto w = make (AuditionFx::Kind::wider);
+            setParam (*w, "gain", -6.0f); setParam (*w, "width", 100.0f);
+            auto* e = static_cast<AuditionFx::EffectBase*> (w.get());
+            w->prepareToPlay (48000.0, 480);
+            ++e->editorsOpen;
+            AudioBuffer<float> b (2, 480); MidiBuffer mb;
+            for (int blk = 0; blk < 100; ++blk)
+            {
+                if (blk == 50) for (auto* a : { &e->chIn[0], &e->chIn[1], &e->chOut[0], &e->chOut[1] }) a->store (0.0f);
+                for (int i = 0; i < 480; ++i) { const double s = std::sin (tp * 1000.0 * (blk * 480 + i) / 48000.0); b.setSample (0, i, (float) (0.251189 * s)); b.setSample (1, i, (float) (0.0316228 * s)); }
+                w->processBlock (b, mb);
+            }
+            --e->editorsOpen;
+            auto d = [] (std::atomic<float>& a) { return Decibels::gainToDecibels (a.load(), -100.0f); };
+            const float l = d (e->chIn[0]), r = d (e->chIn[1]), o = d (e->chOut[0]);
+            log << "Misure IN/OUT: IN S " << String (l, 2) << " (atteso -12), IN D " << String (r, 2) << " (atteso -30), OUT S " << String (o, 2) << " (atteso -18)"
+                << (std::abs (l + 12.0f) < 0.1f && std::abs (r + 30.0f) < 0.1f && std::abs (o + 18.0f) < 0.3f ? "" : "  <-- MISURA FALSA") << "\n";
+        }
+        // riduzione rumore a 44,1 e 96 kHz: 15 kHz intatti e ritardo vero = dichiarato (motore spettrale, intensita' leggera)
+        for (double sr : { 44100.0, 96000.0 })
+        {
+            auto nr = make (AuditionFx::Kind::denoise);
+            setParam (*nr, "engine", 2.0f); setParam (*nr, "intensity", 0.0f);
+            const auto o = run (*nr, sr, 256, 3.0, [tp] (double t) { return 0.05 * std::sin (tp * 1000.0 * t) + 0.05 * std::sin (tp * 15000.0 * t); }, -1.0, {});
+            auto level = [&] (double f)
+            {
+                double re = 0, im = 0, sw = 0; const int n0 = (int) (2.0 * sr), len = (int) (0.9 * sr);
+                for (int i = 0; i < len; ++i) { const double w = 0.5 - 0.5 * std::cos (tp * i / len), a = tp * f * i / sr; re += w * o[(size_t) (n0 + i)] * std::cos (a); im += w * o[(size_t) (n0 + i)] * std::sin (a); sw += w; }
+                return 20.0 * std::log10 (2.0 * std::sqrt (re * re + im * im) / sw / 0.05 + 1e-9);
+            };
+            const double diff = level (15000.0) - level (1000.0), alias = level (sr < 48000.0 ? 48000.0 - 44100.0 + 15000.0 : 17000.0);
+            log << "Riduzione rumore a " << String (sr, 0) << " Hz: 15 kHz rispetto a 1 kHz " << String (diff, 2) << " dB, sporco " << String (alias, 1) << " dB"
+                << (std::abs (diff) < 0.5 ? "" : "  <-- ACUTI PERSI") << "\n";
         }
         return log;
     }
@@ -1183,6 +1537,8 @@ namespace DspSelfTest
         log << switchTest();
         mark ("Voce profonda");
         log << "\n== Voce profonda ==\n" << voiceDeepenerTest();
+        mark ("EQ, compressore, de-esser, riduzione rumore");
+        log << "\n== EQ, compressore, de-esser, riduzione rumore ==\n" << coreEffectsTest();
         mark ("Autotune");
         log << "\n== Autotune ==\n" << pitchCorrectorTest();
         mark ("Restauro voce");

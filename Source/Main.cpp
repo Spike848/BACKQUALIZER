@@ -1,5 +1,5 @@
 #include <JuceHeader.h>
-bool captureWindowToPng (void* nativeHandle, const juce::File& png);   // in fondo al file (serve windows.h)
+bool captureWindowToPng (void* nativeHandle, const juce::File& png, bool withFrame = false);   // in fondo al file (serve windows.h)
 #if JUCE_WINDOWS
  extern "C" __declspec(dllimport) long __stdcall SetCurrentProcessExplicitAppUserModelID (const wchar_t*);
  #pragma comment(lib, "shell32.lib")
@@ -11,6 +11,10 @@ bool captureWindowToPng (void* nativeHandle, const juce::File& png);   // in fon
 #include "UiSelfTest.h"
 #include "StartupTest.h"
 #include "PluginProbe.h"
+#include "DialogsTest.h"
+#include "InteractionTest.h"
+#include "StripTest.h"
+#include "BackgroundTest.h"
 
 class BackqualizerApp : public juce::JUCEApplication
 {
@@ -77,6 +81,8 @@ public:
             });
             return;
         }
+        // le prove che muovono comandi e fanno foto contano come finestra in uso; le misure in secondo piano decidono da sole
+        if (args[0].startsWith ("--test-") && args[0] != "--test-background") { bqTestActivity = true; bqTestActiveWindow = (void*) -1; }
         if (args[0] == "--test-devices")
         {
             juce::AudioDeviceManager dm;
@@ -139,6 +145,24 @@ public:
             quit();
             return;
         }
+        if (args[0] == "--test-dialogs" && args.size() >= 2)
+        {
+            DialogsTest::run (juce::File (args[1].unquoted()));
+            quit();
+            return;
+        }
+        if (args[0] == "--test-interaction" && args.size() >= 2)   // mouse e tastiera sintetici su tutti i comandi: vedi InteractionTest.h
+        {
+            InteractionTest::run (juce::File (args[1].unquoted()), args.size() > 2 ? args[2].unquoted() : juce::String());
+            quit();
+            return;
+        }
+        if (args[0] == "--test-strips" && args.size() >= 2)
+        {
+            StripTest::run (juce::File (args[1].unquoted()));
+            quit();
+            return;
+        }
         if (args[0] == "--test-ui")
         {
             const juce::File dir (args[1].unquoted());
@@ -154,6 +178,24 @@ public:
             // codice d'uscita 1 se un controllo con soglia e' fallito (righe segnate "<--" o protezione crash non scattata)
             setApplicationReturnValue (log.contains ("<--") || log.contains ("NON rilevato") ? 1 : 0);
             quit();
+            return;
+        }
+        if (args[0] == "--test-fx-audit" && args.size() >= 2)
+        {
+            juce::File (args[1].unquoted()).replaceWithText (DspSelfTest::fxAudit (args.size() > 2 ? args[2].unquoted() : juce::String()));
+            quit();
+            return;
+        }
+        if (args[0] == "--test-background" && args.size() >= 2)   // CPU e GPU nei vari stati della finestra: vedi BackgroundTest.h
+        {
+            MainComponent::previewMode = MainComponent::benchLive = true;
+            mainWindow = std::make_unique<MainWindow> (false);
+            bqTestNoActivate (mainWindow->getWindowHandle());
+            mainWindow->setVisible (true);
+            auto* mc = dynamic_cast<MainComponent*> (dynamic_cast<ScaledContent*> (mainWindow->getContentComponent())->getContent());
+            background = std::make_unique<BackgroundTest> (*mainWindow, *mc, juce::File (args[1].unquoted()), args.size() > 2 ? args[2].unquoted() : juce::String(),
+                                                           [this] { background = nullptr; mainWindow = nullptr; quit(); });
+            background->onState = [] (void* front) { bqTestActivity = true; bqTestActiveWindow = front; };   // se ne accorge da sola: si misura anche quanto ci mette
             return;
         }
         if (args[0] == "--test-ui-live" && args.size() >= 3)
@@ -343,6 +385,7 @@ public:
                                       juce::roundToInt (16.0 * scale));
             setIconImage (img, img);
             setIconTooltip ("BACKQUALIZER");
+            bqParkWindow (getWindowHandle());   // la finestra di servizio dell'icona non deve seguire i quadri dello schermo
         }
 
         void mouseDown (const juce::MouseEvent& e) override
@@ -803,6 +846,8 @@ public:
         shotWin->setContentNonOwned (ed, true);
         shotWin->setTopLeftPosition (40, 40);
         shotWin->setVisible (true);
+        bqTestActivity = true; bqTestActiveWindow = shotWin->getWindowHandle();   // fotogrammi pieni anche se non ha il fuoco
+        WindowActivity::recheckNow();
         liveStop = false;
         liveThread = std::thread ([this]
         {
@@ -1036,10 +1081,10 @@ public:
             setSize (juce::jmax (480, juce::jmin (1500, area.getWidth() - 40)),
                      juce::jmax (260, juce::jmin (860, area.getHeight() - 60)));
             setResizable (true, false);
-            setResizeLimits (480, 260, 10000, 10000);
+            setResizeLimits (760, 260, 10000, 10000);   // sotto 760 i pulsanti riduci/ingrandisci/chiudi uscivano dalla vista
             setTitleBarButtonsRequired (0, false);
             centreWithSize (getWidth(), getHeight());
-            if (startVisible) setVisible (true);
+            if (startVisible) setVisible (true); else park();
             applyIcon();
             DarkTitleBar::apply (*this);
         }
@@ -1069,6 +1114,24 @@ public:
             if (auto* sc = dynamic_cast<ScaledContent*> (getContentComponent())) return sc->keyPressed (k);
             return false;
         }
+
+        /** Nella tray la finestra sta fuori da ogni schermo: cosi' JUCE non sveglia il programma a ogni quadro del monitor.
+            Quando torna riprende posto e misura di prima. */
+        void setVisible (bool shouldBeVisible) override
+        {
+            if (shouldBeVisible && parked) { parked = false; setBounds (parkedBounds); }
+            DocumentWindow::setVisible (shouldBeVisible);
+            if (! shouldBeVisible) park();
+        }
+        void park()
+        {
+            if (parked || isVisible() || getPeer() == nullptr) return;
+            parkedBounds = getBounds();
+            parked = true;
+            setTopLeftPosition (-30000, -30000);
+        }
+        juce::Rectangle<int> parkedBounds;
+        bool parked = false;
 
         void showAndFocus()
         {
@@ -1138,6 +1201,7 @@ public:
 
 private:
     std::unique_ptr<MainWindow> mainWindow;
+    std::unique_ptr<BackgroundTest> background;
     std::unique_ptr<TrayIcon> trayIcon;
     std::unique_ptr<ScaledContent> snapHolder;
     bool bubbleShown = false;
@@ -1158,6 +1222,9 @@ namespace bqwin
 extern "C"
 {
     __declspec(dllimport) int __stdcall GetClientRect (void*, bqwin::Rect*);
+    __declspec(dllimport) int __stdcall GetWindowRect (void*, bqwin::Rect*);
+    __declspec(dllimport) void* __stdcall GetWindowDC (void*);
+    __declspec(dllimport) int __stdcall BitBlt (void*, int, int, int, int, void*, int, int, unsigned long);
     __declspec(dllimport) void* __stdcall GetDC (void*);
     __declspec(dllimport) int __stdcall ReleaseDC (void*, void*);
     __declspec(dllimport) int __stdcall PrintWindow (void*, void*, unsigned int);
@@ -1168,19 +1235,42 @@ extern "C"
     __declspec(dllimport) int __stdcall DeleteDC (void*);
     __declspec(dllimport) int __stdcall GetDIBits (void*, void*, unsigned int, unsigned int, void*, bqwin::BmpInfo*, unsigned int);
 }
-bool captureWindowToPng (void* hwnd, const juce::File& png)
+namespace bqwin
 {
-    bqwin::Rect rc {}; GetClientRect (hwnd, &rc);
+    struct MemoryCounters { unsigned long cb, faults; size_t peakWorkingSet, workingSet, peakPaged, paged, peakNonPaged, nonPaged, pagefile, peakPagefile, privateBytes; };
+}
+extern "C"
+{
+    __declspec(dllimport) void* __stdcall GetCurrentProcess();
+    __declspec(dllimport) int __stdcall GetProcessHandleCount (void*, unsigned long*);
+    __declspec(dllimport) unsigned long __stdcall GetGuiResources (void*, unsigned long);
+    __declspec(dllimport) int __stdcall K32GetProcessMemoryInfo (void*, bqwin::MemoryCounters*, unsigned long);
+}
+bool processUsage (juce::int64& privateBytes, int& gdi, int& user, int& handles)
+{
+    bqwin::MemoryCounters m {}; m.cb = sizeof (m);
+    unsigned long n = 0;
+    if (! K32GetProcessMemoryInfo (GetCurrentProcess(), &m, sizeof (m)) || ! GetProcessHandleCount (GetCurrentProcess(), &n)) return false;
+    privateBytes = (juce::int64) m.privateBytes; handles = (int) n;
+    gdi = (int) GetGuiResources (GetCurrentProcess(), 0); user = (int) GetGuiResources (GetCurrentProcess(), 1);
+    return true;
+}
+bool captureWindowToPng (void* hwnd, const juce::File& png, bool withFrame)
+{
+    bqwin::Rect rc {};
+    if (withFrame) GetWindowRect (hwnd, &rc); else GetClientRect (hwnd, &rc);
     const int w = (int) (rc.r - rc.l), h = (int) (rc.b - rc.t);
     if (w <= 0 || h <= 0) return false;
-    void* wdc = GetDC (hwnd); void* mdc = CreateCompatibleDC (wdc);
+    const bool fromScreen = png.getFileName().contains ("_schermo");   // copia dallo schermo: angoli e ombra li disegna Windows
+    void* wdc = fromScreen ? GetDC (nullptr) : withFrame ? GetWindowDC (hwnd) : GetDC (hwnd); void* mdc = CreateCompatibleDC (wdc);
     void* bmp = CreateCompatibleBitmap (wdc, w, h);
     void* old = SelectObject (mdc, bmp);
-    PrintWindow (hwnd, mdc, 1 | 2);   // solo l'area interna, anche il contenuto disegnato dalla GPU
+    if (fromScreen) BitBlt (mdc, 0, 0, w, h, wdc, rc.l, rc.t, 0x00CC0020);
+    else PrintWindow (hwnd, mdc, withFrame ? 2 : 1 | 2);   // solo l'area interna, anche il contenuto disegnato dalla GPU
     bqwin::BmpInfo bi {}; bi.h.size = sizeof (bi.h); bi.h.w = w; bi.h.h = -h; bi.h.planes = 1; bi.h.bits = 32; bi.h.compr = 0;
     std::vector<juce::uint32> px ((size_t) (w * h));
     GetDIBits (mdc, bmp, 0, (unsigned int) h, px.data(), &bi, 0);
-    SelectObject (mdc, old); DeleteObject (bmp); DeleteDC (mdc); ReleaseDC (hwnd, wdc);
+    SelectObject (mdc, old); DeleteObject (bmp); DeleteDC (mdc); ReleaseDC (fromScreen ? nullptr : hwnd, wdc);
     juce::Image img (juce::Image::ARGB, w, h, false);
     for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) img.setPixelAt (x, y, juce::Colour (px[(size_t) (y * w + x)] | 0xff000000u));
     png.deleteFile();
@@ -1188,5 +1278,6 @@ bool captureWindowToPng (void* hwnd, const juce::File& png)
     return juce::PNGImageFormat().writeImageToStream (img, os);
 }
 #else
-bool captureWindowToPng (void*, const juce::File&) { return false; }
+bool captureWindowToPng (void*, const juce::File&, bool) { return false; }
+bool processUsage (juce::int64& m, int& g, int& u, int& h) { m = 0; g = u = h = 0; return false; }
 #endif

@@ -241,7 +241,7 @@
             return setConfig (f.loadFileAsString(), f.getParentDirectory(), f.getFileName());
         }
 
-        std::shared_ptr<ApoProgram> getProgram() const { const SpinLock::ScopedLockType sl (progLock); return program; }
+        std::shared_ptr<ApoProgram> getProgram() const { const SpinLock::ScopedLockType sl (progLock); return hasNext ? next.prog : cur.prog; }
         /** Avvisi dell'ultima ricostruzione (copia sotto lock: rebuild puo' girare sul thread audio in prepareToPlay). */
         StringArray getWarnings() const { const ScopedLock sl (configLock); return lastWarnings; }
 
@@ -253,6 +253,10 @@
                 fadeBuf.setSize (2, jmax (4096, bs));
                 dsp::ProcessSpec spec { sr, (uint32) jmax (1, bs), 1 };
                 for (auto& c : conv) { c.reset(); c.prepare (spec); }
+                const SpinLock::ScopedLockType sl (progLock);
+                gainDb.reset();
+                fadeLen = jmax (1, (int) std::lround (0.012 * sr));
+                for (auto& m : firPos) m = -1;
             }
             rebuild (false, true);   // riusa le copie degli Include gia' lette: niente I/O su disco qui
         }
@@ -262,41 +266,62 @@
             // lock pieno (non "try"): il message thread lo tiene solo per scambiare due puntatori,
             // cosi' l'EQ non salta mai un blocco mentre si cambia configurazione
             const SpinLock::ScopedLockType sl (progLock);
-            if (program == nullptr) return;
+            if (cur.prog == nullptr) return;
             const int nc = jmin (2, b.getNumChannels()), n = b.getNumSamples();
-            // configurazione appena cambiata: per un blocco suonano la catena vecchia (col suo stato) e la nuova
-            // in dissolvenza, come nell'EQ parametrico (niente click). La FIR sfuma da sola (dsp::Convolution).
-            const bool fade = fadePending && prevProgram != nullptr && n <= fadeBuf.getNumSamples();
-            fadePending = false;
-            const double out = outGain->get();
+            // configurazione cambiata: per 12 ms suonano la catena vecchia (col suo stato) e la nuova in dissolvenza,
+            // con qualsiasi buffer. Una arrivata nel frattempo aspetta la fine. La FIR sfuma da sola (dsp::Convolution).
+            if (fadePos < 0 && hasNext) { std::swap (prev, cur); std::swap (cur, next); hasNext = false; fadePos = 0; }
+            const bool room = n <= fadeBuf.getNumSamples(), fade = fadePos >= 0 && prev.prog != nullptr && room;
+            const double out = outGain->get(), ks = coef (glideMs, sampleRate.load());
+            const bool moving = gainDb.start (out);
+            const Glide gain0 = gainDb;   // ogni canale (e la catena vecchia) ripercorre la stessa curva
+            // guadagno prima della FIR: tutto lineare, stesso risultato, e la dissolvenza include il preamp
+            auto applyGain = [&] (float* d, double chDb)
+            {
+                gainDb = gain0;
+                if (! moving) { FloatVectorOperations::multiply (d, (float) fromDb (chDb + out), n); return; }
+                for (int i = 0; i < n; ++i) { gainDb.step (out, ks); d[i] *= (float) fromDb (chDb + gainDb.v); }
+            };
             for (int c = 0; c < nc; ++c)
             {
                 auto* d = b.getWritePointer (c);
                 if (fade) fadeBuf.copyFrom (c, 0, d, n);
-                // guadagno prima della FIR: tutto lineare, stesso risultato, e la dissolvenza include il preamp
-                runFilters (d, n, program->ch[c].filters, states[c]);
-                FloatVectorOperations::multiply (d, (float) fromDb (program->ch[c].gainDb + out), n);
+                runFilters (d, n, cur.prog->ch[c].filters, cur.states[c]);
+                applyGain (d, cur.prog->ch[c].gainDb);
                 if (fade)
                 {
                     auto* o = fadeBuf.getWritePointer (c);
-                    runFilters (o, n, prevProgram->ch[c].filters, prevStates[c]);
-                    FloatVectorOperations::multiply (o, (float) fromDb (prevProgram->ch[c].gainDb + out), n);
-                    const float step = 1.0f / (float) jmax (1, n);
-                    for (int i = 0; i < n; ++i) d[i] = o[i] + (float) (i + 1) * step * (d[i] - o[i]);
+                    runFilters (o, n, prev.prog->ch[c].filters, prev.states[c]);
+                    applyGain (o, prev.prog->ch[c].gainDb);
+                    for (int i = 0; i < n; ++i) d[i] = o[i] + fadeWeight (fadePos + i, fadeLen) * (d[i] - o[i]);
                 }
-                // FIR appena riattivata: svuota i buffer rimasti dall'ultima volta (reset() non alloca)
-                const bool fOn = firOn[c];
-                if (fOn && ! firWasOn[c]) conv[c].reset();
-                firWasOn[c] = fOn;
-                if (fOn)
+                // FIR accesa o spenta: entra ed esce in dissolvenza (firPos = 0 spenta .. fadeLen tutta accesa)
+                const bool fOn = cur.fir[c];
+                auto& pos = firPos[c];
+                if (pos < 0 || ! room) pos = fOn ? fadeLen : 0;
+                if (fOn && pos == 0) conv[c].reset();   // riattivata: via i buffer rimasti dall'ultima volta (reset() non alloca)
+                if (fOn || pos > 0)
                 {
+                    const bool mixing = pos != (fOn ? fadeLen : 0);
+                    if (mixing) fadeBuf.copyFrom (c, 0, d, n);
                     float* chans[1] = { d };
                     dsp::AudioBlock<float> blk (chans, 1, (size_t) n);
                     conv[c].process (dsp::ProcessContextReplacing<float> (blk));
+                    if (mixing)
+                    {
+                        const auto* dry = fadeBuf.getReadPointer (c);
+                        for (int i = 0; i < n; ++i)
+                        {
+                            pos = jlimit (0, fadeLen, pos + (fOn ? 1 : -1));
+                            d[i] = dry[i] + (pos > 0 ? fadeWeight (pos - 1, fadeLen) : 0.0f) * (d[i] - dry[i]);
+                        }
+                    }
                 }
                 // protezione: uno stato non finito (NaN/inf) bloccherebbe i filtri per sempre
-                if (! allFinite (states[c].data(), (int) states[c].size())) std::fill (states[c].begin(), states[c].end(), 0.0);
+                auto& s = cur.states[c];
+                if (! allFinite (s.data(), (int) s.size())) std::fill (s.begin(), s.end(), 0.0);
             }
+            if (fadePos >= 0 && (! fade || (fadePos += n) >= fadeLen)) fadePos = -1;
         }
 
         void saveExtra (XmlElement& x) override
@@ -366,7 +391,7 @@
             auto prog = parseApo (text, sr, base, 0, &stored, &used, preferStored);
             { const ScopedLock sl (configLock); includeTexts = std::move (used); }
 
-            bool firNow[2] {};
+            Chain made;
             for (int c = 0; c < 2; ++c)
             {
                 const bool fir = ! prog->ch[c].graphic.empty();
@@ -377,32 +402,29 @@
                                                  sr, dsp::Convolution::Stereo::no, dsp::Convolution::Trim::no,
                                                  dsp::Convolution::Normalise::no);
                 }
-                firNow[c] = fir;
+                made.fir[c] = fir;
+                made.states[c].assign (prog->ch[c].filters.size() * 2, 0.0);
             }
-
-            std::vector<double> newStates[2];
-            for (int c = 0; c < 2; ++c) newStates[c].assign (prog->ch[c].filters.size() * 2, 0.0);
+            StringArray warn = prog->warnings;
+            made.prog = std::move (prog);
             {
                 const SpinLock::ScopedLockType sl (progLock);
-                std::swap (program, prog);
-                for (int c = 0; c < 2; ++c) { std::swap (states[c], newStates[c]); firOn[c] = firNow[c]; }   // FIR insieme al programma
-                // la catena vecchia (con il suo stato) resta per la dissolvenza del prossimo blocco;
-                // se una dissolvenza e' gia' in attesa, il programma appena sostituito non ha mai suonato: si tiene quello vecchio
-                if (fade && prog != nullptr)
-                {
-                    if (! fadePending)
-                    {
-                        std::swap (prevProgram, prog);
-                        for (int c = 0; c < 2; ++c) std::swap (prevStates[c], newStates[c]);
-                        fadePending = true;
-                    }
-                }
-                else fadePending = false;
+                if (! fade || cur.prog == nullptr) { std::swap (cur, made); hasNext = false; fadePos = -1; }
+                else if (fadePos < 0 && ! hasNext) { std::swap (prev, cur); std::swap (cur, made); fadePos = 0; }   // dissolvenza dal prossimo blocco
+                else if (fadePos == 0) std::swap (cur, made);              // la catena sostituita non ha mai suonato: si tiene quella vecchia
+                else { std::swap (next, made); hasNext = true; }           // dissolvenza in corso: questa parte dopo
             }
-            StringArray warn = program->warnings;
             { const ScopedLock sl (configLock); lastWarnings = warn; }
-            return warn;   // i programmi e gli stati scartati vengono liberati qui, fuori dal thread audio
+            return warn;   // la catena scartata (in "made") viene liberata qui, fuori dal thread audio
         }
+
+        /** Programma con il suo stato: si scambia tutto insieme sotto progLock (solo puntatori, nessuna allocazione). */
+        struct Chain
+        {
+            std::shared_ptr<ApoProgram> prog;
+            std::vector<double> states[2];
+            bool fir[2] { false, false };
+        };
 
         std::atomic<double> sampleRate { 48000.0 };
         CriticalSection rebuildLock;              // serializza rebuild (thread dei messaggi / prepareToPlay)
@@ -411,11 +433,11 @@
         File dir;
         std::map<String, String> includeTexts;   // copie dei file inclusi (percorso completo -> testo), salvate nel progetto
         mutable SpinLock progLock;
-        std::shared_ptr<ApoProgram> program, prevProgram;
-        std::vector<double> states[2], prevStates[2];
-        bool fadePending = false;                 // protetto da progLock
+        Chain cur, prev, next;                    // in uso, quella che sta sfumando via, quella in attesa
+        bool hasNext = false;                     // questi e i prossimi: protetti da progLock
+        int fadePos = -1, fadeLen = 576;          // dissolvenza tra configurazioni (campioni); -1 = nessuna
+        int firPos[2] { -1, -1 };                 // quanto e' entrata la FIR: 0 .. fadeLen, -1 = da impostare al primo blocco
+        Glide gainDb;
         AudioBuffer<float> fadeBuf;
         dsp::Convolution conv[2];   // partizioni uniformi: misurato piu' veloce di NonUniform con questa IR
-        std::atomic<bool> firOn[2] { false, false };
-        bool firWasOn[2] { false, false };        // solo thread audio: stato di firOn al blocco precedente
     };

@@ -15,7 +15,7 @@ namespace AuditionFx
 
         explicit AutoVocoder (const Info& i) : EffectBase (i)
         {
-            key       = addChoice ("key", "Tonalita'", keyNames(), 0);
+            key       = addChoice ("key", juce::String (u8"Tonalit\u00e0"), keyNames(), 0);
             scale     = addChoice ("scale", "Scala", scaleNames(), 0);
             harmony   = addChoice ("harmony", "Armonia", harmonyNames(), 4);
             octave    = addFloat ("octave", "Ottava", -2.0f, 2.0f, 0.0f, "ott", 0);
@@ -134,7 +134,7 @@ namespace AuditionFx
         {
             sampleRate = sr;
             setLatencySamples (0);
-            curLc = -1.0f; curPr = -100.0f;   // filtri del timbro ricalcolati alla nuova frequenza di campionamento
+            fresh = true;                     // primi valori del timbro e del Dry/Wet: subito, senza scivolo
             for (int c = 0; c < 2; ++c) { eqA[c].reset(); eqB[c].reset(); eqS[c].reset(); }
 
             // rilevatore: passa-basso 4 poli a 1,5 kHz, poi decimazione a circa 8 kHz
@@ -153,7 +153,9 @@ namespace AuditionFx
             }
 
             curBands = -1; curFormant = 1.0e9f; curAtk = curRel = -1.0f;
-            updateBands (jlimit (12, maxBands, roundToInt (bands->get())), formant->get());
+            curBank = 0; swapPos = -1; chunkLeft = 0;
+            swapWarm = (int) (0.06 * sr); swapFade = jmax (1, (int) (0.015 * sr));
+            setBands (jlimit (12, maxBands, roundToInt (bands->get())), formant->get());
             curNv = -1; curNp = -1;
 
             for (int s = 0; s < maxNotes; ++s)
@@ -204,7 +206,7 @@ namespace AuditionFx
             // parametri letti una volta per blocco (i ricalcoli solo quando cambiano)
             const int nb = jlimit (12, maxBands, roundToInt (bands->get()));
             const float fmt = formant->get();
-            if (nb != curBands || fmt != curFormant) updateBands (nb, fmt);
+            if (nb != curBands || fmt != curFormant) setBands (nb, fmt);
             const float atk = attack->get(), rel = release->get();
             if (atk != curAtk || rel != curRel) updateEnvelopes (atk, rel);
             const int wv = wave->getIndex();
@@ -214,27 +216,29 @@ namespace AuditionFx
             const float nAmt = noise->get() * 0.01f, sib = sibilance->get() * 0.01f, mx = mix->get() * 0.01f;
             const float outT = (float) fromDb (outGain->get());
             // timbro dell'effetto: taglio bassi (24 dB/ottava) e presenza (campana larga a 2,2 kHz)
-            if (lowCut->get() != curLc || presence->get() != curPr)
+            const float lcT = lowCut->get(), prT = presence->get();
+            toneT[0] = std::log (lcT); toneT[1] = lcT > 21.0f ? 1.0f : 0.0f; toneT[2] = prT; toneT[3] = std::abs (prT) > 0.05f ? 1.0f : 0.0f;
+            if (fresh)
             {
-                curLc = lowCut->get(); curPr = presence->get();
-                for (int c = 0; c < 2; ++c)
-                {
-                    eqA[c].setHighPass (sampleRate, curLc, 0.5412); eqB[c].setHighPass (sampleRate, curLc, 1.3066);
-                    eqS[c].setPeak (sampleRate, 2200.0, 0.6, curPr);
-                }
+                fresh = false;
+                for (int k = 0; k < 4; ++k) toneA1[k] = toneA2[k] = toneT[k];
+                for (auto* t : { &tcNow, &tcTo }) setTone (*t, lcT, toneT[1], prT, toneT[3]);
+                mxNow = mx; gainNow = outT;
             }
-            const bool lcOn = curLc > 21.0f, prOn = std::abs (curPr) > 0.05f;
             const double rt = retune->get();
             const double glideK = rt <= 0.0 ? 1.0 : 1.0 - std::exp (-(double) chunk / (rt * 0.001 * sampleRate));
-            const float invCap = 1.0f / 8.0f;   // guadagno massimo di una banda della portante: +18 dB
             computeKeyScale();                  // tonalita'/scala aggiornate anche durante le pause
 
-            for (int i0 = 0; i0 < n; i0 += chunk)
+            // il conto dei 16 campioni continua tra un blocco e l'altro: stesso risultato con qualunque buffer
+            for (int i0 = 0, i1 = 0; i0 < n; i0 = i1)
             {
-                const int i1 = jmin (n, i0 + chunk);
+                const bool newChunk = chunkLeft == 0;
+                if (newChunk) { chunkLeft = chunk; toneTick (lcT, prT); }
+                i1 = jmin (n, i0 + chunkLeft);
+                chunkLeft -= i1 - i0;
                 // glide delle note e incrementi degli oscillatori (ogni 16 campioni)
                 int live = 0;
-                for (int s = 0; s < maxNotes; ++s)
+                for (int s = 0; newChunk && s < maxNotes; ++s)
                 {
                     if (slotAmpT[s] <= 0.0f && slotAmp[s] < 1.0e-4f) { slotAmp[s] = 0.0f; slotLive[s] = false; continue; }
                     slotLive[s] = true;
@@ -244,7 +248,7 @@ namespace AuditionFx
                     for (int j = 0; j < nv; ++j) inc[s][j] = jmin (0.45f, base * vRatio[j]);
                     subInc[s] = 0.5f * base;
                 }
-                carNorm = 1.0f / std::sqrt (jmax (1.0f, (float) live * (vGainSq + (wv == 3 ? 0.25f : 0.0f))));
+                if (newChunk) carNorm = 1.0f / std::sqrt (jmax (1.0f, (float) live * (vGainSq + (wv == 3 ? 0.25f : 0.0f))));
 
                 for (int i = i0; i < i1; ++i)
                 {
@@ -298,27 +302,22 @@ namespace AuditionFx
 
                     // --- banco di filtri ---
                     float wl = 0.0f, wr = 0.0f;
-                    for (int k = 0; k < nb; ++k)
+                    runBank (bank[curBank], m, cl, cr, np == 2, wl, wr);
+                    if (swapPos >= 0)
                     {
-                        if (! bandOn[k]) continue;
-                        const float a = std::abs (modB[(size_t) k].process (modA[(size_t) k].process (m)));
-                        float& e1 = env1[k];
-                        e1 = a > e1 ? a + atkC[k] * (e1 - a) : a + relC[k] * (e1 - a);
-                        // secondo stadio: toglie l'ondulazione del raddrizzamento (a 2x la frequenza della banda), che
-                        // modulava la portante e la faceva gracchiare
-                        float& e = env[k];
-                        e = e1 + smC[k] * (e - e1);
-                        const float yl = carB[0][(size_t) k].process (carA[0][(size_t) k].process (cl));
-                        float& c0 = ce[0][k];
-                        c0 = std::abs (yl) + ceC[k] * (c0 - std::abs (yl));
-                        // compensazione per banda: la portante viene "sbiancata", resta l'inviluppo della voce
-                        wl += yl * e / jmax (c0, e * invCap + 1.0e-9f);
-                        if (np == 2)
+                        // numero di bande cambiato: il banco nuovo prima si assesta in silenzio, poi sfuma nel vecchio
+                        float nl = 0.0f, nr = 0.0f;
+                        runBank (bank[1 - curBank], m, cl, cr, np == 2, nl, nr);
+                        if (++swapPos > swapWarm)
                         {
-                            const float yr = carB[1][(size_t) k].process (carA[1][(size_t) k].process (cr));
-                            float& c1 = ce[1][k];
-                            c1 = std::abs (yr) + ceC[k] * (c1 - std::abs (yr));
-                            wr += yr * e / jmax (c1, e * invCap + 1.0e-9f);
+                            const float t = jmin (1.0f, (float) (swapPos - swapWarm) / (float) swapFade), w = t * t * (3.0f - 2.0f * t);
+                            wl += w * (nl - wl); wr += w * (nr - wr);
+                            if (t >= 1.0f)
+                            {
+                                curBank = 1 - curBank; swapPos = -1;
+                                // intanto le bande possono essere cambiate ancora
+                                setBands (jlimit (12, maxBands, roundToInt (bands->get())), formant->get());
+                            }
                         }
                     }
 
@@ -327,6 +326,8 @@ namespace AuditionFx
                     pOut += ((np == 1 ? wl * wl : 0.5f * (wl * wl + wr * wr)) - pOut) * pC;
                     agc += (agcT - agc) * agcC;
                     gainNow += (outT - gainNow) * gC;
+                    mxNow = std::abs (mx - mxNow) < 1.0e-6f ? mx : mxNow + (mx - mxNow) * gC;
+                    if (toneMoving) tcNow.add (tcD);
 
                     // sibilanti dalla voce originale solo quando sono davvero sibilanti (energia acuta dominante):
                     // su una voce graffiata non intonata passava la grana grezza della voce
@@ -340,18 +341,27 @@ namespace AuditionFx
                     {
                         const float h = hpB[(size_t) c].process (hpA[(size_t) c].process (x[c]));
                         float wet = (c == 0 ? wl : wr) * agc;
-                        if (lcOn) wet = eqB[c].process (eqA[c].process (wet));
-                        if (prOn) wet = eqS[c].process (wet);
+                        if (tcNow.lcW > 0.0f)
+                        {
+                            const float y = eqB[c].process (eqA[c].process (wet, tcNow.a), tcNow.b);
+                            wet = tcNow.lcW >= 1.0f ? y : wet + tcNow.lcW * (y - wet);
+                        }
+                        if (tcNow.prW > 0.0f)
+                        {
+                            const float y = eqS[c].process (wet, tcNow.s);
+                            wet = tcNow.prW >= 1.0f ? y : wet + tcNow.prW * (y - wet);
+                        }
                         wet += h * uv;
-                        b.setSample (c, i, safeClip ((x[c] * (1.0f - mx) + wet * mx) * gainNow));
+                        b.setSample (c, i, safeClip ((x[c] * (1.0f - mxNow) + wet * mxNow) * gainNow));
                     }
                 }
-                if (pIn > 1.0e-6f && pOut > 1.0e-10f) agcT = jlimit (0.5f, 4.0f, std::sqrt (pIn / pOut));
+                if (chunkLeft == 0 && toneMoving) tcNow = tcTo;
+                if (chunkLeft == 0 && pIn > 1.0e-6f && pOut > 1.0e-10f) agcT = jlimit (0.5f, 4.0f, std::sqrt (pIn / pOut));
             }
             for (int c = 2; c < b.getNumChannels(); ++c) b.clear (c, 0, n);
 
             for (int k = 0; k < maxBands; ++k)
-                bandLevels[(size_t) k].store (k < nb && bandOn[k] ? env[k] : 0.0f, std::memory_order_relaxed);
+                bandLevels[(size_t) k].store (k < bank[curBank].nb && bank[curBank].on[k] ? bank[curBank].env[k] : 0.0f, std::memory_order_relaxed);
             voicing.store (vSm, std::memory_order_relaxed);
         }
 
@@ -367,7 +377,6 @@ namespace AuditionFx
         int program = 0, chordMask = 0, pendMel = -1;
         bool haveChord = false;
         double pendTime = 0.0;
-        float curLc = -1.0f, curPr = -100.0f;
     public:
 
     private:
@@ -409,6 +418,14 @@ namespace AuditionFx
                      (A + 1) - (A - 1) * cw + sA, 2 * ((A - 1) - (A + 1) * cw), (A + 1) - (A - 1) * cw - sA);
             }
             void reset() { z1 = z2 = 0.0f; }
+            /** Come process (x), con i coefficienti di un altro filtro (quelli che scivolano). */
+            inline float process (float x, const Biquad& c)
+            {
+                const float y = c.b0 * x + z1;
+                z1 = c.b1 * x - c.a1 * y + z2;
+                z2 = c.b2 * x - c.a2 * y;
+                return y;
+            }
             inline float process (float x)
             {
                 const float y = b0 * x + z1;
@@ -437,57 +454,152 @@ namespace AuditionFx
         }
 
         // ---------------------------------------------------------------------------------------------------
+        // timbro (taglio bassi e presenza): coefficienti e quota di inserimento, che scivolano insieme
+        struct Tone
+        {
+            Biquad a, b, s;
+            float lcW = 0.0f, prW = 0.0f;
+            template <typename F> void each (const Tone& o, F&& f)
+            {
+                for (auto p : { std::pair<Biquad*, const Biquad*> { &a, &o.a }, { &b, &o.b }, { &s, &o.s } })
+                { f (p.first->b0, p.second->b0); f (p.first->b1, p.second->b1); f (p.first->b2, p.second->b2); f (p.first->a1, p.second->a1); f (p.first->a2, p.second->a2); }
+                f (lcW, o.lcW); f (prW, o.prW);
+            }
+            void add (const Tone& d) { each (d, [] (float& x, float y) { x += y; }); }
+        };
+        void setTone (Tone& t, float lc, float lcW, float pr, float prW)
+        {
+            t.a.setHighPass (sampleRate, lc, 0.5412); t.b.setHighPass (sampleRate, lc, 1.3066);
+            t.s.setPeak (sampleRate, 2200.0, 0.6, pr);
+            t.lcW = lcW; t.prW = prW;
+        }
+        /** Ogni 16 campioni: porta il timbro verso i valori scelti (due poli in serie, ~10 ms, senza spigoli). */
+        void toneTick (float lc, float pr)
+        {
+            static const float eps[4] = { 7.0e-4f, 1.0e-4f, 2.0e-3f, 1.0e-4f };
+            bool any = false, done = true;
+            for (int k = 0; k < 4; ++k) any = any || toneA1[k] != toneT[k] || toneA2[k] != toneT[k];
+            toneMoving = any;
+            if (! any) return;
+            const float kT = (float) (1.0 - std::exp (-(double) chunk / (0.005 * sampleRate)));
+            for (int k = 0; k < 4; ++k)
+            {
+                toneA1[k] += (toneT[k] - toneA1[k]) * kT; toneA2[k] += (toneA1[k] - toneA2[k]) * kT;
+                if (std::abs (toneA1[k] - toneT[k]) < eps[k] && std::abs (toneA2[k] - toneT[k]) < eps[k]) toneA1[k] = toneA2[k] = toneT[k];
+                else done = false;
+            }
+            setTone (tcTo, done ? lc : std::exp (toneA2[0]), toneA2[1], done ? pr : toneA2[2], toneA2[3]);
+            // filtro che rientra: parte pulito, la dissolvenza copre l'avvio
+            for (int c = 0; c < 2; ++c)
+            {
+                if (tcNow.lcW <= 0.0f && tcTo.lcW > 0.0f) { eqA[c].reset(); eqB[c].reset(); }
+                if (tcNow.prW <= 0.0f && tcTo.prW > 0.0f) eqS[c].reset();
+            }
+            tcD = tcTo;
+            tcD.each (tcNow, [] (float& x, float y) { x = (x - y) / (float) chunk; });
+        }
+
+        /** Un banco completo: analisi della voce, portante e inviluppi. Ce ne sono due per cambiare il numero di bande senza buchi. */
+        struct Bank
+        {
+            std::array<Biquad, maxBands> modA, modB;
+            std::array<std::array<Biquad, maxBands>, 2> carA, carB;
+            double fc[maxBands] {};
+            bool on[maxBands] {};
+            float env[maxBands] {}, env1[maxBands] {}, ce[2][maxBands] {}, atkC[maxBands] {}, relC[maxBands] {}, ceC[maxBands] {}, smC[maxBands] {};
+            int nb = 0;
+        };
+
+        static inline void runBank (Bank& q, float m, float cl, float cr, bool stereo, float& wl, float& wr) noexcept
+        {
+            const float invCap = 1.0f / 8.0f;   // guadagno massimo di una banda della portante: +18 dB
+            for (int k = 0; k < q.nb; ++k)
+            {
+                if (! q.on[k]) continue;
+                const float a = std::abs (q.modB[(size_t) k].process (q.modA[(size_t) k].process (m)));
+                float& e1 = q.env1[k];
+                e1 = a > e1 ? a + q.atkC[k] * (e1 - a) : a + q.relC[k] * (e1 - a);
+                // secondo stadio: toglie l'ondulazione del raddrizzamento (a 2x la frequenza della banda), che
+                // modulava la portante e la faceva gracchiare
+                float& e = q.env[k];
+                e = e1 + q.smC[k] * (e - e1);
+                const float yl = q.carB[0][(size_t) k].process (q.carA[0][(size_t) k].process (cl));
+                float& c0 = q.ce[0][k];
+                c0 = std::abs (yl) + q.ceC[k] * (c0 - std::abs (yl));
+                // compensazione per banda: la portante viene "sbiancata", resta l'inviluppo della voce
+                wl += yl * e / jmax (c0, e * invCap + 1.0e-9f);
+                if (stereo)
+                {
+                    const float yr = q.carB[1][(size_t) k].process (q.carA[1][(size_t) k].process (cr));
+                    float& c1 = q.ce[1][k];
+                    c1 = std::abs (yr) + q.ceC[k] * (c1 - std::abs (yr));
+                    wr += yr * e / jmax (c1, e * invCap + 1.0e-9f);
+                }
+            }
+        }
+
+        /** Nuovo numero di bande o nuova Formante. Il numero cambia sul banco di riserva (un cambio alla volta). */
+        void setBands (int nb, float fmt)
+        {
+            if (nb != curBands && swapPos < 0)
+            {
+                Bank& q = bank[curBands < 0 ? curBank : 1 - curBank];
+                q = Bank {};
+                if (curBands >= 0) swapPos = 0;
+                tuneBank (q, nb, fmt);
+                for (int k = 0; k < maxBands; ++k) bandHz[(size_t) k].store (k < nb ? (float) q.fc[k] : 0.0f);
+                activeBands.store (nb);
+                curBands = nb;
+            }
+            if (fmt != curFormant)
+            {
+                tuneBank (bank[curBank], bank[curBank].nb, fmt);
+                if (swapPos >= 0) tuneBank (bank[1 - curBank], bank[1 - curBank].nb, fmt);
+            }
+            curFormant = fmt;
+            updateEnvelopes (attack->get(), release->get());
+        }
+
         /** Bande logaritmiche tra 80 Hz e 12 kHz; la portante usa le stesse spostate dalla Formante. */
-        void updateBands (int nb, float fmt)
+        void tuneBank (Bank& b, int nb, float fmt)
         {
             const double fLo = 80.0, fHi = jmin (12000.0, 0.45 * sampleRate);
             const double r = std::pow (fHi / fLo, 1.0 / (nb - 1));
             // Q della banda (-3 dB sui bordi), ridotto per le due sezioni in cascata (che la restringono)
             const double q = std::sqrt (r) / (r - 1.0) * 0.7;
             const double sh = std::exp2 ((double) fmt / 12.0);
+            b.nb = nb;
             for (int k = 0; k < maxBands; ++k)
             {
-                if (k >= nb) { bandOn[k] = false; bandHz[(size_t) k].store (0.0f); continue; }
+                if (k >= nb) { b.on[k] = false; continue; }
                 const double fc = fLo * std::pow (r, (double) k);
-                fcBand[k] = fc;
-                bandHz[(size_t) k].store ((float) fc);
-                modA[(size_t) k].setBandPass (sampleRate, fc, q); modB[(size_t) k].setBandPass (sampleRate, fc, q);
+                b.fc[k] = fc;
+                b.modA[(size_t) k].setBandPass (sampleRate, fc, q); b.modB[(size_t) k].setBandPass (sampleRate, fc, q);
                 const double fcc = fc * sh;
-                bandOn[k] = fcc > 25.0 && fcc < 0.46 * sampleRate;
-                if (bandOn[k])
+                b.on[k] = fcc > 25.0 && fcc < 0.46 * sampleRate;
+                if (b.on[k])
                     for (int c = 0; c < 2; ++c)
                     {
-                        carA[(size_t) c][(size_t) k].setBandPass (sampleRate, fcc, q);
-                        carB[(size_t) c][(size_t) k].setBandPass (sampleRate, fcc, q);
+                        b.carA[(size_t) c][(size_t) k].setBandPass (sampleRate, fcc, q);
+                        b.carB[(size_t) c][(size_t) k].setBandPass (sampleRate, fcc, q);
                     }
             }
-            if (nb != curBands)
-            {
-                for (int k = 0; k < maxBands; ++k)
-                {
-                    modA[(size_t) k].reset(); modB[(size_t) k].reset();
-                    for (int c = 0; c < 2; ++c) { carA[(size_t) c][(size_t) k].reset(); carB[(size_t) c][(size_t) k].reset(); ce[c][k] = 0.0f; }
-                    env[k] = 0.0f; env1[k] = 0.0f;
-                }
-                activeBands.store (nb);
-            }
-            curBands = nb; curFormant = fmt;
-            updateEnvelopes (attack->get(), release->get());
         }
 
         /** Attacco/rilascio degli inviluppi: mai piu' rapidi di mezzo periodo (attacco) e due periodi (rilascio)
             della banda, cosi' le bande gravi non tremolano. */
         void updateEnvelopes (float atkMs, float relMs)
         {
-            for (int k = 0; k < curBands && k < maxBands; ++k)
-            {
-                const double fc = fcBand[k];
-                const double a = jmax ((double) atkMs, 500.0 / fc), rl = jmax ((double) relMs, 2000.0 / fc), cm = jmax (10.0, 3000.0 / fc);
-                atkC[k] = (float) std::exp (-1.0 / (a * 0.001 * sampleRate));
-                relC[k] = (float) std::exp (-1.0 / (rl * 0.001 * sampleRate));
-                ceC[k]  = (float) std::exp (-1.0 / (cm * 0.001 * sampleRate));
-                smC[k]  = (float) std::exp (-1.0 / (jmax (0.6, 600.0 / fc) * 0.001 * sampleRate));
-            }
+            for (auto& b : bank)
+                for (int k = 0; k < b.nb; ++k)
+                {
+                    const double fc = b.fc[k];
+                    const double a = jmax ((double) atkMs, 500.0 / fc), rl = jmax ((double) relMs, 2000.0 / fc), cm = jmax (10.0, 3000.0 / fc);
+                    b.atkC[k] = (float) std::exp (-1.0 / (a * 0.001 * sampleRate));
+                    b.relC[k] = (float) std::exp (-1.0 / (rl * 0.001 * sampleRate));
+                    b.ceC[k]  = (float) std::exp (-1.0 / (cm * 0.001 * sampleRate));
+                    b.smC[k]  = (float) std::exp (-1.0 / (jmax (0.6, 600.0 / fc) * 0.001 * sampleRate));
+                }
             curAtk = atkMs; curRel = relMs;
         }
 
@@ -804,7 +916,12 @@ namespace AuditionFx
         static constexpr int chunk = 16;
         static constexpr int ringMask = 1023;
         bool prepared = false;
-        Biquad eqA[2], eqB[2], eqS[2];   // timbro dell'effetto (taglio bassi + presenza)
+        Biquad eqA[2], eqB[2], eqS[2];   // timbro dell'effetto (taglio bassi + presenza): stati, coefficienti in tcNow
+        Tone tcNow, tcTo, tcD;           // coefficienti in uso, obiettivo del passo, incremento per campione
+        float toneT[4] {}, toneA1[4] {}, toneA2[4] {};   // log Hz, taglio inserito, dB di presenza, presenza inserita
+        bool toneMoving = false, fresh = true;
+        float mxNow = 0.0f;
+        int chunkLeft = 0;
         double sampleRate = 48000.0, fsD = 8000.0;
         uint32 rng = 0x9e3779b9u;
 
@@ -839,11 +956,8 @@ namespace AuditionFx
         float curDet = -1.0f, curWid = -1.0f;
 
         // banco di filtri
-        std::array<Biquad, maxBands> modA, modB;
-        std::array<std::array<Biquad, maxBands>, 2> carA, carB;
-        double fcBand[maxBands] {};
-        bool bandOn[maxBands] {};
-        float env[maxBands] {}, env1[maxBands] {}, ce[2][maxBands] {}, atkC[maxBands] {}, relC[maxBands] {}, ceC[maxBands] {}, smC[maxBands] {};
+        Bank bank[2];
+        int curBank = 0, swapPos = -1, swapWarm = 1, swapFade = 1;   // swapPos >= 0: passaggio al banco di riserva in corso
         float sibHi = 0.0f, sibLo = 0.0f, pC2 = 0.002f;
         Biquad sibDet;   // energia sopra 5 kHz / totale della voce: le sibilanti vere
         int curBands = -1;

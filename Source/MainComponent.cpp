@@ -1,6 +1,9 @@
 // Implementazione di MainComponent e TrackRow (unita' di compilazione separata da Main.cpp)
 #include "MainComponent.h"
 #include "ApoImportPanel.h"
+#include "AudioSettingsPanel.h"
+
+bool bqAnimationsEnabled();   // WinUtil.cpp
 
 namespace
 {
@@ -23,11 +26,44 @@ using namespace juce;
 //==============================================================================
 //  TrackRow
 //==============================================================================
+/** Nomi brevi degli effetti integrati per le colonne, dal piu' lungo al piu' corto (il nome intero resta nel suggerimento). */
+static String shortFxNames (const PluginDescription& d)
+{
+    using K = AuditionFx::Kind;
+    if (d.pluginFormatName != AuditionFx::formatName) return {};
+    for (auto& i : AuditionFx::infos())
+    {
+        if (d.name != i.name) continue;
+        switch (i.kind)
+        {
+            case K::parametricEQ:   return "EQ parametrico|EQ param.";
+            case K::compressor:     return "Comp. banda singola|Comp. singolo|Comp. sing.";
+            case K::hardLimiter:    return "Limitatore";
+            case K::apoEQ:          return "EQ APO";
+            case K::wider:          return "Allarga stereo|Stereo";
+            case K::multiband:      return "Comp. multibanda|Multibanda";
+            case K::denoise:        return "Rid. rumore|Rumore";
+            case K::deepener:       return "Profonda";
+            case K::dynamicBand:    return "Comp. di banda|Comp. banda";
+            case K::pitchCorrector: return "Intonazione|Autotune";
+            case K::voiceRestore:   return "Restauro";
+            case K::autoVocoder:    return "Vocoder";
+            case K::retroColor:     return "Retro";
+            case K::lowControl:     return "Bassi";
+            case K::voiceClean:     return "Pulisci";
+            case K::tonalBalance:   return "Equil. tonale|Equilibrio";
+            default:                return {};
+        }
+    }
+    return {};
+}
+
 TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     : track (trackIn), owner (ownerIn)
 {
     nameLabel.setText (track.name, dontSendNotification);
     nameLabel.setFont (FontOptions (14.0f, Font::bold));
+    nameLabel.setMinimumHorizontalScale (1.0f);   // nome lungo: "..." invece di lettere schiacciate
     nameLabel.setEditable (! track.isMaster, ! track.isMaster, false);
     nameLabel.setTooltip (track.isMaster ? "Bus master" : "Doppio clic per rinominare");
     nameLabel.onTextChange = [this]
@@ -57,14 +93,14 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     };
     if (! track.isMaster) addAndMakeVisible (inBox);
     addAndMakeVisible (outBox);
+    for (auto* b : { &inBox, &outBox }) b->getProperties().set ("bq.route", true);   // testo accorciato con giudizio (StudioLookAndFeel::routeText)
 
     Ui::style (muteButton, "pill");
     Ui::style (soloButton, "pill");
     Ui::style (monoButton, "pill");
     muteButton.setClickingTogglesState (true);
     muteButton.setColour (TextButton::buttonOnColourId, Palette::mute);
-    muteButton.getProperties().set ("bq.tint", (juce::int64) Palette::violet.getARGB());
-    soloButton.getProperties().set ("bq.tint", (juce::int64) Palette::fireOrange.getARGB());
+    if (track.isMaster) muteButton.setButtonText ("Mute");   // da solo sulla riga: scritto per intero
     muteButton.setColour (TextButton::textColourOnId, Colours::white);
     muteButton.setToggleState (track.mute, dontSendNotification);
     muteButton.setTooltip ("Mute");
@@ -82,8 +118,8 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         addAndMakeVisible (soloButton);
 
         monoButton.setClickingTogglesState (true);
-        monoButton.setColour (TextButton::buttonOnColourId, Palette::fireRed);
-        monoButton.setColour (TextButton::textColourOnId, Colours::white);
+        monoButton.setColour (TextButton::buttonOnColourId, Palette::fireOrange);   // arancio = acceso: il rosso resta al mute
+        monoButton.setColour (TextButton::textColourOnId, Colours::black);
         monoButton.setToggleState (track.monoToStereo, dontSendNotification);
         monoButton.setTooltip ("MONO: solo l'ingresso diventa mono (es. microfono che entra solo da sinistra: arriva identico su entrambe le orecchie).\nGli effetti dopo restano liberi di lavorare in stereo (allargamento, vocoder, riverberi...).");
         monoButton.onClick = [this] { const bool b = track.monoToStereo; track.monoToStereo = monoButton.getToggleState(); owner.recordValue (track, 4, b, track.monoToStereo); };
@@ -109,16 +145,19 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         // "-3,5", "-inf", "inf dB": virgola come punto, infinito = silenzio, sempre dentro la scala del fader
         const auto t = s.trim().toLowerCase().replaceCharacter (',', '.');
         if (t.contains ("inf")) return fader.getMinimum();
+        if (! t.containsAnyOf ("0123456789")) return fader.getValue();   // campo vuoto o senza numeri: resta il valore di prima
         return jlimit (fader.getMinimum(), fader.getMaximum(), t.retainCharacters ("-0123456789.").getDoubleValue());
     };
     fader.setValue (track.gainDb, dontSendNotification);
     fader.updateText();
     fader.setTooltip ("Volume (doppio clic = 0 dB)");
     fader.onValueChange = [this] { const float b = track.gainDb; track.gainDb = (float) fader.getValue(); owner.recordValue (track, 0, b, track.gainDb); };
+    fader.onDragStart = fader.onDragEnd = [this] { fader.repaint(); };   // il valore si accende mentre si trascina
     addAndMakeVisible (fader);
 
     panKnob.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
-    panKnob.setTextBoxStyle (Slider::TextBoxLeft, false, 36, 16);
+    panKnob.getProperties().set ("bq.pan", 51);   // disposizione su misura (vedi StudioLookAndFeel::getSliderLayout)
+    panKnob.setTextBoxStyle (Slider::TextBoxRight, false, 36, 17);
     panKnob.setRange (-1.0, 1.0, 0.01);
     panKnob.setDoubleClickReturnValue (true, 0.0);
     panKnob.textFromValueFunction = [] (double v)
@@ -126,9 +165,11 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         const int p = roundToInt (v * 100.0);
         return p == 0 ? String ("C") : (p < 0 ? "L" + String (-p) : "R" + String (p));
     };
-    panKnob.valueFromTextFunction = [] (const String& s)
+    panKnob.valueFromTextFunction = [this] (const String& text)
     {
-        // "L50" / "R50" oppure un numero con segno ("-50" = L50)
+        // "L50" / "R50" oppure un numero con segno ("-50" = L50); "C" = centro; vuoto = resta com'era
+        const auto s = text.replaceCharacter (',', '.');
+        if (! s.containsAnyOf ("0123456789")) return s.containsIgnoreCase ("C") ? 0.0 : panKnob.getValue();
         auto v = s.retainCharacters ("-0123456789.").getDoubleValue() / 100.0;
         return jlimit (-1.0, 1.0, s.containsIgnoreCase ("L") ? -std::abs (v) : v);
     };
@@ -136,11 +177,12 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     panKnob.updateText();
     panKnob.setTooltip ("Pan (doppio clic = centro)");
     panKnob.onValueChange = [this] { const float b = track.pan; track.pan = (float) panKnob.getValue(); owner.recordValue (track, 1, b, track.pan); };
+    panKnob.onDragStart = panKnob.onDragEnd = [this] { panKnob.repaint(); };
     addAndMakeVisible (panKnob);
 
     // meter verticale accanto al fader (con scala e picco)
     dbMeter.setVertical (true);
-    dbMeter.setTooltip ("Livello in dB: barre = picco, linea bianca = livello medio (RMS).\nIl numero e' il picco degli ultimi secondi (clic per azzerarlo).");
+    dbMeter.setTooltip (juce::String (u8"Livello in dB: barre = picco, linea bianca = livello medio (RMS).\nIl numero \u00e8 il picco degli ultimi secondi (clic per azzerarlo)."));
     addAndMakeVisible (dbMeter);
 
     addFxButton.setButtonText ({});
@@ -150,12 +192,18 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     addFxButton.setColour (TextButton::textColourOffId, Palette::textDim);
     addFxButton.getProperties().set ("bq.hover", (juce::int64) Palette::text.getARGB());
     addFxButton.onClick = [this] { owner.showAddPluginMenu (track, addFxButton); };
-    Ui::style (addFxButton, "dashed");
-    fxList.addAndMakeVisible (addFxButton);   // in fondo all'elenco degli effetti
-    presetBox.setTooltip ("Preset: scegline uno per cambiare al volo tutta la catena effetti della traccia.\n"
-                          "La libreria dei preset e' comune a tutte le tracce e a tutti i progetti.\n"
-                          "Importa .bmfx, tracce da sessioni Audition (.sesx) o preset Equalizer APO (.txt), anche piu' file insieme.\n"
-                          "Le modifiche fatte agli effetti restano nel preset quando passi a un altro.");
+    addAndMakeVisible (addFxButton);   // accanto a "Effetti N": sempre visibile, non scorre con l'elenco
+    addSlotButton.setTooltip (addFxButton.getTooltip());
+    Ui::style (addSlotButton, "dashed");
+    Ui::icon (addSlotButton, "plus");
+    addSlotButton.setColour (TextButton::textColourOffId, Palette::textDim);
+    addSlotButton.getProperties().set ("bq.hover", (juce::int64) Palette::text.getARGB());
+    addSlotButton.onClick = [this] { owner.showAddPluginMenu (track, addSlotButton); };
+    addChildComponent (addSlotButton);
+    presetBox.setTooltip (juce::String (u8"Preset: scegline uno per cambiare al volo tutta la catena effetti della traccia.\n"
+                          u8"La libreria dei preset \u00e8 comune a tutte le tracce e a tutti i progetti.\n"
+                          u8"Importa .bmfx, tracce da sessioni Audition (.sesx) o preset Equalizer APO (.txt), anche pi\u00f9 file insieme.\n"
+                          u8"Le modifiche fatte agli effetti restano nel preset quando passi a un altro."));
     presetBox.onChange = [this]
     {
         const int id = presetBox.getSelectedId();
@@ -174,6 +222,7 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
 
     fxToggle.setTooltip ("Apri/chiudi l'elenco degli effetti (accensione, ordine, rimozione)");
     Ui::style (fxToggle, "ghost");
+    fxToggle.getProperties().set ("bq.left", true);
     fxToggle.setColour (TextButton::textColourOffId, Palette::textDim);
     Ui::style (moreChip, "chip");
     moreChip.setColour (TextButton::buttonColourId, Palette::panelLight);
@@ -182,8 +231,9 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
     moreChip.onLeftClick = moreChip.onRightClick = [this] { fxToggle.triggerClick(); };
     addChildComponent (moreChip);
     addAndMakeVisible (fxList);
+    addFxButton.toFront (false);   // senza effetti occupa la prima riga dell'elenco
+    addSlotButton.toFront (false);
     fxList.onScroll = [this] { layoutFx(); };
-    setRepaintsOnMouseActivity (true);
     fxToggle.onClick = [this]
     {
         track.fxExpanded = ! track.fxExpanded;
@@ -191,6 +241,10 @@ TrackRow::TrackRow (MainComponent& ownerIn, Track& trackIn)
         owner.resized();
     };
     addAndMakeVisible (fxToggle);
+
+    // passaggi morbidi tra gli stati (mouse, premuto, acceso) solo per i controlli delle colonne
+    getProperties().set ("bq.soft", true);
+    for (auto* ch : getChildren()) ch->getProperties().set ("bq.soft", true);
 
     updateTitles();
     refreshRouting();
@@ -210,6 +264,14 @@ void TrackRow::SelectOnClick::mouseDown (const MouseEvent& e)
         row.owner.selectTrack (&row.track);
 }
 
+void TrackRow::updateHover()
+{
+    const bool h = isMouseOver (true);
+    if (h == hovered) return;
+    hovered = h;
+    repaint();
+}
+
 void TrackRow::openAddFx()
 {
     owner.showAddPluginMenu (track, addFxButton);
@@ -226,6 +288,8 @@ void TrackRow::updateTitles()
     outBox.setTitle ("Uscita " + track.name);
     panKnob.setTitle ("Bilanciamento " + track.name);
     presetBox.setTitle ("Preset " + track.name);
+    addFxButton.setTitle ("Aggiungi effetto " + track.name);
+    addSlotButton.setTitle ("Aggiungi effetto in fondo " + track.name);
 }
 
 void TrackRow::refreshControls()
@@ -242,8 +306,11 @@ void TrackRow::refreshControls()
 
 void TrackRow::refreshRouting()
 {
-    auto select = [] (juce::ComboBox& box, std::vector<Route>& opts, Route current, const String& mainName)
+    // risponde con il testo completo per il suggerimento; missing = la scelta salvata adesso non e' collegata
+    auto select = [] (juce::ComboBox& box, std::vector<Route>& opts, Route current, const String& mainName, bool input, bool& missing) -> String
     {
+        missing = false;
+        box.setColour (ComboBox::textColourId, Palette::text);
         if (current.device == mainName && mainName.isNotEmpty()) current.device = {};
         for (size_t i = 0; i < opts.size(); ++i)
         {
@@ -251,25 +318,36 @@ void TrackRow::refreshRouting()
             if (o == current || (o.channel < 0 && current.channel < 0 && o.device == current.device))
             {
                 box.setSelectedId ((int) i + 1, dontSendNotification);
-                return;
+                return box.getText();
             }
         }
         opts.push_back (current);
-        box.addItem ("(non disponibile) " + current.device + (current.channel >= 0 ? " " + String (current.channel + 1) : String()), (int) opts.size());
+        missing = true;
+        // prima cio' che serve a riconoscerlo (dispositivo e canale), poi lo stato: nelle colonne strette si taglia solo la coda
+        String shown = current.device.upToFirstOccurrenceOf (" (", false, false).trim();
+        if (current.channel >= 0)
+            shown << (shown.isEmpty() ? "" : "  ") << (input ? "In " : "Out ") << (current.channel + 1) << (current.stereo ? "+" + String (current.channel + 2) : String());
+        if (shown.isEmpty()) shown = input ? "Ingresso" : "Uscita";
+        box.addItem (shown + " assente", (int) opts.size());
         box.setSelectedId ((int) opts.size(), dontSendNotification);
+        box.setColour (ComboBox::textColourId, Colour (0xffffc27a));
+        return "(non disponibile) " + current.device + (current.channel >= 0 ? " " + String (current.channel + 1) : String())
+             + "\nCollega il dispositivo oppure scegline un altro da questo menu";
     };
 
     auto setup = owner.getDeviceSetup();
+    String inText, outText;
     if (! track.isMaster)
     {
         inOptions = owner.fillRouteBox (inBox, MainComponent::RouteKind::input);
-        select (inBox, inOptions, track.inRoute, setup.inputDeviceName);
+        inText = select (inBox, inOptions, track.inRoute, setup.inputDeviceName, true, inMissing);
     }
     outOptions = owner.fillRouteBox (outBox, track.isMaster ? MainComponent::RouteKind::masterOutput : MainComponent::RouteKind::trackOutput);
-    select (outBox, outOptions, track.outRoute, setup.outputDeviceName);
+    outText = select (outBox, outOptions, track.outRoute, setup.outputDeviceName, false, outMissing);
     // il nome completo resta leggibile nel tooltip anche quando il menu e' stretto
-    inBox.setTooltip ("Ingresso: " + inBox.getText());
-    outBox.setTooltip ("Uscita: " + outBox.getText());
+    inBox.setTooltip ("Ingresso: " + inText);
+    outBox.setTooltip ("Uscita: " + outText);
+    repaint (inCaption.getUnion (outCaption));
 }
 
 void TrackRow::rebuildFx()
@@ -325,6 +403,7 @@ void TrackRow::rebuildFx()
         {
             auto* row = fxRows.add (new FxSlotRow());
             row->name.setButtonText (slot->description.name + latText);
+            row->name.getProperties().set ("bq.short", shortFxNames (slot->description));
             row->name.setTooltip (describeSlot (*slot));
             Ui::style (row->name, "chip");
             row->name.setColour (TextButton::buttonColourId, chipColour (byp));
@@ -356,7 +435,7 @@ void TrackRow::rebuildFx()
                     if (safe != nullptr) safe->removeSlot (*t, slot);   // removeSlot verifica che la traccia esista ancora
                 });
             };
-            for (auto* ch : row->getChildren()) ch->setMouseClickGrabsKeyboardFocus (false);
+            for (auto* ch : row->getChildren()) { ch->setMouseClickGrabsKeyboardFocus (false); ch->getProperties().set ("bq.soft", true); }
             fxList.addAndMakeVisible (row);
         }
         else
@@ -364,6 +443,7 @@ void TrackRow::rebuildFx()
             // chiuso: ogni effetto e' un "chip" cliccabile, senza dover aprire l'elenco
             auto* chip = chips.add (new FxSlotButton());
             chip->setButtonText (slot->description.name);
+            chip->getProperties().set ("bq.short", shortFxNames (slot->description));
             chip->setTooltip (describeSlot (*slot));
             Ui::style (*chip, "chip");
             chip->setColour (TextButton::buttonColourId, chipColour (byp));
@@ -374,10 +454,12 @@ void TrackRow::rebuildFx()
             chip->onDotClick = [togglePower, slot] { togglePower (slot); };
             makeDraggable (*chip, slot, *chip);
             chip->setMouseClickGrabsKeyboardFocus (false);
+            chip->getProperties().set ("bq.soft", true);
             fxList.addAndMakeVisible (chip);
         }
     }
     resized();
+    owner.fxCountChanged (*this);
     applyLock();   // aggiorna anche il menu dei preset
 }
 
@@ -392,7 +474,7 @@ void TrackRow::refreshPresets()
         presetBox.addItem (name, i + 1);
         if (name == track.activePreset) presetActiveId = i + 1;
     }
-    presetBox.setTextWhenNothingSelected (list.isEmpty() ? "Preset: nessuno" : "Preset: -");
+    presetBox.setTextWhenNothingSelected (list.isEmpty() ? (narrowStrips ? "Preset" : "Preset: nessuno") : "Preset: -");
     if (owner.isLocked())   // bloccato: si possono solo scegliere i preset
     {
         presetBox.setSelectedId (presetActiveId, dontSendNotification);
@@ -414,60 +496,56 @@ void TrackRow::refreshPresets()
 
 void TrackRow::paint (Graphics& g)
 {
-    // pannello di vetro arrotondato; il bordo brilla: arancio se selezionata, viola per il master
-    auto r = getLocalBounds().toFloat().reduced (4.0f, 3.0f);
-    const bool hover = isMouseOver (true);
-    const bool selected = owner.isSelected (&track);
-    const auto tc = track.isMaster ? Palette::violet : track.colour;
-    const float rad = 12.0f;
-    g.setGradientFill (ColourGradient (Colour (0xe01b1826), 0.0f, r.getY(), Colour (0xe00d0b13), 0.0f, r.getBottom(), false));
+    // colonna piatta con bordo neutro: bordo colorato e luce solo per quella scelta (arancio, viola per il master)
+    const auto r = getLocalBounds().toFloat().reduced ((float) inset);
+    static const Identifier selId ("bq.sSel");
+    const float hover = Ui::soft (*this, Ui::softHover, hovered);
+    const float selected = Ui::soft (*this, selId, owner.isSelected (&track));
+    const auto accent = track.isMaster ? Palette::violet : Palette::fireOrange;
+    const float rad = Ui::stripRadius;
+    g.setColour (Colour (track.isMaster ? 0xf41a1528 : 0xf4141120).interpolatedWith (Colour (0xf4221c30), 0.35f * hover));
     g.fillRoundedRectangle (r, rad);
-    // luce del colore della traccia dall'alto
-    g.setGradientFill (ColourGradient (tc.withAlpha (selected ? 0.20f : (hover ? 0.14f : 0.08f)), 0.0f, r.getY(), tc.withAlpha (0.0f), 0.0f, r.getY() + 140.0f, false));
-    g.fillRoundedRectangle (r, rad);
-
-    const auto glow = selected ? Palette::fireOrange : (track.isMaster ? Palette::violet : Colour());
-    if (! glow.isTransparent())
+    if (selected > 0.0f)
     {
-        // alone esterno (nel margine) e interno
-        for (int i = 3; i >= 1; --i)
-        {
-            g.setColour (glow.withAlpha (0.16f / (float) i));
-            g.drawRoundedRectangle (r.expanded ((float) i), rad + (float) i, 1.5f);
-        }
-        ColourGradient bg (glow.brighter (0.4f), 0.0f, r.getY(), glow.darker (0.2f).withAlpha (0.8f), 0.0f, r.getBottom(), false);
-        g.setGradientFill (bg);
-        g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.6f);
-        g.setGradientFill (ColourGradient (glow.withAlpha (0.18f), r.getX(), 0.0f, glow.withAlpha (0.0f), r.getX() + 14.0f, 0.0f, false));
-        g.fillRoundedRectangle (r, rad);
-        g.setGradientFill (ColourGradient (glow.withAlpha (0.18f), r.getRight(), 0.0f, glow.withAlpha (0.0f), r.getRight() - 14.0f, 0.0f, false));
-        g.fillRoundedRectangle (r, rad);
+        g.setGradientFill (ColourGradient (accent.withAlpha (0.13f * selected), 0.0f, r.getY(), accent.withAlpha (0.0f), 0.0f, r.getY() + 110.0f, false));
+        g.fillRoundedRectangle (r.withHeight (jmin (r.getHeight(), 124.0f)), rad);
     }
-    else
+    if (selected < 1.0f)
     {
-        g.setGradientFill (ColourGradient (Colours::white.withAlpha (hover ? 0.22f : 0.12f), 0.0f, r.getY(), Palette::violet.withAlpha (hover ? 0.35f : 0.18f), 0.0f, r.getBottom(), false));
+        g.setColour (Ui::hairline (0.07f + 0.07f * hover).withMultipliedAlpha (1.0f - selected));
         g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
     }
-
-    // etichette piccole delle colonne
-    g.setFont (FontOptions (11.0f));
-    g.setColour (Palette::textDim);
+    if (selected > 0.0f)
     {
-        // icona accanto al nome: corona per il master, microfono per le voci, nota per il resto
+        for (int i = 1; i <= 3; ++i)   // alone nel margine
+        {
+            g.setColour (accent.withAlpha (selected * 0.20f / (float) i));
+            g.drawRoundedRectangle (r.expanded ((float) i - 0.5f), rad + (float) i, 1.2f);
+        }
+        g.setColour (accent.brighter (0.15f).withAlpha (selected));
+        g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.5f);
+    }
+
+    // icona accanto al nome: corona per il master, microfono per le voci, nota per il resto
+    if (! silenced && ! shownAsleep)
+    {
         const auto n = track.name.toLowerCase();
         const char* ic = track.isMaster ? "crown" : (n.contains ("mic") || n.contains ("voc") || n.contains ("vox") || n.contains ("canto") ? "mic" : "note");
-        Ui::drawIcon (g, ic, Rectangle<float> (17.0f, 17.0f).withCentre ({ (float) nameLabel.getX() - 7.0f, (float) nameLabel.getBounds().getCentreY() }),
-                      track.isMaster ? Palette::fireYellow : Palette::fireOrange);
+        Ui::drawIcon (g, ic, headIcon.toFloat(), track.isMaster ? Palette::violet.brighter (0.45f) : Colour (0xffb9b2c6).interpolatedWith (Palette::fireOrange, selected));
     }
     // ingresso e uscita: icone (microfono, altoparlante); il nome completo e' nel tooltip dei menu
-    auto capIcon = [&g] (Rectangle<int> c, const char* name)
+    auto capIcon = [&g] (Rectangle<int> c, const char* name, bool missing)
     {
-        if (c.isEmpty()) return;
-        Ui::drawIcon (g, name, c.toFloat().withWidth (16.0f).withSizeKeepingCentre (14.0f, 14.0f).translated (2.0f, 0.0f), Palette::textDim);
+        if (! c.isEmpty()) Ui::drawIcon (g, name, c.toFloat().withWidth (15.0f).withSizeKeepingCentre (15.0f, 15.0f), missing ? Colour (0xffffb357) : Palette::textDim);
     };
-    if (! track.isMaster) capIcon (inCaption, "mic");
-    capIcon (outCaption, "audio");
-    g.drawText ("PAN", panCaption, Justification::centredLeft, false);
+    if (! track.isMaster) capIcon (inCaption, "mic", inMissing);
+    capIcon (outCaption, "audio", outMissing);
+    if (g.clipRegionIntersects (panCaption))
+    {
+        g.setFont (FontOptions (12.0f));
+        g.setColour (Palette::textDim);
+        g.drawText ("Pan", panCaption, Justification::centred, false);
+    }
 }
 
 void TrackRow::setSilenced (bool s)
@@ -479,39 +557,40 @@ void TrackRow::setSilenced (bool s)
 
 void TrackRow::paintOverChildren (Graphics& g)
 {
-    if (! silenced && shownAsleep)
-    {
-        // traccia sospesa (silenzio in ingresso e in uscita): plugin fermi, ripartono da soli col segnale
-        const Font f (FontOptions (10.5f, Font::bold));
-        const String badge = "PAUSA";
-        const float w = GlyphArrangement::getStringWidth (f, badge) + 12.0f;
-        auto nb = nameLabel.getBounds().toFloat();
-        juce::Rectangle<float> pill (nb.getRight() - w, nb.getCentreY() - 8.0f, w, 16.0f);
-        g.setColour (Palette::panelLight);
-        g.fillRect (pill);
-        g.setColour (Palette::textDim);
-        g.drawRect (pill, 1.0f);
-        g.setFont (f);
-        g.drawText (badge, pill, Justification::centred, false);
-        return;
-    }
-    if (! silenced) return;
-    // traccia muta (o esclusa dal solo): velo scuro su tutto tranne M/S, e un'etichetta accanto al nome
-    Graphics::ScopedSaveState ss (g);
-    g.excludeClipRegion (muteButton.getBounds());   // M e S restano leggibili per riattivare la traccia
-    if (! track.isMaster) g.excludeClipRegion (soloButton.getBounds());
-    g.setColour (Palette::background.withAlpha (0.5f));
-    g.fillRect (getLocalBounds().toFloat().reduced (2.0f, 1.0f));
-    const String badge = track.mute.load() ? "MUTA" : "ESCLUSA (SOLO)";
-    const Font f (FontOptions (10.5f, Font::bold));
-    const float w = GlyphArrangement::getStringWidth (f, badge) + 14.0f;
-    auto nb = nameLabel.getBounds().toFloat();
-    juce::Rectangle<float> pill (nb.getRight() - w, nb.getCentreY() - 8.0f, w, 16.0f);
-    g.setColour (track.mute.load() ? Palette::mute : Palette::solo.darker (0.3f));
-    g.fillRect (pill);
-    g.setColour (track.mute.load() ? Colours::white : Colours::black);
+    static const Identifier veilId ("bq.sVeil");
+    const float dim = Ui::soft (*this, veilId, silenced);
+    if (dim > 0.0f && ! silenced) { paintVeil (g, dim); return; }   // si riaccende
+    if (! silenced && ! shownAsleep) return;
+    if (silenced) paintVeil (g, dim);
+    if (! g.clipRegionIntersects (headIcon.getUnion (nameLabel.getBounds()))) return;   // il meter si ridisegna spesso: niente testi fuori dalla sua area
+    const bool muted = track.mute.load();
+    // lo stato si legge sempre dall'icona accanto al nome; l'etichetta c'e' solo se non copre il nome
+    const auto col = ! silenced ? Palette::textDim : (muted ? Palette::mute.brighter (0.15f) : Palette::solo);
+    Ui::drawIcon (g, silenced ? "muted" : "pause", headIcon.toFloat(), col);
+    const String badge = ! silenced ? "Pausa" : (muted ? "Muta" : "Esclusa");
+    const Font f (FontOptions (11.0f, Font::bold));
+    const auto nb = nameLabel.getBounds().toFloat();
+    const float w = GlyphArrangement::getStringWidth (f, badge) + 10.0f;
+    if (GlyphArrangement::getStringWidth (nameLabel.getFont(), track.name) + 8.0f + w > nb.getWidth()) return;
+    const juce::Rectangle<float> pill (nb.getRight() - w, nb.getCentreY() - 8.0f, w, 16.0f);
+    g.setColour (col.withAlpha (0.18f));
+    g.fillRoundedRectangle (pill, 5.0f);
+    g.setColour (col);
     g.setFont (f);
     g.drawText (badge, pill, Justification::centred, false);
+}
+
+void TrackRow::paintVeil (Graphics& g, float amount)
+{
+    // traccia muta (o esclusa dal solo): velo leggero su tutto tranne la riga del nome e M/S: attenuata ma leggibile
+    Graphics::ScopedSaveState ss (g);
+    g.excludeClipRegion (muteButton.getBounds());
+    if (! track.isMaster) g.excludeClipRegion (soloButton.getBounds());
+    g.reduceClipRegion (getLocalBounds().withTop (nameLabel.getBottom() + 2));   // la riga del nome resta piena
+    const float vy = (float) nameLabel.getBottom() + 2.0f;
+    const auto veil = Colour (0xff100e17).withAlpha (0.36f * amount);
+    g.setGradientFill (ColourGradient (veil.withAlpha (0.0f), 0.0f, vy, veil, 0.0f, vy + 14.0f, false));
+    g.fillRoundedRectangle (getLocalBounds().toFloat().reduced ((float) inset), Ui::stripRadius);
 }
 
 void TrackRow::mouseDown (const MouseEvent& e)
@@ -525,10 +604,10 @@ void TrackRow::applyLock()
     // modalita' "Blocca" (live): restano attivi solo mute, solo, volume e cambio preset
     const bool on = ! owner.isLocked();
     for (Component* c : { (Component*) &inBox, (Component*) &outBox, (Component*) &monoButton, (Component*) &panKnob,
-                          (Component*) &removeButton, (Component*) &fxToggle, (Component*) &addFxButton, (Component*) &moreChip })
-        { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.3f); }
-    for (auto* c : chips)  { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.3f); }
-    for (auto* c : fxRows) { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.3f); }
+                          (Component*) &removeButton, (Component*) &fxToggle, (Component*) &addFxButton, (Component*) &addSlotButton, (Component*) &moreChip })
+        { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.65f); }
+    for (auto* c : chips)  { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.65f); }
+    for (auto* c : fxRows) { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.65f); }
     nameLabel.setEditable (! track.isMaster && on, ! track.isMaster && on, false);
     refreshPresets();
 }
@@ -594,88 +673,131 @@ void TrackRow::showTrackMenu()
 void TrackRow::resized()
 {
     // colonna verticale, dall'alto:
-    //   nome [elimina] / IN / OUT / M S MONO / preset / Effetti N [+ FX] / effetti... / PAN / fader + meter
-    auto r = getLocalBounds().reduced (2, 1);
-    r.removeFromTop (3);   // striscia col colore della traccia
-    r.reduce (5, 4);
+    //   icona nome [menu] / ingresso / uscita / M S MONO / preset / Effetti N [+] / effetti... / pan / fader + meter
+    const bool narrow = narrowStrips;            // colonne strette: senza le icone di ingresso e uscita (restano nel tooltip)
+    const bool compact = getHeight() < 520;      // finestra bassa: righe piu' fitte, lo spazio va agli effetti e al fader
+    const int gap = compact ? 3 : 4, lineH = compact ? 22 : 24;
+    auto r = getLocalBounds().reduced (inset).reduced (narrow ? 8 : 9, 0);
+    r.removeFromTop (compact ? 5 : 8);
+    r.removeFromBottom (compact ? 5 : 7);
 
-    auto head = r.removeFromTop (20);
-    if (! track.isMaster) { removeButton.setBounds (head.removeFromRight (20)); head.removeFromRight (2); }
-    head.removeFromLeft (20);   // icona accanto al nome
-    nameLabel.setBounds (head.translated (-4, 0));
-    r.removeFromTop (4);
-    auto line = [&r] { auto a = r.removeFromTop (22); r.removeFromTop (3); return a; };
+    auto head = r.removeFromTop (22);
+    if (! track.isMaster) { removeButton.setBounds (head.removeFromRight (20).withSizeKeepingCentre (20, 20)); head.removeFromRight (2); }
+    headIcon = head.removeFromLeft (16).withSizeKeepingCentre (16, 16);
+    nameLabel.setBounds (head);
+    r.removeFromTop (compact ? 4 : 6);
+    auto line = [&r, gap, lineH] { auto a = r.removeFromTop (lineH); r.removeFromTop (gap); return a; };
 
-    const bool narrow = narrowStrips;   // colonne strette: senza le scritte IN/OUT (restano nel tooltip)
-    const int capW = narrow ? 0 : 28;
+    const int capW = narrow ? 0 : 22;
     if (! track.isMaster) { auto a = line(); inCaption = a.removeFromLeft (capW); inBox.setBounds (a); }
     else inCaption = {};
     { auto a = line(); outCaption = a.removeFromLeft (capW); outBox.setBounds (a); }
     {
         auto a = line();
-        if (track.isMaster) muteButton.setBounds (a.removeFromLeft (30));
+        if (track.isMaster) muteButton.setBounds (a);
         else
         {
-            const int pw = narrow ? 26 : 30, gap = narrow ? 2 : 3;
+            const int pw = narrow ? 24 : 32;
             muteButton.setBounds (a.removeFromLeft (pw)); a.removeFromLeft (gap);
             soloButton.setBounds (a.removeFromLeft (pw)); a.removeFromLeft (gap);
             monoButton.setBounds (a);
-            monoButton.setButtonText (narrow ? "MN" : "MONO");
+            monoButton.setButtonText ("Mono");
         }
     }
     presetBox.setBounds (line());
-    {
-        auto a = line();
-        fxToggle.setBounds (a);
-        fxToggle.setButtonText ((narrow ? "FX " : "Effetti  ") + String ((int) track.plugins.size()));
-    }
 
-    // in basso: fader e meter affiancati, sopra il pan; gli effetti prendono lo spazio che resta
+    // in basso: pan, poi fader e meter affiancati, con le stesse altezze in tutte le colonne (master compreso).
+    // Finestra alta: all'elenco va lo spazio che serve alla traccia con piu' effetti (almeno 3 righe),
+    // il resto allunga fader e meter
     const int n = (int) track.plugins.size();
-    const int panH = 40;
-    const int fxWanted = jmax (1, n) * (track.fxExpanded ? 24 : 22);
-    const int faderH = jlimit (130, 260, r.getHeight() - panH - 6 - fxWanted);
+    const int panH = compact ? 40 : 52;
+    fxRowH = compact ? 21 : 23;
+    fxGap = compact ? 2 : 3;
+    const int panTop = compact ? 3 : 6, panBottom = compact ? 2 : 4, listBottom = compact ? 4 : 6, listTop = lineH + 2;
+    const int minFaderH = jlimit (120, 440, roundToInt ((float) (getHeight() - 240) * 0.68f)) - (panH - (compact ? 36 : 40));
+    const int stripTop = 2 * inset + (compact ? 5 + 22 + 4 + 5 : 8 + 22 + 6 + 7) + 4 * (lineH + gap);   // righe di una traccia (il master ne ha una in meno)
+    const int wantedList = jmax (3, owner.maxFxCount()) * (fxRowH + fxGap) - fxGap;
+    const int faderH = jmax (minFaderH, jmin (900, getHeight() - stripTop - listTop - wantedList - listBottom - panTop - panH - panBottom));
     auto strip = r.removeFromBottom (faderH);
-    fader.setBounds (strip.removeFromLeft (narrow ? 54 : 58));
-    fader.setTextBoxStyle (Slider::TextBoxBelow, false, narrow ? 54 : 58, 18);
-    strip.removeFromLeft (narrow ? 2 : 4);
+    const int meterW = narrow ? roundToInt ((float) strip.getWidth() * 0.52f) : jmin (strip.getWidth() * 56 / 100, 92);
+    const int faderW = jmax (1, strip.getWidth() - meterW - 4);
+    const int barsW = jmax (1, meterW - (int) DbMeter::vScaleW);
+    fader.setBounds (strip.removeFromLeft (faderW));
+    fader.setTextBoxStyle (Slider::TextBoxBelow, false, faderW, 18);
+    strip.removeFromLeft (4);
     dbMeter.setBounds (strip);
-    r.removeFromBottom (6);
+    r.removeFromBottom (panBottom);
     auto pan = r.removeFromBottom (panH);
-    panCaption = narrow ? Rectangle<int>() : pan.removeFromLeft (30).withSizeKeepingCentre (30, 14);
+    // manopola in asse con il fader, "PAN" e valore in asse con le barre del meter
+    const int panTextW = jmin (meterW, jmax (barsW, 38));
+    panKnob.getProperties().set ("bq.pan", faderW);
+    panKnob.getProperties().set ("bq.panText", panTextW);
     panKnob.setBounds (pan);
-    r.removeFromBottom (4);
+    panKnob.resized();   // la disposizione dipende anche da "bq.pan"
+    panCaption = pan.withTrimmedLeft (faderW + 4).withWidth (panTextW).withTop (pan.getCentreY() - 16).withHeight (15);
+    r.removeFromBottom (panTop);
+    r.removeFromBottom (listBottom);
 
-    // effetti: elenco scorrevole con la rotella (tutti raggiungibili, niente "+N")
+    // effetti: titolo con il "+" sempre raggiungibile, poi l'elenco scorrevole alto un numero intero di righe
+    auto fxHead = r.removeFromTop (lineH);
+    r.removeFromTop (2);
+    const int pitch = fxRowH + fxGap;
+    fxList.setBounds (r.withHeight (jmax (0, jmax (1, (r.getHeight() + fxGap) / pitch) * pitch - fxGap)));
+    addFxButton.setButtonText (n > 0 ? String() : String (narrow ? "Aggiungi" : "Aggiungi effetto"));
+    Ui::style (addFxButton, n > 0 ? "ghost" : "dashed");
+    addFxButton.setBounds (n > 0 ? fxHead.removeFromRight (24) : r);
+    fxToggle.setBounds (fxHead);
+    fxToggle.setButtonText (n == 0 ? String (narrow ? "FX" : "Effetti") : (narrow ? "FX " : "Effetti  ") + String (n));   // vuoto: lo dice gia' la riga sotto
+    Ui::icon (fxToggle, n == 0 ? "" : track.fxExpanded ? "chev-down" : "chev-right");   // niente da aprire: niente freccia
     moreChip.setVisible (false);
-    fxList.setBounds (r);
+    // sotto l'ultimo effetto, se resta almeno una riga: posto libero da cliccare, grande quanto lo spazio che avanza
+    const auto slot = r.withTrimmedTop (n * pitch);
+    addSlotButton.setButtonText (narrow ? "Aggiungi" : "Aggiungi effetto");
+    addSlotButton.setBounds (slot);
+    addSlotButton.setVisible (n > 0 && slot.getHeight() >= fxRowH);
+    addFxButton.setVisible (n == 0 || ! addSlotButton.isVisible());   // il "+" nel titolo solo quando l'elenco e' pieno
     layoutFx();
 }
 
 void TrackRow::layoutFx()
 {
-    const int h = track.fxExpanded ? 22 : 20, gap = 2;
+    const int h = fxRowH, gap = fxGap;
     const int count = track.fxExpanded ? fxRows.size() : chips.size();
-    fxList.contentH = count * (h + gap) + 24;   // + riga "Aggiungi effetto"
+    fxList.contentH = jmax (0, count * (h + gap) - gap);
     fxList.scroll = jlimit (0, jmax (0, fxList.contentH - fxList.getHeight()), fxList.scroll);
-    const int w = fxList.getWidth() - (fxList.canScroll() ? 6 : 0);   // spazio per la barra di scorrimento
+    const int w = fxList.getWidth() - (fxList.canScroll() ? 7 : 0);   // spazio per la barra di scorrimento
     for (int i = 0; i < count; ++i)
     {
         Component* c = track.fxExpanded ? (Component*) fxRows[i] : (Component*) chips[i];
         c->setBounds (0, i * (h + gap) - fxList.scroll, w, h);
         c->setVisible (true);
     }
-    addFxButton.setButtonText (narrowStrips ? "Effetto" : "Aggiungi effetto");
-    addFxButton.setBounds (0, count * (h + gap) - fxList.scroll, w, 24);
     fxList.repaint();
 }
 
 //==============================================================================
 //  MainComponent
 //==============================================================================
+int MainComponent::maxFxCount() const
+{
+    size_t n = engine.getMaster().plugins.size();
+    for (auto& t : engine.getTracks()) n = jmax (n, t->plugins.size());
+    return (int) n;
+}
+
+void MainComponent::fxCountChanged (const TrackRow& changed)
+{
+    const int n = maxFxCount();
+    if (n == shownMaxFx) return;
+    shownMaxFx = n;
+    for (auto* r : rows) if (r != &changed) r->resized();
+    if (masterRow != nullptr && masterRow.get() != &changed) masterRow->resized();
+}
+
 MainComponent::MainComponent()
 {
     LookAndFeel::setDefaultLookAndFeel (&lnf);
+    Dlg::installTexts();   // testi di JUCE in italiano, prima che nascano le finestre
 
     // nuovo nome: porta con sé impostazioni, lista plugin e ultima sessione del vecchio "BackMultitrack LIVE"
     if (! previewMode)
@@ -744,7 +866,7 @@ MainComponent::MainComponent()
     presetButton.onClick = [this] { showPresetMenu(); };
     presetButton.setTooltip ("Preset e sessioni: Adobe Audition (.sesx), Equalizer APO (.txt), progetti BACKQUALIZER");
     testButton.onClick = [this] { engine.testSamplesRemaining = (int) (engine.getSampleRate() * 2.0); };
-    testButton.setTooltip ("Manda 2 secondi di click identici su L e R:\nse li senti al centro, il programma e' perfettamente sincronizzato");
+    testButton.setTooltip (juce::String (u8"Manda 2 secondi di click identici su L e R:\nse li senti al centro, il programma \u00e8 perfettamente sincronizzato"));
 
     newButton.onClick      = [this] { newProject(); };
     openButton.onClick     = [this] { openProject(); };
@@ -772,8 +894,23 @@ MainComponent::MainComponent()
     Ui::style (configureAudioButton, "primary");
     Ui::icon (configureAudioButton, "audio");
     configureAudioButton.setColour (TextButton::textColourOffId, Colours::black);
+    configureAudioButton.setTooltip (juce::String (u8"Apre le impostazioni audio: scegli la scheda, gli ingressi e le uscite. Serve quando l'audio \u00e8 fermo."));
     configureAudioButton.onClick = [this] { audioButton.triggerClick(); };
     addChildComponent (configureAudioButton);
+    // la barra in alto ha passaggio e pressione evidenti (icona arancio, fondo che si scurisce)
+    for (auto* b : { &projectButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &lockButton, &zoomButton, &configureAudioButton })
+        b->getProperties().set ("bq.bar", true);
+    projectButton.getProperties().set ("bq.iconRight", true);
+    // progetto senza tracce: le due cose da fare, al centro della finestra
+    Ui::style (emptyAddButton, "primary");
+    Ui::icon (emptyAddButton, "plus");
+    emptyAddButton.setColour (TextButton::textColourOffId, Colours::black);
+    emptyAddButton.setTooltip (addTrackButton.getTooltip());
+    emptyAddButton.onClick = [this] { addTrack(); };
+    Ui::icon (emptyOpenButton, "open");
+    emptyOpenButton.setTooltip (openButton.getTooltip());
+    emptyOpenButton.onClick = [this] { openProject(); };
+    for (auto* b : { &emptyAddButton, &emptyOpenButton }) { b->getProperties().set ("bq.bar", true); addChildComponent (b); }
 
     {
         auto src = ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
@@ -782,7 +919,7 @@ MainComponent::MainComponent()
             logo = src;   // il PNG ha gia' la trasparenza
 
             // filigrana opaca già miscelata con lo sfondo (niente alpha parziale = niente artefatti)
-            watermark = Image (Image::RGB, src.getWidth(), src.getHeight(), false);
+            watermark = Image (Image::RGB, src.getWidth(), src.getHeight(), false, SoftwareImageType());
             for (int y = 0; y < src.getHeight(); ++y)
                 for (int x = 0; x < src.getWidth(); ++x)
                 {
@@ -808,10 +945,10 @@ MainComponent::MainComponent()
     cpuLabel.setTitle ("CPU e latenza");
     cpuLabel.setDescription ("Clic per vedere la latenza di ogni plugin");
 
-    Ui::style (addRowButton, "dashed");
+    Ui::style (addRowButton, "rail");
     addRowButton.setButtonText ({});
     Ui::icon (addRowButton, "plus");
-    addRowButton.setColour (TextButton::textColourOffId, Palette::textDim);
+    addRowButton.setColour (TextButton::textColourOffId, Palette::text);
     addRowButton.setTooltip ("Aggiungi una traccia (Ctrl+T)");
     addRowButton.onClick = [this] { addTrack(); };
     trackList.addAndMakeVisible (addRowButton);
@@ -848,7 +985,7 @@ MainComponent::MainComponent()
     if (auto last = settings->getValue ("currentFile"); last.isNotEmpty() && File (last).existsAsFile())
         currentFile = File (last);
 
-    projectLabel.setFont (FontOptions (12.0f, Font::bold));
+    projectLabel.setFont (FontOptions (12.5f));
     projectLabel.setMinimumHorizontalScale (1.0f);
     addAndMakeVisible (projectLabel);
     undoToast.button.onClick = [this]
@@ -874,12 +1011,16 @@ MainComponent::MainComponent()
     startTimerHz (60);   // meter fluidi: 60 aggiornamenti al secondo (si ridisegna solo cio' che cambia)
     addAndMakeVisible (spectrum);
     spectrum.onSourceMenu = [this] (Rectangle<int> a) { showSourceMenu (a); };
+    spectrum.setPeaks (settings->getBoolValue ("analyzerPeaks", true));
+    spectrum.onPeaksChanged = [this] (bool on) { if (auto* s = appProperties.getUserSettings()) s->setValue ("analyzerPeaks", on); };
     chainStrip = std::make_unique<ChainStrip> (*this);
     addAndMakeVisible (*chainStrip);
     addAndMakeVisible (sparkLayer);
-    addMouseListener (&sparkLayer, true);
-    if (! previewMode) sparkLayer.startIntro();
-    showWatcher = std::make_unique<ShowWatcher> (this, [this] { if (isShowing()) startTimerHz (60); });
+    if (bqAnimationsEnabled())   // "Effetti di animazione" spenti in Windows: niente scintille ne' apertura animata
+    {
+        addMouseListener (&sparkLayer, true);
+        if (! previewMode) sparkLayer.startIntro();
+    }
 
     if (knownPlugins.getNumTypes() == 0 && ! previewMode)
         MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)]
@@ -937,7 +1078,7 @@ void MainComponent::renderBackdrop (float px)
     // sfondo: blu notte con onde di seta arancio e viola (come le superfici degli effetti), calcolato una volta sola
     backdropScale = px;
     const int W = jmax (1, roundToInt ((float) getWidth() * px)), H = jmax (1, roundToInt ((float) getHeight() * px));
-    backdrop = Image (Image::RGB, W, H, true);
+    backdrop = cachedImage (Image::RGB, W, H, true);
     Graphics g (backdrop);
     g.addTransform (AffineTransform::scale (px));
     const float w = (float) getWidth(), h = (float) getHeight();
@@ -1016,118 +1157,145 @@ void MainComponent::renderBackdrop (float px)
             g.strokePath (curve (wv.spread * (float) k / 13.0f), PathStrokeType (k == 0 ? 1.8f : 0.9f));
         }
     }
-    // scintille lungo l'onda principale (pulviscolo luminoso)
-    {
-        Random rng (7);
-        const auto& wv = waves[0];
-        for (int i = 0; i < 260; ++i)
-        {
-            const float t = 0.15f + 0.6f * rng.nextFloat();
-            const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase));
-            const float spread = (rng.nextFloat() - 0.3f) * 0.12f * (1.0f - std::abs (t - 0.4f));
-            const Point<float> pt (-0.05f * w + t * 1.1f * w, (y + spread) * h);
-            const float sz = 0.8f + 1.8f * rng.nextFloat() * rng.nextFloat();
-            g.setColour (Palette::fireOrange.interpolatedWith (Palette::fireYellow, rng.nextFloat()).withAlpha (0.25f + 0.6f * rng.nextFloat()));
-            g.fillEllipse (Rectangle<float> (sz, sz).withCentre (pt));
-        }
-    }
     // vignettatura ai bordi
     g.setGradientFill (ColourGradient (Colours::transparentBlack, w * 0.5f, h * 0.45f, Colours::black.withAlpha (0.55f), 0.0f, h * 1.1f, true));
     g.fillAll();
     // bordi della finestra: luce arancio a sinistra, viola a destra
-    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.22f), 0.0f, h * 0.6f, Palette::fireOrange.withAlpha (0.0f), w * 0.12f, h * 0.6f, false));
+    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.14f), 0.0f, h * 0.6f, Palette::fireOrange.withAlpha (0.0f), w * 0.12f, h * 0.6f, false));
     g.fillRect (0.0f, 0.0f, w * 0.12f, h);
-    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.22f), w, h * 0.4f, Palette::violet.withAlpha (0.0f), w * 0.88f, h * 0.4f, false));
+    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.14f), w, h * 0.4f, Palette::violet.withAlpha (0.0f), w * 0.88f, h * 0.4f, false));
     g.fillRect (w * 0.88f, 0.0f, w * 0.12f, h);
     {
-        ColourGradient eg (Palette::fireOrange.withAlpha (0.8f), 0.0f, 0.0f, Palette::violet.withAlpha (0.8f), w, 0.0f, false);
+        ColourGradient eg (Palette::fireOrange.withAlpha (0.38f), 0.0f, 0.0f, Palette::violet.withAlpha (0.42f), w, 0.0f, false);
         g.setGradientFill (eg);
-        g.drawRoundedRectangle (Rectangle<float> (0.5f, 0.5f, w - 1.0f, h - 1.0f), 10.0f, 1.2f);
+        g.drawRoundedRectangle (Rectangle<float> (0.5f, 0.5f, w - 1.0f, h - 1.0f), 10.0f, 1.0f);
     }
+    // barra in alto e barra di stato: fasce scure piene con una linea sottile, come parte della finestra
+    const auto bar = Colour (0xff0b0a11);
+    g.setColour (bar.withAlpha (0.80f));
+    g.fillRect (1.0f, 1.0f, w - 2.0f, (float) toolbarHeight - 1.0f);
+    g.fillRect (1.0f, h - (float) statusBarHeight, w - 2.0f, (float) statusBarHeight - 1.0f);
+    g.setColour (Ui::hairline (0.08f));
+    g.fillRect (1.0f, (float) toolbarHeight - 1.0f, w - 2.0f, 1.0f);
+    g.fillRect (1.0f, h - (float) statusBarHeight, w - 2.0f, 1.0f);
 }
 
 void MainComponent::paint (Graphics& g)
 {
     const float px = g.getInternalContext().getPhysicalPixelScaleFactor();
-    if (! backdrop.isValid() || backdropScale != px
+    if (! backdrop.isValid() || cacheLost (backdrop) || backdropScale != px
         || backdrop.getWidth() != jmax (1, roundToInt ((float) getWidth() * px)) || backdrop.getHeight() != jmax (1, roundToInt ((float) getHeight() * px)))
         renderBackdrop (px);
     if (px == 1.0f) g.drawImageAt (backdrop, 0, 0);
     else g.drawImageTransformed (backdrop, AffineTransform::scale (1.0f / px));
 
-    {
-        // area libera a destra delle tracce: riquadro di vetro con bordo viola
-        const auto vb = viewport.getBounds();
-        const int x0 = vb.getX() + trackList.getWidth() - viewport.getViewPositionX() + 6;
-        if (x0 < vb.getRight() - 60 && ! engine.getTracks().empty())
-        {
-            auto fr = Rectangle<int> (x0, vb.getY() + 2, vb.getRight() - x0 - 2, vb.getHeight() - 4).toFloat();
-            g.setColour (Colour (0x40100e18));
-            g.fillRoundedRectangle (fr, 12.0f);
-            g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.45f), fr.getRight(), fr.getY(), Palette::fireOrange.withAlpha (0.25f), fr.getX(), fr.getBottom(), false));
-            g.drawRoundedRectangle (fr.reduced (0.5f), 12.0f, 1.0f);
-        }
-    }
-    auto top = getLocalBounds().removeFromTop (toolbarHeight);
-    if (! toolbarGroup.isEmpty())
-    {
-        // pulsanti principali raccolti in un riquadro di vetro scuro
-        auto tg = toolbarGroup.toFloat();
-        g.setColour (Colour (0xb0100e18));
-        g.fillRoundedRectangle (tg, 10.0f);
-        g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.10f), 0.0f, tg.getY(), Colours::white.withAlpha (0.02f), 0.0f, tg.getBottom(), false));
-        g.drawRoundedRectangle (tg.reduced (0.5f), 10.0f, 1.0f);
-    }
-
-    if (logo.isValid())
-        g.drawImage (logo, Rectangle<float> (6.0f, 4.0f, 30.0f, 30.0f), RectanglePlacement::centred);
+    // la barra in alto si ridisegna solo se serve (l'analizzatore chiede 60 ridisegni al secondo, ma non qui)
+    const bool bar = g.clipRegionIntersects ({ 0, 0, getWidth(), toolbarHeight });
+    g.setOpacity (1.0f);
+    if (bar && logo.isValid())
+        g.drawImage (logo, Rectangle<float> (8.0f, 5.0f, 30.0f, 30.0f), RectanglePlacement::centred);
 
     if (titlePath.isEmpty())   // il titolo non cambia: il tracciato si crea una volta sola
     {
         GlyphArrangement ga;
-        ga.addFittedText (Font (FontOptions (15.0f, Font::bold)), "BACKQUALIZER", 42.0f, 11.0f, 130.0f, 18.0f, Justification::left, 1, 1.0f);
+        ga.addFittedText (Font (FontOptions (15.0f, Font::bold)), "BACKQUALIZER", 46.0f, 11.0f, 130.0f, 18.0f, Justification::left, 1, 1.0f);
         ga.createPath (titlePath);
     }
     g.setColour (Palette::text);
-    if (logoTextVisible) g.fillPath (titlePath);
+    if (bar && logoTextVisible) g.fillPath (titlePath);
 
-    for (int x : toolbarSeparators)
+    if (bar) for (int x : toolbarSeparators)
     {
-        g.setColour (Palette::outline);
-        g.drawVerticalLine (x, 9.0f, (float) toolbarHeight - 9.0f);
+        g.setColour (Ui::hairline (0.14f));
+        g.fillRect (Rectangle<float> ((float) x, 12.0f, 1.0f, (float) toolbarHeight - 24.0f));
     }
-    if (! noDeviceArea.isEmpty())
+    if (! noDeviceArea.isEmpty() && g.clipRegionIntersects (noDeviceArea))
     {
+        // avviso: pannello come gli altri, con l'icona ambra; il colore pieno resta sul pulsante che risolve
         auto b = noDeviceArea.toFloat();
-        g.setColour (Palette::fireYellow.withAlpha (0.10f));
-        g.fillRoundedRectangle (b, 6.0f);
-        g.setColour (Palette::fireYellow);
-        g.drawRoundedRectangle (b.reduced (0.5f), 6.0f, 1.2f);
-        g.setFont (FontOptions (13.0f, Font::bold));
-        g.drawText ("! Nessuna scheda audio attiva: l'audio e' fermo.", b.withTrimmedLeft (10.0f).withTrimmedRight (150.0f), Justification::centredLeft, true);
-    }
-    {
-        // barra di stato: riquadro di vetro con bordo che sfuma dall'arancio al viola
-        auto sb = statusBarArea.toFloat().reduced (6.0f, 2.0f);
-        g.setColour (Colour (0xc00f0d16));
-        g.fillRoundedRectangle (sb, 8.0f);
-        g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.7f), sb.getX(), 0.0f, Palette::violet.withAlpha (0.5f), sb.getRight(), 0.0f, false));
-        g.drawRoundedRectangle (sb.reduced (0.5f), 8.0f, 1.0f);
+        g.setColour (Colour (0xf4191623));
+        g.fillRoundedRectangle (b, Ui::panelRadius);
+        g.setGradientFill (ColourGradient (Palette::fireYellow.withAlpha (0.13f), b.getX(), 0.0f, Palette::fireYellow.withAlpha (0.0f), b.getX() + 340.0f, 0.0f, false));
+        g.fillRoundedRectangle (b, Ui::panelRadius);
+        g.setColour (Palette::fireYellow.withAlpha (0.30f));
+        g.drawRoundedRectangle (b.reduced (0.5f), Ui::panelRadius, 1.0f);
+        b.removeFromLeft (12.0f);
+        Ui::drawIcon (g, "warning", b.removeFromLeft (17.0f), Palette::fireYellow);
+        g.setColour (Palette::text);
+        g.setFont (FontOptions (13.5f));
+        b = b.withTrimmedLeft (9.0f).withTrimmedRight (164.0f);
+        const String what (juce::String (u8"Nessuna scheda audio attiva: l'audio \u00e8 fermo."));
+        const Font nf (FontOptions (13.5f));
+        g.drawText (what, b, Justification::centredLeft, true);
+        // seconda frase attenuata: solo se ci sta intera
+        const String how ("Scegli ingresso e uscita per iniziare.");
+        b.removeFromLeft (GlyphArrangement::getStringWidth (nf, what) + 8.0f);
+        if (GlyphArrangement::getStringWidth (nf, how) + 2.0f < b.getWidth())
+        {
+            g.setColour (Palette::textDim);
+            g.drawText (how, b, Justification::centredLeft, false);
+        }
     }
 
-    if (engine.getTracks().empty())
+    if (! emptyArea.isEmpty() && g.clipRegionIntersects (emptyArea)) paintEmptyProject (g);
+}
+
+/** Progetto senza tracce: cosa fa il programma in tre passi, sopra i pulsanti per iniziare. */
+void MainComponent::paintEmptyProject (Graphics& g)
+{
+    const auto r = emptyArea.toFloat();
+    Ui::drawPanel (g, r);
+    const float cx = r.getCentreX(), top = (float) emptyAddButton.getY();
+    const bool steps = r.getHeight() > 330.0f && r.getWidth() > 560.0f;
+    g.setColour (Palette::text);
+    g.setFont (FontOptions (24.0f, Font::bold));
+    g.drawText ("Nessuna traccia", Rectangle<float> (r.getX(), top - (steps ? 222.0f : 84.0f), r.getWidth(), 32.0f), Justification::centred, true);
+    g.setColour (Palette::textDim);
+    g.setFont (FontOptions (14.0f));
+    g.drawText ("Aggiungi una traccia per far passare la voce o uno strumento dagli effetti",
+                Rectangle<float> (r.getX(), top - (steps ? 187.0f : 50.0f), r.getWidth(), 22.0f).reduced (16.0f, 0.0f), Justification::centred, true);
+    if (! steps) return;
+    struct Step { const char *icon, *title, *text; };
+    static const Step list[] = { { "mic", "Ingresso", "Microfono, linea o cavo virtuale" },
+                                 { "chain", "Effetti", "Integrati oppure plugin VST" },
+                                 { "crown", "Master", "Mix e uscita verso la scheda" } };
+    // il percorso del segnale: tre tappe unite da una linea, spenta finche' non c'e' audio
+    const float w = jmin (250.0f, (r.getWidth() - 40.0f) / 3.0f), y = top - 122.0f;
+    for (int k = 0; k < 3; ++k)
     {
+        const float x = cx + (float) (k - 1) * w;
+        Ui::drawIcon (g, list[k].icon, Rectangle<float> (30.0f, 30.0f).withCentre ({ x, y }), k == 2 ? Palette::violet.brighter (0.4f) : Palette::fireOrange);
+        if (k < 2)
+        {
+            g.setColour (Ui::hairline (0.18f));
+            g.fillRect (Rectangle<float> (x + 34.0f, std::round (y), w - 68.0f, 1.0f));
+        }
+        g.setColour (Palette::text);
+        g.setFont (FontOptions (14.5f, Font::bold));
+        g.drawText (list[k].title, Rectangle<float> (w, 20.0f).withCentre ({ x, y + 37.0f }), Justification::centred, true);
         g.setColour (Palette::textDim);
-        g.setFont (FontOptions (16.0f));
-        g.drawText ("Nessuna traccia - premi \"+ Traccia\" per iniziare",
-                    viewport.getBounds(), Justification::centred);
+        g.setFont (FontOptions (13.0f));
+        g.drawText (list[k].text, Rectangle<float> (w - 8.0f, 18.0f).withCentre ({ x, y + 58.0f }), Justification::centred, true);
     }
+}
+
+void MainComponent::updatePrimary()
+{
+    // senza scheda audio il primo passo e' configurarla; poi, a progetto vuoto, il pulsante al centro; altrimenti quello in alto
+    auto fill = [] (TextButton& b, bool on)
+    {
+        Ui::style (b, on ? "primary" : "");
+        b.setColour (TextButton::textColourOffId, on ? Colours::black : Palette::text);
+    };
+    fill (addTrackButton, ! showNoDeviceBanner && ! rows.isEmpty());
+    fill (emptyAddButton, ! showNoDeviceBanner);
 }
 
 void MainComponent::resized()
 {
+    updatePrimary();
     auto r = getLocalBounds();
-    auto top = r.removeFromTop (toolbarHeight).reduced (6, 6);
+    auto top = r.removeFromTop (toolbarHeight).reduced (margin, 6);
 
     // barra in alto (fa anche da barra del titolo): [logo BACKQUALIZER  progetto v]   [+ Traccia | Audio Plugin Preset]   [Test Blocca 100%  _ [] X]
     toolbarSeparators.clear();
@@ -1146,70 +1314,116 @@ void MainComponent::resized()
     maxButton.setBounds (top.removeFromRight (40));
     minButton.setBounds (top.removeFromRight (40));
     top.removeFromRight (10);
-    zoomButton.setBounds (top.removeFromRight (widthOf (zoomButton)));
+    zoomButton.setBounds (top.removeFromRight (42 + roundToInt (GlyphArrangement::getStringWidth (numberFont (15.0f), zoomButton.getButtonText()))));
     top.removeFromRight (2);
     lockButton.setBounds (top.removeFromRight (widthOf (lockButton)));
     top.removeFromRight (2);
     testButton.setBounds (top.removeFromRight (widthOf (testButton)));
     top.removeFromRight (10);
     // sinistra: logo, nome, progetto
-    top.removeFromLeft (tiny ? 40 : 170);
+    top.removeFromLeft (tiny ? 38 : 172);
     projectButton.setBounds (top.removeFromLeft (jmin (tiny ? 120 : 220, widthOf (projectButton))));
     top.removeFromLeft (10);
-    // centro: azioni principali in un riquadro, centrato nello spazio libero
-    const int groupW = widthOf (addTrackButton) + widthOf (audioButton) + widthOf (pluginsButton) + widthOf (presetButton) + 6 + 14 + 16;
+    // centro: azioni principali, centrate nello spazio libero
+    addTrackButton.setButtonText ("Aggiungi traccia");
+    auto groupWidth = [&] { return widthOf (addTrackButton) + widthOf (audioButton) + widthOf (pluginsButton) + widthOf (presetButton) + 6 + 14 + 16; };
+    if (groupWidth() + 8 > top.getWidth()) addTrackButton.setButtonText ({});   // non ci sta: solo il "+", mai una scritta tagliata
+    const int groupW = groupWidth();
     int gx = jmax (top.getX() + 8, top.getCentreX() - groupW / 2);
     auto placeAt = [&] (TextButton& b) { b.setBounds (gx, top.getY(), widthOf (b), top.getHeight()); gx += b.getWidth() + 2; };
     gx += 8;
-    const int groupX = gx;
     placeAt (addTrackButton);
     gx += 6; toolbarSeparators.push_back (gx); gx += 8;
     placeAt (audioButton); placeAt (pluginsButton); placeAt (presetButton);
-    toolbarGroup = Rectangle<int> (groupX - 8, 4, presetButton.getRight() + 8 - (groupX - 8), toolbarHeight - 8);
 
     // barra di stato in basso: dispositivo a sinistra, CPU / latenza / L-R a destra
-    statusBarArea = r.removeFromBottom (34);
+    statusBarArea = r.removeFromBottom (statusBarHeight);
+    {
+        auto sb = statusBarArea.reduced (margin + 4, 0);
+        cpuLabel.setBounds (sb.removeFromRight (jmin (jmax (420, cpuLabel.wantedWidth()), roundToInt ((float) sb.getWidth() * 0.6f))).withTrimmedRight (-6));
+        const int pw = projectLabel.getText().isEmpty() ? 0 : jmin (sb.getWidth() / 2, (int) GlyphArrangement::getStringWidth (Font (FontOptions (12.5f)), projectLabel.getText()) + 38);
+        projectLabel.setBounds (sb.removeFromLeft (pw));
+        statusLabel.setBounds (sb);
+        // "Annulla": al posto del messaggio di stato, tra il progetto e le voci a destra
+        const int right = cpuLabel.getRight() - cpuLabel.usedWidth() - 4;
+        undoToast.setBounds (sb.getX(), statusBarArea.getY() + 2, jlimit (200, 460, right - sb.getX()), statusBarHeight - 4);
+    }
+
+    r.reduce (margin, 0);
+    r.removeFromTop (margin);
+    r.removeFromBottom (margin);
     noDeviceArea = {};
     if (showNoDeviceBanner)
     {
-        noDeviceArea = r.removeFromTop (30).reduced (4, 3);
-        configureAudioButton.setBounds (noDeviceArea.reduced (3, 2).removeFromRight (140));
+        noDeviceArea = r.removeFromTop (34);
+        r.removeFromTop (panelGap);
+        configureAudioButton.setBounds (noDeviceArea.reduced (5, 5).removeFromRight (146));
     }
     configureAudioButton.setVisible (showNoDeviceBanner);
-    {
-        auto sb = statusBarArea.reduced (14, 5);
-        cpuLabel.setBounds (sb.removeFromRight (jmin (420, sb.getWidth() / 2)));
-        const int pw = jmin (sb.getWidth() / 2, (int) GlyphArrangement::getStringWidth (Font (FontOptions (12.5f)), projectLabel.getText()) + 56);
-        projectLabel.setBounds (sb.removeFromLeft (pw));
-        statusLabel.setBounds (sb);
-    }
 
     // catena effetti della traccia selezionata in basso (se c'e' spazio)
     chainArea = {};
-    if (r.getHeight() > 520) chainArea = r.removeFromBottom (112).reduced (4, 4);
+    Rectangle<int> bandSpectrum;   // non vuoto: analizzatore in basso a destra, accanto alla catena
+    if (r.getHeight() > 500 && ! rows.isEmpty())
+    {
+        int h = jlimit (110, 128, r.getHeight() * 10 / 54);
+        // molte tracce in una finestra grande: a destra l'analizzatore sarebbe alto e stretto. Si mette largo in basso
+        // accanto alla catena, e le colonne prendono tutta la larghezza
+        const int left = r.getWidth() - rows.size() * TrackRow::stripWidth() - addRowW - TrackRow::stripWidth() + 2 * TrackRow::inset - 2 * panelGap;
+        const bool tall = left < (r.getHeight() - h - panelGap) * 3 / 4;
+        if (tall && r.getHeight() > 760 && r.getWidth() > 1500) h = jlimit (190, 220, r.getHeight() * 21 / 100);
+        chainArea = r.removeFromBottom (h);
+        r.removeFromBottom (panelGap);
+        if (h >= 190)
+        {
+            bandSpectrum = chainArea.removeFromRight (chainArea.getWidth() / 2);
+            chainArea.removeFromRight (panelGap);
+        }
+    }
     if (chainStrip != nullptr) { chainStrip->setVisible (! chainArea.isEmpty()); chainStrip->setBounds (chainArea); }
 
+    // I pannelli delle colonne sono rientrati di TrackRow::inset (ci sta l'alone della selezione): i componenti sono
+    // piu' larghi di altrettanto, cosi' i bordi disegnati cadono tutti sugli stessi margini
+    const int in = TrackRow::inset;
+    int stripW = TrackRow::stripWidth();
     // master: colonna fissa a destra, separata dalle tracce
     if (masterRow != nullptr)
     {
-        masterRow->setBounds (r.removeFromRight (TrackRow::stripWidth() + 4).reduced (2, 2));
-        r.removeFromRight (2);
+        masterRow->setBounds (r.removeFromRight (stripW - 2 * in).expanded (in));
+        r.removeFromRight (panelGap);
     }
-
     {
-        // tracce a sinistra, analizzatore nello spazio che resta (se le tracce sono tante si scorrono)
-        const int tracksW = rows.size() * TrackRow::stripWidth() + 44 + 6;   // + margini del viewport: niente barra di scorrimento inutile
-        const int minSpec = 380;
+        // tracce a sinistra, analizzatore nello spazio che resta (se le tracce sono tante si scorrono).
+        // Se per l'analizzatore non c'e' posto, le colonne si allargano: niente riquadri vuoti
+        const int n = rows.size();
+        const int tracksW = n > 0 ? n * stripW + addRowW : r.getWidth();   // nessuna traccia: tutto lo spazio per la schermata d'inizio
+        const int minSpec = bandSpectrum.isEmpty() ? 270 : 1 << 20, minSpecScroll = bandSpectrum.isEmpty() ? 380 : 1 << 20;   // gia' sistemato in basso
+        const int left = r.getWidth() - tracksW - panelGap;
+        const int bar = left + panelGap < 0 ? viewport.getScrollBarThickness() : 0;   // tracce da scorrere: tutti i pannelli finiscono sopra la barra
         int vw = r.getWidth();
-        if (r.getWidth() - tracksW >= minSpec) vw = tracksW;
-        else if (r.getWidth() >= 2 * minSpec) vw = r.getWidth() - minSpec;
-        spectrum.setVisible (vw < r.getWidth());
+        if (left >= minSpec) vw = tracksW;
+        else if (n > 0 && r.getWidth() >= 2 * minSpecScroll && left < 0) vw = r.getWidth() - minSpecScroll - panelGap;
+        else if (r.getWidth() > tracksW && n > 0) stripW = (r.getWidth() - addRowW) / n;
+        spectrum.setVisible (vw < r.getWidth() || ! bandSpectrum.isEmpty());
         auto vr = r.removeFromLeft (vw);
-        if (spectrum.isVisible()) spectrum.setBounds (r.reduced (4, 2));
+        r.removeFromLeft (panelGap);
+        if (spectrum.isVisible()) spectrum.setBounds (bandSpectrum.isEmpty() ? r.withTrimmedBottom (bar) : bandSpectrum);
+        if (masterRow != nullptr) masterRow->setBounds (masterRow->getBounds().withTrimmedBottom (bar));
         r = vr;
     }
-    viewport.setBounds (r.reduced (2, 2));
-    undoToast.setBounds (Rectangle<int> (jmin (560, r.getWidth() - 20), 34).withCentre ({ r.getCentreX(), r.getBottom() - 30 }));
+    viewport.setBounds (r.expanded (in));
+    emptyArea = rows.isEmpty() ? r : Rectangle<int>();
+    addRowButton.setVisible (! rows.isEmpty());
+    for (auto* b : { &emptyAddButton, &emptyOpenButton }) { b->setVisible (rows.isEmpty()); if (rows.isEmpty()) b->toFront (false); }
+    if (rows.isEmpty())
+    {
+        const bool steps = r.getHeight() > 330 && r.getWidth() > 560;   // come paintEmptyProject
+        const int bw = 178, bw2 = 158, gap = 10;
+        Rectangle<int> line (r.getCentreX() - (bw + gap + bw2) / 2, r.getCentreY() + (steps ? 84 : 14), bw + gap + bw2, 36);
+        emptyAddButton.setBounds (line.removeFromLeft (bw));
+        line.removeFromLeft (gap);
+        emptyOpenButton.setBounds (line);
+    }
     fxDragOverlay.setBounds (getLocalBounds());
     {
         const auto vb = viewport.getBounds().toFloat();
@@ -1226,17 +1440,17 @@ void MainComponent::resized()
     repaint();
 
     // tracce in colonne affiancate; se non ci stanno, si scorre in orizzontale
-    const int addW = 40;
-    const int totalW = rows.size() * TrackRow::stripWidth() + addW + 4;
-    const int contentH = viewport.getHeight() - (totalW > viewport.getWidth() ? viewport.getScrollBarThickness() : 0);
+    const int listW = rows.size() * stripW + addRowW + 2 * in;
+    const int contentH = viewport.getHeight() - (listW > viewport.getWidth() ? viewport.getScrollBarThickness() : 0);
     int x = 0;
     for (auto* row : rows)
     {
-        row->setBounds (x, 0, TrackRow::stripWidth(), contentH);
-        x += TrackRow::stripWidth();
+        row->setBounds (x, 0, stripW, contentH);
+        x += stripW;
     }
-    addRowButton.setBounds (x + 3, 2, addW - 6, contentH - 4);
-    trackList.setSize (x + addW + 4, contentH);
+    const int railW = rows.isEmpty() ? addRowW : jlimit (addRowW, addRowW + rows.size(), viewport.getWidth() - 2 * in - x);   // assorbe il resto della divisione
+    addRowButton.setBounds (x + in, in, railW, contentH - 2 * in);
+    trackList.setSize (listW, contentH);
     sparkLayer.setBounds (getLocalBounds());
     sparkLayer.toFront (false);
 }
@@ -1268,12 +1482,12 @@ void MainComponent::setLocked (bool shouldLock)
     if (auto* s = appProperties.getUserSettings()) s->setValue ("locked", locked);
     lockButton.setButtonText (locked ? "Bloccato" : "Blocca");
     lockButton.setTooltip (locked ? "Interfaccia bloccata per il live: funzionano solo mute, solo, volume e preset.\nClic (o Ctrl+L) per sbloccare."
-                                  : "Blocca l'interfaccia per il live (Ctrl+L): restano solo mute, solo, volume e preset,\ncosi' niente si cambia per sbaglio.");
+                                  : juce::String (u8"Blocca l'interfaccia per il live (Ctrl+L): restano solo mute, solo, volume e preset,\ncos\u00ec niente si cambia per sbaglio."));
     lockButton.setColour (TextButton::buttonColourId, locked ? Palette::solo : Colours::transparentBlack);
     lockButton.setColour (TextButton::textColourOffId, locked ? Colours::black : Palette::text);
     Ui::style (lockButton, locked ? "primary" : "ghost");
-    for (auto* b : { &newButton, &openButton, &saveAsButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &addRowButton, &configureAudioButton })
-        { b->setEnabled (! locked); b->setAlpha (locked ? 0.3f : 1.0f); }
+    for (auto* b : { &newButton, &openButton, &saveAsButton, &addTrackButton, &audioButton, &pluginsButton, &presetButton, &testButton, &addRowButton, &configureAudioButton, &emptyAddButton, &emptyOpenButton })
+        { b->setEnabled (! locked); b->setAlpha (locked ? 0.5f : 1.0f); }
     beginPresetCache();
     for (auto* r : rows) r->applyLock();
     if (masterRow != nullptr) masterRow->applyLock();
@@ -1694,13 +1908,12 @@ void MainComponent::pushUndo (UndoStep step, const String& toastMessage)
     undoStack.push_back (std::move (step));
     while (undoStack.size() > 200) undoStack.pop_front();   // i passi piu' vecchi (e cio' che tengono) si liberano
     if (toastMessage.isEmpty())
-        undoToast.setVisible (false);   // "Annulla" del messaggio deve annullare proprio l'azione annunciata
+        showToast (false);   // "Annulla" del messaggio deve annullare proprio l'azione annunciata
     else
     {
         undoUntil = Time::getMillisecondCounter() + 8000;
         undoToast.text.setText (toastMessage, dontSendNotification);
-        undoToast.setVisible (true);
-        undoToast.toFront (false);
+        showToast (true);
         resized();
     }
     markDirty();
@@ -1712,8 +1925,16 @@ void MainComponent::setDeviceStatus (const String& text)
     if (statusRestoreAt == 0) statusLabel.setText (text, dontSendNotification);
 }
 
+void MainComponent::showToast (bool show)
+{
+    undoToast.setVisible (show);
+    statusLabel.setVisible (! show);   // stesso posto: uno alla volta
+    if (show) undoToast.toFront (false);
+}
+
 void MainComponent::showStatus (const String& message)
 {
+    if (undoToast.isVisible()) undoToast.text.setText (message, dontSendNotification);   // il messaggio non resta nascosto sotto l'avviso
     statusLabel.setText (message, dontSendNotification);
     statusLabel.setColour (Label::textColourId, Palette::text);
     statusRestoreAt = Time::getMillisecondCounter() + 2500;
@@ -1723,12 +1944,12 @@ void MainComponent::clearUndo()
 {
     undoStack.clear();
     redoStack.clear();
-    undoToast.setVisible (false);
+    showToast (false);
 }
 
 void MainComponent::afterUndoRedo (bool valuesOnly)
 {
-    undoToast.setVisible (false);
+    showToast (false);
     if (valuesOnly)   // volume, pan, mute, solo, mono, nome: niente da ricollegare o ricostruire
     {
         for (auto* r : rows) r->refreshControls();
@@ -1749,7 +1970,7 @@ void MainComponent::undoLast()
     undoStack.pop_back();
     // un passo che non si puo' piu' applicare (es. l'effetto e' stato sostituito da un preset) si scarta,
     // senza passare in silenzio a un'azione piu' vecchia
-    if (! step.undo()) { showStatus ("Non piu' annullabile: " + step.label); return; }
+    if (! step.undo()) { showStatus (juce::String (u8"Non pi\u00f9 annullabile: ") + step.label); return; }
     showStatus ("Annullato: " + step.label);
     const bool valuesOnly = step.valuesOnly;
     redoStack.push_back (std::move (step));
@@ -1761,7 +1982,7 @@ void MainComponent::redoLast()
     if (redoStack.empty()) { showStatus ("Niente da ripetere"); return; }
     auto step = std::move (redoStack.back());
     redoStack.pop_back();
-    if (! step.redo()) { showStatus ("Non piu' ripetibile: " + step.label); return; }
+    if (! step.redo()) { showStatus (juce::String (u8"Non pi\u00f9 ripetibile: ") + step.label); return; }
     showStatus ("Ripetuto: " + step.label);
     step.coalesceKey = 0;   // non si fonde con i cambi successivi
     const bool valuesOnly = step.valuesOnly;
@@ -1951,7 +2172,10 @@ void MainComponent::retitlePluginWindow (PluginSlot& slot, const Track& t)
 {
     for (auto* w : pluginWindows)
         if (&w->slot == &slot)
+        {
             w->setName (slot.description.name + "  -  " + t.name);   // come in openPluginWindow
+            w->setPlaceKey (windowPlaceKey (slot, t));
+        }
 }
 
 //==============================================================================
@@ -2092,7 +2316,7 @@ void MainComponent::confirmDiscard (std::function<void()> proceed)
     const String name = currentFile != File() ? currentFile.getFileNameWithoutExtension() : String ("il progetto");
     AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
                                                .withTitle ("Modifiche non salvate")
-                                               .withMessage ("Salvare le modifiche a " + name + "?")
+                                               .withMessage (("Salvare le modifiche a " + name + "?").replace ("a il progetto", "al progetto"))
                                                .withButton ("Salva", 1)
                                                .withButton ("Non salvare", 2)
                                                .withButton ("Annulla", 0),
@@ -2162,13 +2386,31 @@ void MainComponent::showAddPluginMenu (Track& track, Component& target)
     PopupMenu m;
     const auto internalFx = AuditionFx::allDescriptions();
     // effetti integrati in primo piano: funzionano subito, anche senza nessun plugin installato
-    m.addSectionHeader ("Effetti integrati");
-    for (int i = 0; i < internalFx.size(); ++i)
-        m.addItem (1 + i, internalFx.getReference (i).name);
+    // raggruppati per uso su due colonne, prima i piu' usati; il codice della voce resta la posizione nell'elenco degli effetti
+    {
+        using K = AuditionFx::Kind;
+        struct Group { const char* title; std::vector<K> kinds; bool newColumn; };
+        const Group groups[] = {
+            { "Voce",           { K::voiceClean, K::denoise, K::deesser, K::pitchCorrector, K::voiceRestore, K::deepener }, false },
+            { "Tono",           { K::parametricEQ, K::tonalBalance, K::lowControl, K::apoEQ }, false },
+            { "Dinamica",       { K::compressor, K::hardLimiter, K::multiband, K::dynamics, K::dynamicBand }, true },
+            { "Colore e spazio", { K::retroColor, K::wider, K::autoVocoder }, false } };
+        const auto& infos = AuditionFx::infos();
+        std::array<bool, std::tuple_size_v<std::decay_t<decltype (infos)>>> listed {};
+        for (auto& gr : groups)
+        {
+            if (gr.newColumn) m.addColumnBreak();
+            m.addSectionHeader (gr.title);
+            for (auto k : gr.kinds)
+                for (size_t i = 0; i < infos.size(); ++i)
+                    if (infos[i].kind == k) { m.addItem (1 + (int) i, infos[i].name); listed[i] = true; }
+        }
+        for (size_t i = 0; i < infos.size(); ++i) if (! listed[i]) m.addItem (1 + (int) i, infos[i].name);   // effetti nuovi non ancora in un gruppo
+    }
     m.addSeparator();
     if (types.isEmpty())
     {
-        m.addItem (-1, "Plugin VST/VST3: nessuno trovato (Gestione plugin -> Scansiona)", true);
+        m.addItem (-1, "Cerca plugin VST/VST3...");   // nessuno in elenco: si va dritti alla ricerca
     }
     else
     {
@@ -2240,7 +2482,7 @@ void MainComponent::showAddPluginMenu (Track& track, Component& target)
 void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& target)
 {
     PopupMenu m;
-    m.addItem (1, "Apri editor");
+    m.addItem (1, "Apri");
     m.addItem (2, "Bypass", true, slot.bypassed.load());
     m.addSeparator();
     m.addItem (3, "Sposta in alto");
@@ -2299,7 +2541,7 @@ void MainComponent::showSlotMenu (Track& track, PluginSlot& slot, Component& tar
                 {
                     if (crashed) slotPtr->crashed = true;   // come negli altri casi: il plugin bloccato non viene piu' chiamato
                     showWarnings ("Preset", { "Impossibile salvare il preset di " + slotPtr->description.name
-                                              + (crashed ? String (" (il plugin si e' bloccato)") : String()) });
+                                              + (crashed ? String (juce::String (u8" (il plugin si \u00e8 bloccato)")) : String()) });
                     if (crashed) rebuildRows();
                 }
             });
@@ -2360,9 +2602,9 @@ void MainComponent::checkCrashedPlugins()
     for (auto* r : rows) r->rebuildFx();
     if (masterRow != nullptr) masterRow->rebuildFx();
     AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Plugin bloccato",
-        "Il plugin " + names.joinIntoString (", ") + " si e' bloccato ed e' stato escluso.\n\n"
-        "L'audio continua senza quell'effetto. Il plugin resta escluso: rimuovilo e riaggiungilo, "
-        "oppure riapri la sessione o riavvia il programma, per riprovarlo; se succede spesso, aggiorna o sostituisci il plugin.");
+        "Il plugin " + names.joinIntoString (", ") + juce::String (u8" si \u00e8 bloccato ed \u00e8 stato escluso.\n\n"
+        u8"L'audio continua senza quell'effetto. Il plugin resta escluso: rimuovilo e riaggiungilo, "
+        u8"oppure riapri la sessione o riavvia il programma, per riprovarlo; se succede spesso, aggiorna o sostituisci il plugin."));
 }
 
 void MainComponent::switchDeviceType (const String& type)
@@ -2402,7 +2644,7 @@ void MainComponent::switchDeviceType (const String& type)
         AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Driver audio",
                                           "\"" + type + "\" non funziona con questi dispositivi" + (error.isNotEmpty() ? ":\n" + error : String())
                                           + (restored ? "\n\nResta il driver di prima (" + oldType + ")."
-                                                      : "\n\nAnche il ritorno al driver di prima (" + oldType + ") non e' riuscito"
+                                                      : "\n\nAnche il ritorno al driver di prima (" + oldType + juce::String (u8") non \u00e8 riuscito")
                                                         + (restoreError.isNotEmpty() ? ":\n" + restoreError : String())
                                                         + "\n\nScegli la scheda audio da Audio..."));
         return;
@@ -2424,7 +2666,7 @@ void MainComponent::showLatencyPanel()
 
     PopupMenu m;
     {
-        m.addSectionHeader ("Stabilita' dell'audio");
+        m.addSectionHeader (juce::String (u8"Stabilit\u00e0 dell'audio"));
         const int over = engine.overloads.load();
         const auto last = engine.lastOverloadMs.load();
         const float worst = engine.worstBlockLoad.exchange (0.0f) * 100.0f;
@@ -2433,12 +2675,12 @@ void MainComponent::showLatencyPanel()
         a.itemID = -1; a.isEnabled = false;
         if (over > 0) a.colour = Palette::danger;
         m.addItem (a);
-        m.addItem (-1, "Blocco piu' pesante dall'ultima apertura di questo pannello: " + String (worst, 0) + "% del tempo disponibile", false);
+        m.addItem (-1, juce::String (u8"Blocco pi\u00f9 pesante dall'ultima apertura di questo pannello: ") + String (worst, 0) + "% del tempo disponibile", false);
         const int x = currentXRuns();
         m.addItem (-1, x < 0 ? String ("Interruzioni segnalate dal driver: non disponibile con questo driver")
                              : "Interruzioni segnalate dal driver: " + String (x), false);
         m.addItem (-2, "Azzera i contatori");
-        m.addItem (-1, "Se ci sono buchi: buffer piu' grande, meno plugin pesanti, oppure \"Usa piu' core\" in Audio...", false);
+        m.addItem (-1, juce::String (u8"Se ci sono buchi: buffer pi\u00f9 grande, meno plugin pesanti, oppure \"Usa pi\u00f9 core\" in Audio..."), false);
     }
 
     std::vector<std::pair<PluginSlot*, String>> targets;
@@ -2462,7 +2704,7 @@ void MainComponent::showLatencyPanel()
                 if (name == "Windows Audio (Low Latency Mode)")
                     m.addItem (100 + fasterTypes.size(), "Passa a \"" + name + "\": meno ritardo, le altre app continuano a usare l'audio");
                 else if (name == "ASIO")
-                    m.addItem (100 + fasterTypes.size(), "Passa ad ASIO: il ritardo piu' basso (serve un driver ASIO della scheda)");
+                    m.addItem (100 + fasterTypes.size(), juce::String (u8"Passa ad ASIO: il ritardo pi\u00f9 basso (serve un driver ASIO della scheda)"));
                 else if (name == "Windows Audio (Exclusive Mode)")
                     m.addItem (100 + fasterTypes.size(), "Passa a \"" + name + "\": meno ritardo, ma i dispositivi diventano esclusivi");
                 else continue;
@@ -2484,7 +2726,7 @@ void MainComponent::showLatencyPanel()
         scan (engine.getMaster());
         if (worst != nullptr && worstLat * 1000.0 / sr >= 5.0)
         {
-            m.addSectionHeader ("Plugin che ritarda di piu'");
+            m.addSectionHeader (juce::String (u8"Plugin che ritarda di pi\u00f9"));
             PopupMenu::Item wi (worst->instance->getName() + " (" + worstTrack + "):  " + ms (worstLat) + "  - clic per aprirlo");
             wi.itemID = 99;
             wi.colour = Palette::fireOrange;
@@ -2528,7 +2770,7 @@ void MainComponent::showLatencyPanel()
     for (auto& t : engine.getTracks()) addTrack (*t);
     addTrack (engine.getMaster());
     m.addSeparator();
-    m.addItem (-1, "Clic su un plugin per aprirlo. In arancione quelli che ritardano di 5 ms o piu'.", false);
+    m.addItem (-1, juce::String (u8"Clic su un plugin per aprirlo. In arancione quelli che ritardano di 5 ms o pi\u00f9."), false);
     m.addItem (-1, "CPU = parte del tempo di ogni blocco audio usata dal plugin; in rosso se supera il 50%.", false);
 
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&cpuLabel).withMinimumWidth (440),
@@ -2558,7 +2800,7 @@ void MainComponent::openPluginWindow (PluginSlot& slot, const String& trackName)
     if (slot.crashed.load())
     {
         AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Plugin bloccato",
-            slot.description.name + " si e' bloccato ed e' stato disattivato: non si puo' aprire. Rimuovilo e aggiungilo di nuovo.");
+            slot.description.name + juce::String (u8" si \u00e8 bloccato ed \u00e8 stato disattivato: non si pu\u00f2 aprire. Rimuovilo e aggiungilo di nuovo."));
         return;
     }
     for (auto* w : pluginWindows)
@@ -2571,8 +2813,41 @@ void MainComponent::openPluginWindow (PluginSlot& slot, const String& trackName)
         }
     }
 
-    pluginWindows.add (new PluginWindow (slot, slot.description.name + "  -  " + trackName,
-                                         [this] (PluginWindow* w) { pluginWindows.removeObject (w); }));
+    Track* owner = nullptr;
+    slotByUid (slot.uid, &owner);
+    PluginWindow::Placement place;
+    if (owner != nullptr)
+        place = { appProperties.getUserSettings(), windowPlaceKey (slot, *owner), slot.description.createIdentifierString(), this, 0 };
+    auto* w = pluginWindows.add (new PluginWindow (slot, slot.description.name + "  -  " + trackName,
+                                                   [this] (PluginWindow* pw) { pluginWindows.removeObject (pw); }, std::move (place)));
+    // una finestra alla volta: aprire un effetto chiude quella di prima (dopo, cosi' il fuoco passa dall'una all'altra senza salti)
+    for (int i = pluginWindows.size(); --i >= 0;)
+        if (pluginWindows[i] != w) pluginWindows.remove (i);
+    w->linkPower ([this, uid = slot.uid] { toggleSlotPower (uid); }, [this] { return ! isLocked(); });
+}
+
+String MainComponent::windowPlaceKey (const PluginSlot& slot, const Track& t) const
+{
+    // traccia + effetto + quale copia dello stesso effetto nella catena
+    const auto id = slot.description.createIdentifierString();
+    int copy = 0;
+    for (auto& s : t.plugins)
+    {
+        if (s.get() == &slot) break;
+        if (s->description.createIdentifierString() == id) ++copy;
+    }
+    return (t.isMaster ? String ("master") : "traccia:" + t.name) + "|" + id + "|" + String (copy);
+}
+
+void MainComponent::toggleSlotPower (int slotUid)
+{
+    Track* owner = nullptr;
+    auto* slot = slotByUid (slotUid, &owner);
+    if (slot == nullptr || owner == nullptr || slot->crashed.load() || isLocked()) return;
+    const bool before = slot->bypassed.load();
+    slot->bypassed = ! before;
+    recordPower (*owner, *slot, before);
+    refreshTrackFx (*owner);
 }
 
 void MainComponent::closeWindowFor (PluginSlot& slot)
@@ -2612,54 +2887,7 @@ void MainComponent::showAudioSettings()
         return;
     }
 
-    struct AudioPanel : public Component
-    {
-        AudioPanel (AudioDeviceManager& dm, AudioEngine& eng, PropertiesFile* props) : sel (dm, 0, 16, 0, 16, false, false, true, false)
-        {
-            addAndMakeVisible (sel);
-            multiCore.setToggleState (eng.multiCoreEnabled.load(), dontSendNotification);
-            multiCore.setTooltip ("Con tracce pesanti (es. riduzione rumore, molti plugin) le tracce vengono elaborate\n"
-                                  "contemporaneamente su piu' core del processore (" + String (eng.numWorkerThreads()) + " core in aiuto).\n"
-                                  "Si attiva da solo solo quando serve; il risultato e' identico. Spegnilo se un plugin da' problemi.");
-            multiCore.onClick = [this, &eng, props]
-            {
-                eng.multiCoreEnabled = multiCore.getToggleState();
-                if (props != nullptr) props->setValue ("multiCore", multiCore.getToggleState());
-            };
-            addAndMakeVisible (multiCore);
-            sleepSilent.setToggleState (eng.sleepWhenSilent.load(), dontSendNotification);
-            sleepSilent.setTooltip ("Una traccia con ingresso e uscita in silenzio da 2 secondi ferma i suoi plugin (niente CPU)\n"
-                                    "e riparte da sola appena arriva segnale. Spegnilo se usi plugin che producono suono da soli.");
-            sleepSilent.onClick = [this, &eng, props]
-            {
-                eng.sleepWhenSilent = sleepSilent.getToggleState();
-                if (props != nullptr) props->setValue ("sleepSilent", sleepSilent.getToggleState());
-            };
-            addAndMakeVisible (sleepSilent);
-            autostart.setToggleState (Autostart::isEnabled(), dontSendNotification);
-            autostart.setTooltip ("All'accensione del PC BACKQUALIZER parte da solo, nascosto nella tray, con l'ultima sessione");
-            autostart.onClick = [this]
-            {
-                Autostart::setEnabled (autostart.getToggleState());
-                autostart.setToggleState (Autostart::isEnabled(), dontSendNotification);   // mostra lo stato vero del registro
-            };
-            addAndMakeVisible (autostart);
-            setSize (580, 592);
-        }
-        void resized() override
-        {
-            auto r = getLocalBounds();
-            autostart.setBounds (r.removeFromBottom (36).reduced (16, 4));
-            sleepSilent.setBounds (r.removeFromBottom (36).reduced (16, 4));
-            multiCore.setBounds (r.removeFromBottom (36).reduced (16, 4));
-            sel.setBounds (r);
-        }
-        AudioDeviceSelectorComponent sel;
-        ToggleButton autostart { "Avvia BACKQUALIZER con Windows (nella tray)" };
-        ToggleButton sleepSilent { "Sospendi le tracce in silenzio (risparmia CPU)" };
-        ToggleButton multiCore { "Usa piu' core per le tracce pesanti" };
-    };
-    auto* sel = new AudioPanel (deviceManager, engine, appProperties.getUserSettings());
+    auto* sel = new AudioSettingsPanel (deviceManager, engine, appProperties.getUserSettings());
     audioSettingsWindow = std::make_unique<SimpleWindow> ("Impostazioni audio", sel,
         [this] { MessageManager::callAsync ([safe = Component::SafePointer<MainComponent> (this)] { if (safe != nullptr) safe->audioSettingsWindow.reset(); }); });
 }
@@ -2700,7 +2928,7 @@ void MainComponent::changeListenerCallback (ChangeBroadcaster* source)
         }
         else
         {
-            setDeviceStatus ("Nessun dispositivo audio - clicca \"Audio...\"");
+            setDeviceStatus ("Nessun dispositivo audio");
         }
 
         auto* d = deviceManager.getCurrentAudioDevice();
@@ -2803,9 +3031,14 @@ void MainComponent::timerCallback()
     }
 
     // finestra nascosta nella tray o ridotta a icona: niente meter, il timer rallenta
-    if (! isShowing() && ! previewMode)
+    // lo stesso se e' coperta del tutto, su un altro desktop, o con schermo spento o PC bloccato (WindowActivity)
+    const bool asLive = ! previewMode || benchLive;
+    if (asLive && activity.hidden())
     {
         if (getTimerInterval() != 500) startTimer (500);
+        AudioEngine::uiWatching = false;   // livelli e campioni per lo schermo: non li guarda nessuno
+        AudioEngine::analysisTap.uid = -1;
+        lastTapUid = -2;
         auto resetMeters = [] (Track& t) { t.peakL = 0.0f; t.peakR = 0.0f; t.energyL = 0.0f; t.energyR = 0.0f; t.energySamples = 0; };
         for (auto& t : engine.getTracks()) resetMeters (*t);
         resetMeters (engine.getMaster());
@@ -2815,8 +3048,17 @@ void MainComponent::timerCallback()
         engine.lrPeak = 0.0f;
         return;
     }
-    if (getTimerInterval() != 16) startTimerHz (60);
-    updateAnalysis();
+    AudioEngine::uiWatching = true;
+    if (getTimerInterval() != 16) startTimer (16);
+    const double now = Time::getMillisecondCounterHiRes();
+    const float ticks = lastFrameAt > 0.0 ? (float) jlimit (0.1, 300.0, (now - lastFrameAt) * 0.06) : 1.0f;
+    lastFrameAt = now;
+    runFrame (ticks);
+}
+
+void MainComponent::runFrame (float ticks)
+{
+    updateAnalysis (ticks);
 
     {
         bool anySolo = false;
@@ -2825,11 +3067,12 @@ void MainComponent::timerCallback()
         if (masterRow != nullptr) masterRow->setSilenced (engine.getMaster().mute.load());
     }
 
-    for (auto* r : rows) r->updateMeter();
-    if (masterRow) masterRow->updateMeter();
+    for (auto* r : rows) r->updateMeter (ticks);
+    if (masterRow) masterRow->updateMeter (ticks);
+    cpuLabel.animate (ticks);
 
     if (pluginWatcher.changed.exchange (false)) markDirty();
-    if (undoToast.isVisible() && Time::getMillisecondCounter() > undoUntil) undoToast.setVisible (false);   // resta Ctrl+Z
+    if (undoToast.isVisible() && Time::getMillisecondCounter() > undoUntil) showToast (false);   // resta Ctrl+Z
     if (statusRestoreAt != 0 && Time::getMillisecondCounter() > statusRestoreAt)
     {
         statusRestoreAt = 0;
@@ -2837,8 +3080,9 @@ void MainComponent::timerCallback()
         statusLabel.setText (deviceStatus, dontSendNotification);
     }
 
-    if (statusCounter++ % 30 == 0)   // due volte al secondo; il primo giro aggiorna subito la barra di stato
+    if ((statusTicks += ticks) >= 29.9f)   // due volte al secondo
     {
+        statusTicks = 0.0f;
         checkCrashedPlugins();
         engine.collectFinishedFades();
         if (const bool noDev = deviceManager.getCurrentAudioDevice() == nullptr; noDev != showNoDeviceBanner)
@@ -2850,12 +3094,12 @@ void MainComponent::timerCallback()
         const float d = engine.lrMaxDiff.exchange (0.0f);
         const float p = engine.lrPeak.exchange (0.0f);
         String lr;
-        Colour c = Palette::textDim;
+        Colour c = Colours::transparentBlack;   // punto colorato solo se c'e' da guardarci
         if (p < 1.0e-4f)                { lr = "L/R: silenzio"; }
-        else if (d <= p * 1.0e-5f)      { lr = "L/R identici"; c = Colour (0xff5ad15a); }
-        else                            { lr = "L/R diversi (" + String (Decibels::gainToDecibels (d / p), 0) + " dB)"; c = Palette::fireOrange; }
+        else if (d <= p * 1.0e-5f)      { lr = "L/R identici"; }
+        else                            { lr = "L/R diversi (" + String (Decibels::gainToDecibels (d / p), 0) + " dB)"; c = Palette::fireYellow; }
         String latText = "Latenza n/d";
-        Colour latColour = Palette::textDim;
+        Colour latColour = Colours::transparentBlack;
         if (auto* dev = deviceManager.getCurrentAudioDevice())
         {
             const double sr = dev->getCurrentSampleRate();
@@ -2877,7 +3121,7 @@ void MainComponent::timerCallback()
             {
                 const double ms = (io + bs + worst) * 1000.0 / sr;
                 latText = "Latenza " + String (ms, 1) + " ms";
-                latColour = ms <= 12.0 ? Colour (0xff5ad15a) : (ms <= 30.0 ? Palette::fireYellow : Palette::fireOrange);
+                if (ms > 30.0) latColour = Palette::fireYellow;
                 cpuLabel.setTooltip (statusLabel.getText() + "\n\n" + "Latenza totale stimata (ingresso -> uscita): " + String (ms, 1) + " ms\n"
                                      "  scheda audio (driver + buffer " + String (bs) + "): " + String ((io + bs) * 1000.0 / sr, 1) + " ms\n"
                                      "  plugin (catena peggiore): " + String (worst * 1000.0 / sr, 1) + " ms\n"
@@ -2886,7 +3130,7 @@ void MainComponent::timerCallback()
             }
         }
         const double cpu = deviceManager.getCpuUsage() * 100.0;
-        Colour cpuColour = cpu < 50.0 ? Colour (0xff5ad15a) : (cpu < 80.0 ? Palette::fireYellow : Palette::danger);
+        Colour cpuColour = cpu < 50.0 ? Palette::violet.brighter (0.25f) : (cpu < 80.0 ? Palette::fireYellow : Palette::danger);
         // "xN": in questo momento le tracce girano su piu' core (N = core usati)
         const String cores = engine.parallelBlocks.load() > 0 ? "  x" + String (engine.numWorkerThreads() + 1) : String();
         // sovraccarichi (blocchi elaborati troppo lentamente) e interruzioni segnalate dal driver: rosso per 10 secondi
@@ -2898,7 +3142,7 @@ void MainComponent::timerCallback()
         const bool showAlarm = recent || (lastXRunMs != 0 && Time::getMillisecondCounter() - lastXRunMs < 10000u);
         String overText;
         if (showAlarm) { overText = "  ! " + String (over + jmax (0, xruns - xrunBase)) + " buchi"; cpuColour = Palette::danger; }   // dall'ultimo azzeramento
-        cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%" + cores + overText, cpuColour }, { latText, latColour }, { lr, c } });
+        cpuLabel.set ({ { "CPU " + String (cpu, 1) + "%" + cores + overText, cpuColour, (float) cpu / 100.0f }, { latText, latColour }, { lr, c } });
     }
 }
 
@@ -2907,10 +3151,11 @@ void MainComponent::updateTitle()
     const String name = currentFile != File() ? currentFile.getFileNameWithoutExtension() : String ("Senza nome");
     if (auto* w = findParentComponentOfClass<DocumentWindow>())
         w->setName ("BACKQUALIZER  -  " + name + (dirty ? " *" : ""));
-    projectLabel.setText (name + (dirty ? "  * modificato" : ""), dontSendNotification);
+    projectLabel.setText (dirty ? "Modifiche non salvate" : "", dontSendNotification);   // il nome e' gia' nella barra in alto
     projectButton.setButtonText (name + (dirty ? " *" : ""));
-    resized();
-    projectLabel.setColour (Label::textColourId, dirty ? Palette::fireYellow : Palette::text);
+    projectButton.setTooltip ("Progetto: nuovo, apri, salva, salva come (Ctrl+N / Ctrl+O / Ctrl+S)"
+                              + (currentFile != File() ? "\n" + currentFile.getFullPathName() : String()));
+    projectLabel.setColour (Label::textColourId, Palette::text.withAlpha (0.88f));
     projectLabel.setTooltip (dirty ? "Ci sono modifiche non salvate nel progetto (Ctrl+S per salvare).\n"
                                      "La sessione resta comunque ripristinata alla prossima apertura."
                                    : (currentFile != File() ? currentFile.getFullPathName() : String ("Progetto non ancora salvato")));
@@ -3175,13 +3420,13 @@ void MainComponent::showPresetMenu()
     m.addItem (1, "Importa sessione Audition (.sesx)...");
     m.addItem (2, "Esporta progetto come sessione Audition (.sesx)...");
     m.addSectionHeader ("Equalizer APO");
-    m.addItem (7, "Importa set Equalizer APO (.txt)...");
+    m.addItem (7, "Importa preset Equalizer APO (.txt)...");
     m.addSectionHeader ("BACKQUALIZER");
     m.addItem (3, "Apri progetto (.bmlive)...");
     m.addItem (4, "Salva progetto con nome (.bmlive)...");
     m.addSeparator();
-    m.addItem (5, "Suggerimento: preset catena FX -> clic destro sul nome della traccia", false);
-    m.addItem (6, "Suggerimento: preset di un plugin -> clic destro sullo slot FX", false);
+    m.addItem (5, "Suggerimento: preset catena effetti -> clic destro sul nome della traccia", false);
+    m.addItem (6, "Suggerimento: preset di un plugin -> clic destro sull'effetto", false);
 
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&presetButton), [this] (int r)
     {
@@ -3201,21 +3446,21 @@ void MainComponent::showPresetMenu()
 void MainComponent::showChainPresetMenu (Track& track, Component& target)
 {
     PopupMenu m;
-    m.addItem (1, "Importa catena FX (.bmfx o traccia da sessione Audition .sesx)...");
-    m.addItem (2, "Esporta catena FX (.bmfx)...");
-    m.addItem (3, "Esporta catena FX per Audition (.sesx)...");
+    m.addItem (1, "Importa catena effetti (.bmfx o traccia da sessione Audition .sesx)...");
+    m.addItem (2, "Esporta catena effetti (.bmfx)...");
+    m.addItem (3, "Esporta catena effetti per Audition (.sesx)...");
     m.addSeparator();
     m.addItem (5, "Importa preset Equalizer APO (.txt)...");
     m.addSeparator();
-    m.addItem (4, "Svuota catena FX");
+    m.addItem (4, "Svuota catena effetti");
 
     auto* tp = &track;
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&target), [this, tp] (int r)
     {
         if (! trackExists (tp)) return;
-        if (r == 1) launchChooser ("Importa catena FX", "*.bmfx;*.sesx", false, {}, [this, tp] (const File& f) { if (trackExists (tp)) importChainInto (*tp, f); });
-        if (r == 2) launchChooser ("Esporta catena FX", "*.bmfx", true, tp->name + ".bmfx", [this, tp] (const File& f) { if (trackExists (tp)) exportChain (*tp, f.withFileExtension ("bmfx")); });
-        if (r == 3) launchChooser ("Esporta catena FX per Audition", "*.sesx", true, tp->name + ".sesx", [this, tp] (const File& f) { if (trackExists (tp)) exportChain (*tp, f.withFileExtension ("sesx")); });
+        if (r == 1) launchChooser ("Importa catena effetti", "*.bmfx;*.sesx", false, {}, [this, tp] (const File& f) { if (trackExists (tp)) importChainInto (*tp, f); });
+        if (r == 2) launchChooser ("Esporta catena effetti", "*.bmfx", true, tp->name + ".bmfx", [this, tp] (const File& f) { if (trackExists (tp)) exportChain (*tp, f.withFileExtension ("bmfx")); });
+        if (r == 3) launchChooser ("Esporta catena effetti per Audition", "*.sesx", true, tp->name + ".sesx", [this, tp] (const File& f) { if (trackExists (tp)) exportChain (*tp, f.withFileExtension ("sesx")); });
         if (r == 5) importApoInto (*tp);
         if (r == 4)
         {
@@ -3235,19 +3480,6 @@ void MainComponent::showChainPresetMenu (Track& track, Component& target)
 //==============================================================================
 //  Preset per traccia: un elenco di catene effetti tra cui passare al volo
 //==============================================================================
-static void askPresetName (const String& title, const String& initial, std::function<void (const String&)> onOk)
-{
-    auto* w = new AlertWindow (title, "Nome del preset:", MessageBoxIconType::NoIcon);
-    w->addTextEditor ("name", initial);
-    w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
-    w->addButton ("Annulla", 0, KeyPress (KeyPress::escapeKey));
-    w->enterModalState (true, ModalCallbackFunction::create ([w, onOk] (int r)
-    {
-        const auto name = w->getTextEditorContents ("name").trim();
-        if (r == 1 && name.isNotEmpty()) onOk (name);
-    }), true);
-}
-
 std::unique_ptr<XmlElement> MainComponent::buildChain (const std::function<StringArray (Track&)>& load, StringArray& warnings)
 {
     Track tmp;   // traccia d'appoggio fuori dall'engine: il thread audio non la vede
@@ -3413,7 +3645,7 @@ void MainComponent::handlePresetAction (Track& track, int action, const String& 
                     if (File::createLegalFileName (name.trim()).isEmpty()) { showWarnings ("Rinomina preset", { "Nome non valido" }); return; }   // solo caratteri vietati
                     const auto target = presetFile (name);
                     if (target == activeFile || ! activeFile.existsAsFile()) return;
-                    if (target.exists()) { showWarnings ("Rinomina preset", { "Esiste gia' un preset con questo nome" }); return; }
+                    if (target.exists()) { showWarnings ("Rinomina preset", { juce::String (u8"Esiste gi\u00e0 un preset con questo nome") }); return; }
                     if (! activeFile.moveFileTo (target)) { showWarnings ("Rinomina preset", { "Impossibile rinominare il file" }); return; }
                     const auto oldName = activeFile.getFileNameWithoutExtension(), newName = target.getFileNameWithoutExtension();
                     for (auto& t : engine.getTracks()) if (t->activePreset == oldName) t->activePreset = newName;
@@ -3569,7 +3801,7 @@ void MainComponent::importChainInto (Track& track, const File& f)
         auto tracks = PresetIO::readAuditionSession (f, error);
         std::vector<PresetIO::AuditionTrack> withFx;
         for (auto& t : tracks) if (! t.slots.empty()) withFx.push_back (t);
-        if (withFx.empty()) { showWarnings ("Importa catena FX", { error.isNotEmpty() ? error : "La sessione non contiene effetti" }); return; }
+        if (withFx.empty()) { showWarnings ("Importa catena effetti", { error.isNotEmpty() ? error : "La sessione non contiene effetti" }); return; }
 
         auto apply = [this, tp = &track, withFx] (int index)
         {
@@ -3580,7 +3812,7 @@ void MainComponent::importChainInto (Track& track, const File& f)
             auto warnings = PresetIO::loadAuditionRack (engine, *tp, withFx[(size_t) index], knownPlugins.getTypes());
             pushChainChange (*tp, std::move (before), presetBefore, incompleteBefore, "importazione catena in " + tp->name);
             rebuildRows();
-            showWarnings ("Catena FX importata (con avvisi)", warnings);
+            showWarnings ("Catena effetti importata (con avvisi)", warnings);
         };
 
         if (withFx.size() == 1) { apply (0); return; }
@@ -3594,14 +3826,14 @@ void MainComponent::importChainInto (Track& track, const File& f)
     }
 
     auto xml = XmlDocument::parse (f);
-    if (xml == nullptr || ! xml->hasTagName ("BMLIVE_FXCHAIN")) { showWarnings ("Importa catena FX", { "File non valido" }); return; }
+    if (xml == nullptr || ! xml->hasTagName ("BMLIVE_FXCHAIN")) { showWarnings ("Importa catena effetti", { "File non valido" }); return; }
     auto before = chainSnapshot (track);
     const auto presetBefore = track.activePreset;
     const bool incompleteBefore = track.presetIncomplete;
     auto warnings = PresetIO::loadChainXml (engine, track, *xml, [this] (const PluginDescription& d) { return resolveDescription (d); });
     pushChainChange (track, std::move (before), presetBefore, incompleteBefore, "importazione catena in " + track.name);
     rebuildRows();
-    showWarnings ("Catena FX importata (con avvisi)", warnings);
+    showWarnings ("Catena effetti importata (con avvisi)", warnings);
 }
 
 void MainComponent::exportChain (Track& track, const File& f)
@@ -3615,7 +3847,7 @@ void MainComponent::exportChain (Track& track, const File& f)
         return;
     }
     if (! PresetIO::chainToXml (track)->writeTo (f))
-        showWarnings ("Esporta catena FX", { "Impossibile scrivere il file" });
+        showWarnings ("Esporta catena effetti", { "Impossibile scrivere il file" });
 }
 
 void MainComponent::exportAuditionSession (const File& f)
@@ -3785,8 +4017,8 @@ void MainComponent::setNarrowStrips (bool shouldBeNarrow)
 {
     TrackRow::narrowStrips = shouldBeNarrow;
     if (auto* s = appProperties.getUserSettings()) s->setValue ("narrowStrips", shouldBeNarrow);
-    for (auto* r : rows) r->resized();
-    if (masterRow) masterRow->resized();
+    for (auto* r : rows) { r->applyLock(); r->resized(); }   // applyLock riscrive anche il testo del menu dei preset
+    if (masterRow) { masterRow->applyLock(); masterRow->resized(); }
     resized();
 }
 
@@ -3799,7 +4031,7 @@ void MainComponent::showZoomMenu()
     for (int z : { 70, 80, 90, 100, 110, 125, 150, 175, 200 })
         m.addItem (z, String (z) + "%", true, z == cur);
     m.addSeparator();
-    m.addItem (2, "Colonne strette (piu' tracce nella finestra)", true, TrackRow::narrowStrips);
+    m.addItem (2, juce::String (u8"Colonne strette (pi\u00f9 tracce nella finestra)"), true, TrackRow::narrowStrips);
     m.addItem (1, "Scorciatoie: Ctrl +  /  Ctrl -  /  Ctrl 0", false);
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&zoomButton),
                      [sc = Component::SafePointer<ScaledContent> (sc), safe = Component::SafePointer<MainComponent> (this)] (int r)
@@ -3812,302 +4044,470 @@ void MainComponent::showZoomMenu()
 //==============================================================================
 //  Analizzatore e catena effetti
 //==============================================================================
-void SpectrumView::paint (Graphics& g)
+void SpectrumView::pushFrame (const float* samples, double sr)
 {
-    auto b = getLocalBounds().toFloat().reduced (1.0f);
-    // pannello di vetro con bordo viola -> arancio
-    g.setColour (Colour (0xb00c0a14));
-    g.fillRoundedRectangle (b, 14.0f);
-    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.12f), b.getCentreX(), b.getY(), Palette::violet.withAlpha (0.0f), b.getCentreX(), b.getBottom(), false));
-    g.fillRoundedRectangle (b, 14.0f);
-    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.7f), b.getRight(), b.getY(), Palette::fireOrange.withAlpha (0.55f), b.getX(), b.getBottom(), false));
-    g.drawRoundedRectangle (b.reduced (0.5f), 14.0f, 1.2f);
+    sampleRate = sr > 0.0 ? sr : 48000.0;
+    const double nowMs = Time::getMillisecondCounterHiRes();
+    // coefficienti tarati a 60 fotogrammi/s, corretti col tempo reale trascorso (stessa velocita' anche se un fotogramma salta)
+    const float frames = lastFrameMs > 0.0 ? (float) jlimit (0.25, 6.0, (nowMs - lastFrameMs) * 0.06) : 1.0f;
+    lastFrameMs = nowMs;
 
-    // intestazione: sorgente (menu) e modalita'
-    const Font f (FontOptions (13.5f));
-    const String title = "Analizzatore  -  " + sourceName;
-    sourceRect = { 16.0f, 16.0f, GlyphArrangement::getStringWidth (f, title) + 60.0f, 30.0f };
+    // silenzio e curve gia' sotto il fondo scala: niente FFT e niente ridisegno finche' non torna il segnale
+    const auto range = FloatVectorOperations::findMinAndMax (samples, fftSize);
+    const float peak = jmax (std::abs (range.getStart()), std::abs (range.getEnd()));
+    if (peak < 1.0e-6f && resting)
     {
-        const bool hot = sourceRect.contains (hover);
-        g.setColour (Colour (0xd0181522).brighter (hot ? 0.15f : 0.0f));
-        g.fillRoundedRectangle (sourceRect, 9.0f);
-        g.setColour (hot ? Palette::fireOrange : Colours::white.withAlpha (0.12f));
-        g.drawRoundedRectangle (sourceRect.reduced (0.5f), 9.0f, 1.0f);
-        Ui::drawIcon (g, "bars", sourceRect.withWidth (34.0f).reduced (9.0f, 7.0f), Palette::text);
-        g.setColour (Palette::text);
-        g.setFont (f);
-        g.drawText (title, sourceRect.withTrimmedLeft (34.0f).withTrimmedRight (22.0f), Justification::centredLeft, true);
-        Ui::drawIcon (g, "chev-down", sourceRect.removeFromRight (24.0f).reduced (5.0f, 8.0f), Palette::fireOrange);
-        sourceRect = { 16.0f, 16.0f, GlyphArrangement::getStringWidth (f, title) + 60.0f, 30.0f };
+        if (staticName != sourceName || nowMs - modeChangedMs < fadeMs + 60.0) repaint();
+        return;
     }
-    const char* icons[] = { "wave", "bars", "curve" };
-    for (int k = 0; k < 3; ++k)
+
+    // onda: agganciata a uno zero in salita (resta ferma); l'ingrandimento segue il volume, svelto a ridursi e lento a crescere
+    int start = fftSize - 2048 - 1;
+    for (int i = fftSize - 1200; i > fftSize - 2048; --i)
+        if (samples[i - 1] < 0.0f && samples[i] >= 0.0f) { start = i - waveSize; break; }
+    start = jlimit (0, fftSize - waveSize, start);
+    std::copy (samples + start, samples + start + waveSize, wave.begin());
+    const float gainT = jmin (1.0f / jmax (1.0e-4f, peak), 40.0f);
+    // luce = segnale: l'alone delle curve segue il livello vero (-60 dB = spento, 0 dB = pieno)
+    const float glowT = jlimit (0.0f, 1.0f, (Decibels::gainToDecibels (peak, -100.0f) + 60.0f) / 60.0f);
+    glow += (glowT - glow) * (1.0f - std::pow (1.0f - (glowT > glow ? 0.35f : 0.05f), frames));
+    waveGain += (gainT - waveGain) * (1.0f - std::pow (1.0f - (gainT < waveGain ? 0.6f : 0.04f), frames));
+
+    std::fill (fftData.begin(), fftData.end(), 0.0f);
+    std::copy (samples, samples + fftSize, fftData.begin());
+    window.multiplyWithWindowingTable (fftData.data(), (size_t) fftSize);
+    fft.performFrequencyOnlyForwardTransform (fftData.data(), true);
+    // potenza per bin (con inclinazione +3 dB/ottava: voce e musica appaiono "piatte" come negli analizzatori da studio)
+    const float norm = 4.0f / (float) fftSize;
+    const int half = fftSize / 2;
+    if (tiltRate != sampleRate)   // tabella dell'inclinazione: ricalcolata solo se cambia la frequenza di campionamento
     {
-        auto r = modeRect (k);
-        const bool on = mode == k, hot = r.contains (hover);
-        if (on)
+        tiltRate = sampleRate;
+        for (int k = 1; k < half; ++k)
+            tilt[(size_t) k] = std::pow (10.0f, 0.3f * std::log2 ((float) k * (float) sampleRate / (float) fftSize / 1000.0f));   // +3 dB per ottava
+    }
+    for (int k = 1; k < half; ++k)
+    {
+        const float m = fftData[(size_t) k] * norm;
+        power[(size_t) k] = m * m * tilt[(size_t) k];
+    }
+    power[0] = power[1];
+    // media su una banda in frazioni d'ottava; sotto i due bin si interpola tra i bin vicini (niente gradini nei bassi)
+    auto bandDb = [&] (float hz, float octaves)
+    {
+        const float binHz = (float) sampleRate / (float) fftSize;
+        const float lo = hz * std::pow (2.0f, -octaves * 0.5f) / binHz, hi = hz * std::pow (2.0f, octaves * 0.5f) / binHz;
+        float p = 0.0f;
+        if (hi - lo < 2.0f)
         {
-            g.setGradientFill (ColourGradient (Palette::violet.brighter (0.3f), r.getX(), r.getY(), Palette::violet.darker (0.3f), r.getX(), r.getBottom(), false));
-            g.fillRoundedRectangle (r, 9.0f);
-            g.setColour (Palette::violet.brighter (0.6f).withAlpha (0.8f));
-            g.drawRoundedRectangle (r.reduced (0.5f), 9.0f, 1.0f);
+            const float x = jlimit (1.0f, (float) half - 2.0f, hz / binHz);
+            const int k = (int) x; const float t = x - (float) k;
+            p = power[(size_t) k] * (1.0f - t) + power[(size_t) k + 1] * t;
         }
         else
         {
-            g.setColour (Colour (0xd0181522).brighter (hot ? 0.15f : 0.0f));
-            g.fillRoundedRectangle (r, 9.0f);
-            g.setColour (hot ? Palette::fireOrange : Colours::white.withAlpha (0.12f));
-            g.drawRoundedRectangle (r.reduced (0.5f), 9.0f, 1.0f);
+            const int k0 = jlimit (1, half - 1, (int) std::ceil (lo)), k1 = jlimit (k0, half - 1, (int) std::floor (hi));
+            for (int k = k0; k <= k1; ++k) p += power[(size_t) k];
+            p /= (float) (k1 - k0 + 1);
         }
-        Ui::drawIcon (g, icons[k], r.reduced (12.0f, 6.0f), Palette::text);
+        return jmax (-110.0f, 10.0f * std::log10 (p + 1.0e-14f));
+    };
+    const float kUp = 1.0f - std::pow (1.0f - 0.33f, frames), kDown = 1.0f - std::pow (1.0f - 0.083f, frames);
+    const float kSlow = 1.0f - std::pow (1.0f - 0.036f, frames), frameMs = frames * 16.667f;
+    float top = -200.0f;
+    for (int i = 0; i < numPoints; ++i)
+    {
+        const float hz = freqAt ((float) i);
+        const float fastT = bandDb (hz, 1.0f / 6.0f), slowT = bandDb (hz, 1.0f);
+        auto& s = spec[(size_t) i];
+        s += (fastT - s) * (fastT > s ? kUp : kDown);         // sale svelto, scende morbido
+        auto& w = slow[(size_t) i];
+        w += (slowT - w) * (w < -105.0f ? 1.0f : kSlow);       // media lenta (curva chiara)
+        // picchi: tenuti 0,8 s, poi scendono di 9 dB al secondo
+        auto& p = hold[(size_t) i];
+        auto& age = holdMs[(size_t) i];
+        if (s >= p) { p = s; age = 0.0f; }
+        else if ((age += frameMs) > 800.0f) p = jmax (s, p - 0.009f * frameMs);
+        top = jmax (top, s, w, showPeaks ? p : s);
+    }
+    resting = peak < 1.0e-6f && top < floorDb - 1.0f;
+    repaint();
+}
+
+void SpectrumView::setMode (int m)
+{
+    if (m == mode) return;
+    previousMode = mode;
+    if (bqAnimationsEnabled()) previousLayer = std::move (staticLayer);   // animazioni di Windows spente: cambio netto
+    staticLayer = {};
+    mode = m;
+    modeChangedMs = Time::getMillisecondCounterHiRes();
+    cross = { -1.0f, -1.0f };
+    repaint();
+}
+
+void SpectrumView::renderStatic (float px)
+{
+    staticScale = px;
+    staticMode = mode;
+    staticName = sourceName;
+    staticPeaks = showPeaks;
+    staticRate = sampleRate;
+    const int W = jmax (1, roundToInt ((float) getWidth() * px)), H = jmax (1, roundToInt ((float) getHeight() * px));
+    if (staticLayer.getWidth() != W || staticLayer.getHeight() != H) staticLayer = cachedImage (Image::ARGB, W, H, true);
+    else staticLayer.clear (staticLayer.getBounds());
+    Graphics g (staticLayer);
+    g.addTransform (AffineTransform::scale (px));
+
+    const auto b = getLocalBounds().toFloat();
+    Ui::drawPanel (g, b, Colour (0xe6161222), Colour (0xe60c0a13));
+
+    // intestazione: sorgente (menu) a sinistra, legenda, picchi e modalita' a destra
+    const Font f (FontOptions (13.5f, Font::bold)), fq (FontOptions (13.5f));
+    const float controlsLeft = peaksRect().isEmpty() ? modeRect (0).getX() : peaksRect().getX();
+    const float titleMax = controlsLeft - 24.0f;
+    const float nameW = GlyphArrangement::getStringWidth (f, sourceName) + 2.0f;
+    float labelW = GlyphArrangement::getStringWidth (fq, "Analizzatore") + 9.0f;
+    if (labelW + nameW + 62.0f > titleMax) labelW = 0.0f;   // poco posto: conta il nome della traccia
+    sourceRect = { 12.0f, 12.0f, jmin (titleMax, labelW + nameW + 62.0f), 28.0f };
+    staticHover = hoverIndex();
+    {
+        const bool hot = staticHover == 3;
+        StudioLookAndFeel::glossyFill (g, sourceRect, Ui::controlRadius, Colour (0xff14121b), hot, false);
+        g.setColour (hot ? Palette::fireOrange.withAlpha (0.8f) : Ui::hairline (0.11f));
+        g.drawRoundedRectangle (sourceRect.reduced (0.5f), Ui::controlRadius, 1.0f);
+        Ui::drawIcon (g, "bars", { sourceRect.getX() + 10.0f, sourceRect.getCentreY() - 7.5f, 15.0f, 15.0f }, Palette::violet.brighter (0.4f));
+        auto words = sourceRect.withTrimmedLeft (33.0f).withTrimmedRight (24.0f);
+        if (labelW > 0.0f)
+        {
+            g.setColour (Palette::textDim);
+            g.setFont (fq);
+            g.drawText ("Analizzatore", words.removeFromLeft (labelW), Justification::centredLeft, false);
+        }
+        g.setColour (Palette::text);
+        g.setFont (f);
+        g.drawText (sourceName, words, Justification::centredLeft, true);
+        Ui::drawIcon (g, "chev-down", { sourceRect.getRight() - 21.0f, sourceRect.getCentreY() - 6.0f, 12.0f, 12.0f }, Palette::fireOrange);
+    }
+    {
+        const auto group = modeRect (0).getUnion (modeRect (2));
+        g.setColour (Colour (0xff14121b));
+        g.fillRoundedRectangle (group, Ui::controlRadius);
+        const char* icons[] = { "wave", "bars", "curve" };
+        for (int k = 0; k < 3; ++k)
+        {
+            const auto r = modeRect (k);
+            const bool on = mode == k, hot = staticHover == k;
+            if (on || hot)
+            {
+                g.setColour (on ? Palette::fireOrange.withAlpha (0.20f) : Colours::white.withAlpha (0.08f));
+                g.fillRoundedRectangle (r.reduced (2.0f), Ui::controlRadius - 2.0f);
+            }
+            Ui::drawIcon (g, icons[k], r.withSizeKeepingCentre (16.0f, 16.0f), on || hot ? Palette::fireOrange : Palette::textDim);
+        }
+        g.setColour (Ui::hairline (0.11f));
+        g.drawRoundedRectangle (group.reduced (0.5f), Ui::controlRadius, 1.0f);
+
+        const Font lf (FontOptions (12.0f));
+        g.setFont (lf);
+        if (const auto pr = peaksRect(); ! pr.isEmpty())
+        {
+            const bool hot = staticHover == 4;
+            // stessa famiglia dei tre pulsanti accanto: vasca scura, tassello tinto se acceso
+            g.setColour (Colour (0xff14121b));
+            g.fillRoundedRectangle (pr, Ui::controlRadius);
+            if (showPeaks || hot)
+            {
+                g.setColour (showPeaks ? Palette::fireOrange.withAlpha (0.20f) : Colours::white.withAlpha (0.08f));
+                g.fillRoundedRectangle (pr.reduced (2.0f), Ui::controlRadius - 2.0f);
+            }
+            g.setColour (Ui::hairline (0.11f));
+            g.drawRoundedRectangle (pr.reduced (0.5f), Ui::controlRadius, 1.0f);
+            g.setColour (showPeaks || hot ? Palette::fireOrange : Palette::textDim);
+            g.drawText ("Picchi", pr, Justification::centred, false);
+        }
+        float x = controlsLeft - 16.0f;
+        if (mode != 0 && x - 150.0f > sourceRect.getRight())
+            for (auto [name, col] : { std::pair { "Media", averageColour }, std::pair { "Istantaneo", Palette::violet.brighter (0.4f) } })
+            {
+                const float w = GlyphArrangement::getStringWidth (lf, name) + 2.0f;
+                x -= w;
+                g.setColour (Palette::textDim);
+                g.drawText (name, Rectangle<float> (x, group.getY(), w, group.getHeight()), Justification::centredLeft, false);
+                x -= 18.0f;
+                g.setColour (col);
+                g.fillRoundedRectangle (Rectangle<float> (x, group.getCentreY() - 1.0f, 12.0f, 2.5f), 1.2f);
+                x -= 16.0f;
+            }
     }
 
-    auto plot = b.reduced (16.0f).withTrimmedTop (44.0f).withTrimmedBottom (20.0f);
+    const auto plot = plotArea (mode);
     if (plot.getHeight() < 40.0f || plot.getWidth() < 80.0f) return;
-    const float floorDb = -96.0f, topDb = 6.0f;
-    auto xAt = [&] (float i) { return plot.getX() + plot.getWidth() * i / (float) (numPoints - 1); };
-    auto yAt = [&] (float db) { return plot.getBottom() - plot.getHeight() * jlimit (0.0f, 1.0f, (db - floorDb) / (topDb - floorDb)); };
-    auto xForHz = [&] (float hz) { return plot.getX() + plot.getWidth() * std::log (hz / 20.0f) / std::log (1000.0f); };
-
-    // griglia e frequenze
-    g.setFont (FontOptions (12.0f));
+    auto vline = [&] (float x, float a) { g.setColour (Ui::hairline (a)); g.fillRect (Rectangle<float> (std::round (x), plot.getY(), 1.0f, plot.getHeight())); };
+    auto hline = [&] (float y, float a) { g.setColour (Ui::hairline (a)); g.fillRect (Rectangle<float> (plot.getX(), std::round (y), plot.getWidth(), 1.0f)); };
+    g.setFont (numberFont (11.5f));
+    if (mode == 0)
+    {
+        // onda: centro e quarti, e il tempo in basso (la finestra mostrata dura circa 21 ms a 48 kHz)
+        for (int k = 0; k <= 4; ++k) hline (plot.getY() + (plot.getHeight() - 1.0f) * (float) k / 4.0f, k == 2 ? 0.14f : 0.045f);
+        const double total = 1000.0 * waveSize / sampleRate;
+        const double step = total > 12.0 ? 5.0 : 2.0;
+        for (double ms = 0.0; ms < total; ms += step)
+        {
+            const float x = plot.getX() + (plot.getWidth() - 1.0f) * (float) (ms / total);
+            vline (x, 0.06f);
+            g.setColour (Palette::textDim);
+            const auto lab = String (roundToInt (ms)) + " ms";
+            if (ms == 0.0) g.drawText (lab, Rectangle<float> (x, plot.getBottom() + 5.0f, 50.0f, 15.0f), Justification::centredLeft, false);
+            else if (x + 24.0f < b.getRight()) g.drawText (lab, Rectangle<float> (x - 25.0f, plot.getBottom() + 5.0f, 50.0f, 15.0f), Justification::centred, false);
+        }
+        return;
+    }
+    // griglia fine: linee leggere a ogni frequenza della decade, piu' chiare quelle con il numero
+    auto xForHz = [&] (float hz) { return plot.getX() + (plot.getWidth() - 1.0f) * std::log (hz / 20.0f) / std::log (1000.0f); };
+    for (float dec : { 10.0f, 100.0f, 1000.0f, 10000.0f })
+        for (int m = 1; m <= 9; ++m)
+            if (const float hz = dec * (float) m; hz >= 20.0f && hz <= 20000.0f) vline (xForHz (hz), m == 1 ? 0.09f : 0.032f);
     for (float hz : { 20.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f })
     {
-        const float x = xForHz (hz);
-        g.setColour (Colours::white.withAlpha (0.05f));
-        g.drawVerticalLine (roundToInt (x), plot.getY(), plot.getBottom());
-        g.setColour (Palette::textDim);
         const String lab = hz >= 1000.0f ? String ((int) (hz / 1000.0f)) + "k" : String ((int) hz);
-        g.drawText (lab, Rectangle<float> (x - 22.0f, plot.getBottom() + 3.0f, 44.0f, 16.0f), Justification::centred, false);
+        g.setColour (Palette::textDim);
+        g.drawText (lab, Rectangle<float> (xForHz (hz) - 18.0f, plot.getBottom() + 5.0f, 36.0f, 15.0f), Justification::centred, false);
     }
-    for (float db : { -72.0f, -48.0f, -24.0f, 0.0f })
+    const bool dense = plot.getHeight() > 300.0f;
+    for (int db = 0; db >= -96; db -= 12)
     {
-        g.setColour (Colours::white.withAlpha (0.035f));
-        g.drawHorizontalLine (roundToInt (yAt (db)), plot.getX(), plot.getRight());
+        const float y = plot.getBottom() - plot.getHeight() * ((float) db - floorDb) / (topDb - floorDb);
+        hline (jmin (y, plot.getBottom() - 1.0f), db == 0 ? 0.11f : (db == -96 ? 0.09f : 0.045f));
+        if (db == -96 || (! dense && db % 24 != 0)) continue;
+        g.setColour (Palette::textDim);
+        g.drawText (String (db), Rectangle<float> (6.0f, y - 7.5f, plot.getX() - 13.0f, 15.0f), Justification::centredRight, false);
     }
+}
 
+void SpectrumView::paint (Graphics& g)
+{
+    const float px = g.getInternalContext().getPhysicalPixelScaleFactor();
+    if (! staticLayer.isValid() || cacheLost (staticLayer) || staticScale != px || staticMode != mode || staticHover != hoverIndex() || staticName != sourceName || staticPeaks != showPeaks
+        || (mode == 0 && staticRate != sampleRate)
+        || staticLayer.getWidth() != jmax (1, roundToInt ((float) getWidth() * px)) || staticLayer.getHeight() != jmax (1, roundToInt ((float) getHeight() * px)))
+        renderStatic (px);
+    // dissolvenza tra due viste: quella nuova e' gia' tutta sotto, quella vecchia svanisce sopra
+    float t = 1.0f;
+    if (previousLayer.isValid())
+    {
+        const float u = (float) ((Time::getMillisecondCounterHiRes() - modeChangedMs) / fadeMs);
+        if (u >= 1.0f || previousLayer.getBounds() != staticLayer.getBounds()) previousLayer = {};
+        else t = u * u * (3.0f - 2.0f * u);
+    }
+    auto blit = [&] (const Image& im)
+    {
+        if (px == 1.0f) g.drawImageAt (im, 0, 0);
+        else g.drawImageTransformed (im, AffineTransform::scale (1.0f / px));
+    };
+    g.setOpacity (1.0f);
+    blit (staticLayer);
+    if (t < 1.0f) { g.setOpacity (1.0f - t); blit (previousLayer); g.setOpacity (1.0f); }
+
+    const auto plot = plotArea (mode);
+    if (plot.getHeight() < 40.0f || plot.getWidth() < 80.0f) return;
+    if (resting || ! hasSource) { drawSilence (g); return; }
+    if (t < 1.0f) drawMode (g, previousMode, 1.0f - t);
+    drawMode (g, mode, t);
+    if (cross.x >= 0.0f) drawCross (g);
+}
+
+/** Niente da mostrare: si dice perche', invece di lasciare una griglia vuota. */
+void SpectrumView::drawSilence (Graphics& g)
+{
+    const auto plot = plotArea (mode);
+    auto r = plot.withSizeKeepingCentre (plot.getWidth(), 74.0f);
+    Ui::drawIcon (g, "wave", r.removeFromTop (28.0f).withSizeKeepingCentre (26.0f, 26.0f), Palette::textDim.withAlpha (0.7f));
+    r.removeFromTop (8.0f);
+    g.setColour (Palette::text.withAlpha (0.9f));
+    g.setFont (FontOptions (14.0f));
+    g.drawText (hasSource ? "Nessun segnale da " + sourceName : String ("Nessuna traccia da analizzare"), r.removeFromTop (19.0f), Justification::centred, true);
+    if (hasSource && plot.getWidth() > 330.0f)
+    {
+        g.setColour (Palette::textDim);
+        g.setFont (FontOptions (13.0f));
+        g.drawText ("Controlla l'ingresso e che la traccia non sia muta", r, Justification::centred, true);
+    }
+}
+
+void SpectrumView::drawMode (Graphics& g, int m, float alpha)
+{
+    const auto plot = plotArea (m);
     Graphics::ScopedSaveState ss (g);
-    g.reduceClipRegion (plot.expanded (2.0f).toNearestInt());
-    auto curvePath = [&] (const std::vector<float>& v, int smoothN)
+    g.reduceClipRegion (plot.expanded (0.0f, 2.0f).toNearestInt());
+    auto stroke = [&] (const Path& p, Colour a, Colour c2, float w)   // linea piena; l'alone c'e' solo quanto c'e' segnale
     {
-        // punti (eventualmente mediati) uniti da curve di Bezier (Catmull-Rom): linea morbida, senza spigoli
-        std::vector<Point<float>> pts ((size_t) numPoints);
-        for (int i = 0; i < numPoints; ++i)
+        a = a.withMultipliedAlpha (alpha); c2 = c2.withMultipliedAlpha (alpha);
+        if (glow > 0.06f)
         {
-            float s = 0.0f; int c = 0;
-            for (int k = -smoothN; k <= smoothN; ++k) { const int j = jlimit (0, numPoints - 1, i + k); s += v[(size_t) j]; ++c; }
-            pts[(size_t) i] = { xAt ((float) i), yAt (s / (float) c) };
+            const float ga = 0.22f * glow;
+            g.setGradientFill (ColourGradient (a.withMultipliedAlpha (ga), plot.getX(), 0.0f, c2.withMultipliedAlpha (ga), plot.getRight(), 0.0f, false));
+            g.strokePath (p, PathStrokeType (w * 3.6f, PathStrokeType::curved, PathStrokeType::rounded));
         }
-        Path p;
-        p.startNewSubPath (pts[0]);
-        for (int i = 0; i < numPoints - 1; ++i)
-        {
-            const auto p0 = pts[(size_t) jmax (0, i - 1)], p1 = pts[(size_t) i], p2 = pts[(size_t) i + 1], p3 = pts[(size_t) jmin (numPoints - 1, i + 2)];
-            p.cubicTo (p1 + (p2 - p0) / 6.0f, p2 - (p3 - p1) / 6.0f, p2);
-        }
-        return p;
-    };
-    auto fillUnder = [&] (const Path& line, Colour top, Colour bottom)
-    {
-        Path f (line);
-        f.lineTo (plot.getRight(), plot.getBottom() + 2.0f);
-        f.lineTo (plot.getX(), plot.getBottom() + 2.0f);
-        f.closeSubPath();
-        g.setGradientFill (ColourGradient (top, 0.0f, plot.getY(), bottom, 0.0f, plot.getBottom(), false));
-        g.fillPath (f);
-    };
-    auto glowStroke = [&] (const Path& p, Colour a, Colour c2, float w)
-    {
-        ColourGradient cg (a, plot.getX(), 0.0f, c2, plot.getRight(), 0.0f, false);
-        cg.multiplyOpacity (0.22f);
-        g.setGradientFill (cg);
-        g.strokePath (p, PathStrokeType (w * 5.0f, PathStrokeType::curved, PathStrokeType::rounded));
         g.setGradientFill (ColourGradient (a, plot.getX(), 0.0f, c2, plot.getRight(), 0.0f, false));
         g.strokePath (p, PathStrokeType (w, PathStrokeType::curved, PathStrokeType::rounded));
     };
 
-    if (mode == 0)
+    if (m == 0)
     {
-        // forma d'onda: centrata, con alone
-        Path p;
-        const float cy = plot.getCentreY(), amp = plot.getHeight() * 0.45f;
-        float peak = 1.0e-3f;
-        for (auto v : wave) peak = jmax (peak, std::abs (v));
-        const float gain = jmin (1.0f / peak, 40.0f) * 0.9f;   // si adatta al volume (anche voci deboli si vedono)
-        for (int i = 0; i < 1024; ++i)
+        // forma d'onda centrata, riempita verso il centro
+        const float cy = plot.getCentreY(), amp = plot.getHeight() * 0.46f;
+        line.clear();
+        for (int i = 0; i < waveSize; ++i)
         {
-            const Point<float> pt (plot.getX() + plot.getWidth() * (float) i / 1023.0f, cy - amp * jlimit (-1.0f, 1.0f, wave[(size_t) i] * gain));
-            if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+            const Point<float> pt (plot.getX() + plot.getWidth() * (float) i / (float) (waveSize - 1), cy - amp * jlimit (-1.0f, 1.0f, wave[(size_t) i] * waveGain));
+            if (i == 0) line.startNewSubPath (pt); else line.lineTo (pt);
         }
-        g.setColour (Colours::white.withAlpha (0.06f));
-        g.drawHorizontalLine (roundToInt (cy), plot.getX(), plot.getRight());
-        glowStroke (p, Palette::fireOrange, Palette::violet, 2.0f);
+        area = line;
+        area.lineTo (plot.getRight(), cy); area.lineTo (plot.getX(), cy); area.closeSubPath();
+        ColourGradient fg (Palette::violet.withAlpha (0.42f * alpha), 0.0f, plot.getY(), Palette::violet.withAlpha (0.42f * alpha), 0.0f, plot.getBottom(), false);
+        fg.addColour (0.5, Palette::violet.withAlpha (0.06f * alpha));
+        g.setGradientFill (fg);
+        g.fillPath (area);
+        stroke (line, Palette::violet.brighter (0.45f), Colour (0xffc77dff), 1.6f);
         return;
     }
-    const auto fast = curvePath (spec, mode == 2 ? 3 : 1);
-    const auto avg  = curvePath (slow, 4);
-    if (mode == 1)
+
+    std::array<Point<float>, numPoints> pts;
+    auto build = [&] (const std::vector<float>& v, int smoothN, std::array<float, numPoints>* keep)
     {
-        fillUnder (fast, Palette::violet.withAlpha (0.55f), Palette::violet.withAlpha (0.04f));
-        glowStroke (fast, Palette::violet.brighter (0.5f), Colour (0xffd060ff), 1.3f);
-        fillUnder (avg, Palette::fireOrange.withAlpha (0.18f), Palette::fireOrange.withAlpha (0.0f));
-        glowStroke (avg, Palette::fireOrange, Palette::fireYellow, 2.4f);
+        // punti mediati (peso triangolare) uniti da una Catmull-Rom campionata a meta' passo: linea morbida, senza spigoli
+        const float k = plot.getHeight() / (topDb - floorDb), dx = plot.getWidth() / (float) (numPoints - 1);
+        for (int i = 0; i < numPoints; ++i)
+        {
+            float s = 0.0f, c = 0.0f;
+            for (int q = -smoothN; q <= smoothN; ++q)
+            {
+                const float wt = (float) (smoothN + 1 - std::abs (q));
+                s += wt * v[(size_t) jlimit (0, numPoints - 1, i + q)];
+                c += wt;
+            }
+            const float db = s / c;
+            if (keep != nullptr) (*keep)[(size_t) i] = db;
+            pts[(size_t) i] = { plot.getX() + dx * (float) i, plot.getBottom() - k * jlimit (0.0f, topDb - floorDb, db - floorDb) };
+        }
+        line.clear();
+        line.startNewSubPath (pts[0]);
+        for (int i = 0; i < numPoints - 1; ++i)
+        {
+            const auto p0 = pts[(size_t) jmax (0, i - 1)], p1 = pts[(size_t) i], p2 = pts[(size_t) i + 1], p3 = pts[(size_t) jmin (numPoints - 1, i + 2)];
+            line.lineTo ((p1 + p2) * 0.5625f - (p0 + p3) * 0.0625f);
+            line.lineTo (p2);
+        }
+    };
+    auto fillUnder = [&] (Colour top, Colour bottom)
+    {
+        area = line;
+        area.lineTo (plot.getRight(), plot.getBottom() + 2.0f);
+        area.lineTo (plot.getX(), plot.getBottom() + 2.0f);
+        area.closeSubPath();
+        g.setGradientFill (ColourGradient (top.withMultipliedAlpha (alpha), 0.0f, plot.getY(), bottom.withMultipliedAlpha (alpha), 0.0f, plot.getBottom(), false));
+        g.fillPath (area);
+    };
+    const bool soft = m == 2;
+    if (showPeaks)
+    {
+        build (hold, soft ? 4 : 1, nullptr);
+        g.setColour (peakColour.withAlpha (0.55f * alpha));
+        g.strokePath (line, PathStrokeType (1.1f, PathStrokeType::mitered, PathStrokeType::butt));
+    }
+    build (spec, soft ? 4 : 1, m == mode ? &shownDb : nullptr);
+    fillUnder (Palette::violet.withAlpha (soft ? 0.36f : 0.50f), Palette::violet.withAlpha (soft ? 0.03f : 0.05f));
+    stroke (line, Palette::violet.brighter (0.45f), Colour (0xffc77dff), soft ? 1.8f : 1.4f);
+    build (slow, 9, nullptr);
+    stroke (line, averageColour, averageColour, soft ? 2.2f : 2.0f);
+}
+
+/** Mirino: linea sulla frequenza, punto sulla curva e targhetta con frequenza, nota e livello. */
+void SpectrumView::drawCross (Graphics& g)
+{
+    const auto plot = plotArea (mode);
+    const float x = jlimit (plot.getX(), plot.getRight() - 1.0f, cross.x), y = jlimit (plot.getY(), plot.getBottom(), cross.y);
+    const float t = (x - plot.getX()) / (plot.getWidth() - 1.0f);
+    auto dbOf = [] (float v) { return v <= floorDb ? String ("sotto -96 dB") : String (v, 1) + " dB"; };
+    String a, b, d;
+    float dotY = 0.0f;
+    if (mode == 0)
+    {
+        const float v = wave[(size_t) jlimit (0, waveSize - 1, roundToInt (t * (float) (waveSize - 1)))];
+        a = String (t * 1000.0f * (float) waveSize / (float) sampleRate, 1) + " ms";
+        d = dbOf (Decibels::gainToDecibels (std::abs (v), -100.0f));
+        dotY = plot.getCentreY() - plot.getHeight() * 0.46f * jlimit (-1.0f, 1.0f, v * waveGain);
     }
     else
     {
-        fillUnder (fast, Palette::violet.withAlpha (0.28f), Palette::violet.withAlpha (0.02f));
-        glowStroke (fast, Palette::violet.brighter (0.4f), Colour (0xffd060ff), 2.0f);
-        fillUnder (avg, Palette::fireOrange.withAlpha (0.25f), Palette::fireOrange.withAlpha (0.0f));
-        glowStroke (avg, Palette::fireOrange, Palette::fireYellow, 2.6f);
+        const float hz = 20.0f * std::pow (1000.0f, t), pos = t * (float) (numPoints - 1);
+        const int k = jlimit (0, numPoints - 2, (int) pos);
+        const float v = shownDb[(size_t) k] + (shownDb[(size_t) k + 1] - shownDb[(size_t) k]) * (pos - (float) k);
+        a = hz >= 1000.0f ? String (hz / 1000.0f, 2) + " kHz" : String (hz, hz < 100.0f ? 1 : 0) + " Hz";
+        b = AuditionFx::PitchCorrector::noteName (69.0 + 12.0 * std::log2 (hz / 440.0));
+        d = dbOf (v);
+        dotY = plot.getBottom() - plot.getHeight() * jlimit (0.0f, 1.0f, (v - floorDb) / (topDb - floorDb));
     }
-}
-
-int FxCard::kindFor (const String& n)
-{
-    const auto s = n.toLowerCase();
-    auto has = [&s] (std::initializer_list<const char*> ks) { for (auto* k : ks) if (s.contains (k)) return true; return false; };
-    if (has ({ "de-ess", "deess", "sibil" }))                                         return 3;
-    if (has ({ "eq", "equaliz", "apo", "voicedesign" }))                               return 1;
-    if (has ({ "compress", "dinamic", "dynamic", "limit", "pro-mb", "multiband", "multibanda", "maximiz", "banda", "low control" })) return 2;
-    if (has ({ "reverb", "riverber", "room", "space" }))                              return 4;
-    if (has ({ "delay", "echo", "eco" }))                                             return 5;
-    if (has ({ "tune", "intonaz", "pitch" }))                                         return 6;
-    if (has ({ "vocoder" }))                                                          return 7;
-    if (has ({ "noise", "rumore", "ns1", "restauro", "revive" }))                     return 8;
-    if (has ({ "deep", "profonda", "retro", "colore" }))                              return 9;
-    return 0;
-}
-
-void FxCard::paint (Graphics& g)
-{
-    auto r = getLocalBounds().toFloat().reduced (1.0f);
-    const bool hot = isMouseOver (true);
-    g.setGradientFill (ColourGradient (Colour (0xe01d1a29).brighter (hot ? 0.08f : 0.0f), 0.0f, r.getY(), Colour (0xe0110f19), 0.0f, r.getBottom(), false));
-    g.fillRoundedRectangle (r, 12.0f);
-    g.setColour (hot ? Palette::fireOrange.withAlpha (0.8f) : Colours::white.withAlpha (0.10f));
-    g.drawRoundedRectangle (r.reduced (0.5f), 12.0f, hot ? 1.4f : 1.0f);
-
-    // pallino di stato e nome
-    const auto dot = Point<float> (r.getX() + 18.0f, r.getY() + 22.0f);
-    const auto on = Colour (0xff3dd68c);
-    if (! bypassed) { g.setColour (on.withAlpha (0.3f)); g.fillEllipse (Rectangle<float> (16.0f, 16.0f).withCentre (dot)); }
-    g.setColour (bypassed ? Palette::outline.brighter (0.6f) : on);
-    if (bypassed) g.drawEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (dot), 1.6f);
-    else g.fillEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (dot));
-    g.setColour (bypassed ? Palette::textDim : Palette::text);
-    g.setFont (FontOptions (14.0f));
-    g.drawText (name, Rectangle<float> (r.getX() + 32.0f, r.getY() + 10.0f, r.getWidth() - 72.0f, 24.0f), Justification::centredLeft, true);
-    // accensione
+    g.setColour (Colours::white.withAlpha (0.30f));
+    g.fillRect (Rectangle<float> (std::round (x), plot.getY(), 1.0f, plot.getHeight()));
+    g.setColour (Colours::white.withAlpha (0.13f));
+    g.fillRect (Rectangle<float> (plot.getX(), std::round (y), plot.getWidth(), 1.0f));
+    if (mode != 0)   // livello all'altezza del mouse, sulla scala a sinistra
     {
-        auto pr = powerRect();
-        const bool ph = pr.contains (getMouseXYRelative().toFloat()) && hot;
-        g.setColour (Colours::white.withAlpha (ph ? 0.12f : 0.0f));
-        g.fillEllipse (pr);
-        g.setColour (Colours::white.withAlpha (0.25f));
-        g.drawEllipse (pr.reduced (1.0f), 1.0f);
-        Ui::drawIcon (g, "power", pr.reduced (6.0f), bypassed ? Palette::textDim : Palette::text);
+        const float db = topDb - (topDb - floorDb) * (y - plot.getY()) / plot.getHeight();
+        const auto tag = Rectangle<float> (4.0f, jlimit (plot.getY(), plot.getBottom() - 9.0f, y) - 9.0f, plot.getX() - 7.0f, 18.0f);
+        g.setColour (Colour (0xff2a2438));
+        g.fillRoundedRectangle (tag, 5.0f);
+        g.setColour (Palette::text);
+        g.setFont (numberFont (11.5f, true));
+        g.drawText (String (roundToInt (db)), tag, Justification::centred, false);
     }
+    const Point<float> dot (std::round (x) + 0.5f, dotY);
+    g.setColour (Palette::violet.brighter (0.4f).withAlpha (0.35f));
+    g.fillEllipse (Rectangle<float> (15.0f, 15.0f).withCentre (dot));
+    g.setColour (Colours::white);
+    g.fillEllipse (Rectangle<float> (6.0f, 6.0f).withCentre (dot));
 
-    // disegno dell'effetto
-    auto v = r.withTrimmedTop (40.0f).reduced (14.0f, 8.0f);
-    const float a = bypassed ? 0.35f : 1.0f;
-    const auto o1 = Palette::fireOrange.withMultipliedAlpha (a), v1 = Palette::violet.brighter (0.3f).withMultipliedAlpha (a);
-    auto glow = [&] (const Path& p, Colour c1, Colour c2)
+    const Font f (numberFont (14.0f, true)), fd (numberFont (14.0f));
+    // larghezze fisse: la targhetta non balla mentre i numeri cambiano
+    const float wa = jmax (62.0f, GlyphArrangement::getStringWidth (f, a) + 2.0f), wb = b.isEmpty() ? 0.0f : 34.0f, wd = jmax (62.0f, GlyphArrangement::getStringWidth (fd, d) + 2.0f);
+    const float tw = wa + wb + wd + 24.0f + (b.isEmpty() ? 8.0f : 16.0f);
+    float tx = x + 12.0f;
+    if (tx + tw > plot.getRight()) tx = x - 12.0f - tw;
+    const auto tag = Rectangle<float> (jmax (plot.getX(), tx), plot.getY() + 6.0f, tw, 26.0f);
+    g.setColour (Colour (0xf21b1726));
+    g.fillRoundedRectangle (tag, Ui::controlRadius);
+    g.setColour (Palette::fireOrange.withAlpha (0.55f));
+    g.drawRoundedRectangle (tag.reduced (0.5f), Ui::controlRadius, 1.0f);
+    auto in = tag.reduced (12.0f, 0.0f);
+    g.setFont (f);
+    g.setColour (Palette::text);
+    g.drawText (a, in.removeFromLeft (wa), Justification::centredLeft, false);
+    in.removeFromLeft (8.0f);
+    if (b.isNotEmpty())
     {
-        ColourGradient cg (c1, v.getX(), 0.0f, c2, v.getRight(), 0.0f, false);
-        cg.multiplyOpacity (0.25f);
-        g.setGradientFill (cg);
-        g.strokePath (p, PathStrokeType (6.0f, PathStrokeType::curved, PathStrokeType::rounded));
-        g.setGradientFill (ColourGradient (c1, v.getX(), 0.0f, c2, v.getRight(), 0.0f, false));
-        g.strokePath (p, PathStrokeType (1.8f, PathStrokeType::curved, PathStrokeType::rounded));
-    };
-    auto fillBelow = [&] (Path p, Colour c)
-    {
-        p.lineTo (v.getRight(), v.getBottom()); p.lineTo (v.getX(), v.getBottom()); p.closeSubPath();
-        g.setGradientFill (ColourGradient (c.withMultipliedAlpha (0.35f), 0.0f, v.getY(), c.withAlpha (0.0f), 0.0f, v.getBottom(), false));
-        g.fillPath (p);
-    };
-    Path p;
-    const float cx = v.getCentreX(), cy = v.getCentreY(), w = v.getWidth(), h = v.getHeight();
-    switch (kind)
-    {
-        case 1:   // EQ: campane
-            p.startNewSubPath (v.getX(), cy + h * 0.25f);
-            for (int i = 1; i <= 60; ++i)
-            {
-                const float t = (float) i / 60.0f;
-                const float y = 0.25f - 0.55f * std::exp (-std::pow ((t - 0.42f) / 0.11f, 2.0f)) - 0.2f * std::exp (-std::pow ((t - 0.18f) / 0.07f, 2.0f)) + 0.15f * std::exp (-std::pow ((t - 0.78f) / 0.12f, 2.0f));
-                p.lineTo (v.getX() + w * t, cy + h * y);
-            }
-            fillBelow (p, o1); glow (p, o1, Palette::fireYellow.withMultipliedAlpha (a)); break;
-        case 2:   // dinamica: curva con ginocchio
-            p.startNewSubPath (v.getX(), v.getBottom());
-            p.lineTo (v.getX() + w * 0.45f, v.getY() + h * 0.35f);
-            p.quadraticTo (v.getX() + w * 0.55f, v.getY() + h * 0.18f, v.getRight(), v.getY() + h * 0.12f);
-            fillBelow (p, o1); glow (p, o1, Palette::fireYellow.withMultipliedAlpha (a)); break;
-        case 3: case 7:   // de-esser / vocoder: raffica di onda
-            for (int i = 0; i < 46; ++i)
-            {
-                const float t = (float) i / 45.0f, env = std::exp (-std::pow ((t - 0.5f) / 0.16f, 2.0f));
-                const float hh = h * 0.45f * (0.08f + env) * (0.6f + 0.4f * std::sin ((float) i * 2.3f));
-                p.startNewSubPath (v.getX() + w * t, cy - hh); p.lineTo (v.getX() + w * t, cy + hh);
-            }
-            g.setGradientFill (ColourGradient (v1, v.getX(), 0.0f, o1, v.getRight(), 0.0f, false));
-            g.strokePath (p, PathStrokeType (1.6f)); break;
-        case 4:   // riverbero: cubo
-        {
-            const float s = jmin (w, h) * 0.42f;
-            const Point<float> c (cx, cy);
-            Point<float> top (c.x, c.y - s), l (c.x - s * 0.9f, c.y - s * 0.45f), rr (c.x + s * 0.9f, c.y - s * 0.45f), mid (c.x, c.y), bl (c.x - s * 0.9f, c.y + s * 0.5f), br (c.x + s * 0.9f, c.y + s * 0.5f), bot (c.x, c.y + s);
-            p.startNewSubPath (top); p.lineTo (rr); p.lineTo (mid); p.lineTo (l); p.closeSubPath();
-            p.startNewSubPath (l); p.lineTo (bl); p.lineTo (bot); p.lineTo (br); p.lineTo (rr);
-            p.startNewSubPath (mid); p.lineTo (bot);
-            glow (p, v1, Palette::violet.withMultipliedAlpha (a)); break;
-        }
-        case 5:   // delay: anelli
-            for (int k = 0; k < 3; ++k) { const float rad = jmin (w, h) * (0.16f + 0.15f * (float) k); p.addEllipse (cx - rad, cy - rad, rad * 2.0f, rad * 2.0f); }
-            glow (p, v1, Colour (0xffd060ff).withMultipliedAlpha (a)); break;
-        case 6:   // intonazione: note a gradini
-        {
-            const float steps[] = { 0.6f, 0.6f, 0.3f, 0.3f, 0.45f, 0.45f, 0.15f, 0.15f, 0.35f };
-            p.startNewSubPath (v.getX(), v.getY() + h * steps[0]);
-            for (int i = 1; i < 9; ++i) p.lineTo (v.getX() + w * (float) i / 8.0f, v.getY() + h * steps[i]);
-            glow (p, o1, v1); break;
-        }
-        case 8:   // pulizia: puntini che si diradano
-        {
-            Random rng (3);
-            for (int i = 0; i < 70; ++i)
-            {
-                const float t = rng.nextFloat();
-                g.setColour ((t < 0.5f ? o1 : v1).withMultipliedAlpha (1.0f - t * 0.8f));
-                g.fillEllipse (v.getX() + w * t, v.getY() + h * rng.nextFloat(), 2.2f, 2.2f);
-            }
-            break;
-        }
-        case 9:   // voce profonda / colore: onda lenta
-        default:
-            p.startNewSubPath (v.getX(), cy);
-            for (int i = 1; i <= 60; ++i)
-            {
-                const float t = (float) i / 60.0f;
-                p.lineTo (v.getX() + w * t, cy + h * 0.32f * std::sin (t * (kind == 9 ? 7.0f : 16.0f)) * std::sin (t * MathConstants<float>::pi));
-            }
-            glow (p, o1, v1); break;
+        g.setColour (Palette::violet.brighter (0.6f));
+        g.drawText (b, in.removeFromLeft (wb), Justification::centredLeft, false);
+        in.removeFromLeft (8.0f);
     }
+    g.setFont (fd);
+    g.setColour (Palette::text);
+    g.drawText (d, in, Justification::centredRight, false);
 }
 
 ChainStrip::ChainStrip (MainComponent& o) : owner (o)
 {
     addAndMakeVisible (chainButton);
-    Ui::style (chainButton, "pill");
+    addAndMakeVisible (cardRow);
+    Ui::style (chainButton, "chainhead");
     Ui::icon (chainButton, "chain");
-    chainButton.getProperties().set ("bq.tint", (juce::int64) Palette::violet.getARGB());
     chainButton.setTooltip ("Preset della catena effetti di questa traccia (salva, carica, importa)");
     chainButton.onClick = [this] { if (track != nullptr && owner.hasTrack (track) && ! owner.isLocked()) owner.showChainPresetMenu (*track, chainButton); };
-    addAndMakeVisible (addCard);
+    cardRow.addAndMakeVisible (addCard);
     Ui::style (addCard, "dashed");
     Ui::icon (addCard, "plus");
+    addCard.getProperties().set ("bq.quiet", true);   // a riposo solo la scritta: il riquadro appare al passaggio
     addCard.setColour (TextButton::textColourOffId, Palette::textDim);
     addCard.setTooltip ("Aggiungi un effetto a questa traccia");
     addCard.onClick = [this] { if (track != nullptr && owner.hasTrack (track) && ! owner.isLocked()) owner.showAddPluginMenu (*track, addCard); };
@@ -4115,11 +4515,13 @@ ChainStrip::ChainStrip (MainComponent& o) : owner (o)
 
 void ChainStrip::refresh (Track* t)
 {
-    String sig;
+    // impronta senza creare testi: si rifa' a ogni fotogramma
+    int64 sig = 1469598103934665603LL;
+    auto mix = [&sig] (int64 v) { sig = (int64) (((uint64) sig ^ (uint64) v) * 1099511628211ULL); sig ^= (int64) ((uint64) sig >> 29); };
     if (t != nullptr)
     {
-        sig << t->uid << ":";
-        for (auto& s : t->plugins) sig << String::toHexString ((pointer_sized_int) s.get()) << (s->bypassed.load() || s->crashed.load() ? "-" : "+") << s->description.name << ";";
+        mix (t->uid); mix (t->name.hashCode64());   // anche il nome: il titolo segue le rinomine
+        for (auto& s : t->plugins) { mix (s->uid); mix ((int64) (pointer_sized_int) s->instance.get()); mix (s->crashed.load() ? 1 : s->bypassed.load() ? 2 : 3); mix (s->description.name.hashCode64()); }
     }
     if (sig == signature && t == track) return;
     signature = sig;
@@ -4131,8 +4533,9 @@ void ChainStrip::refresh (Track* t)
             auto* slot = s.get();
             auto* c = cards.add (new FxCard());
             c->name = slot->description.name;
-            c->bypassed = slot->bypassed.load() || slot->crashed.load();
-            c->kind = FxCard::kindFor (c->name);
+            c->bypassed = slot->bypassed.load();
+            c->crashed = slot->crashed.load();
+            c->attach (*slot);
             c->setTooltip (c->name + "\nClic: apri  -  Pulsante: accendi/spegni  -  Clic destro: opzioni");
             auto valid = [this, slot] { if (track == nullptr || ! owner.hasTrack (track)) return false; for (auto& q : track->plugins) if (q.get() == slot) return true; return false; };
             c->onOpen  = [this, slot, valid] { if (valid()) owner.openPluginWindow (*slot, track->name); };
@@ -4145,34 +4548,67 @@ void ChainStrip::refresh (Track* t)
                 owner.recordPower (*track, *slot, before);
                 owner.refreshTrackFx (*track);
             };
-            addAndMakeVisible (c);
+            cardRow.addAndMakeVisible (c);
         }
+    chainButton.getProperties().set ("bq.master", t != nullptr && t->isMaster);
     chainButton.setButtonText (t == nullptr ? "Catena effetti" : "Catena  -  " + (t->isMaster ? String ("Master") : t->name));
+    // posto libero: con la catena vuota spiega cosa si puo' fare, invece di un riquadro vuoto
+    const bool empty = t != nullptr && t->plugins.empty();
+    addCard.setButtonText (t == nullptr ? "Nessuna traccia" : "Aggiungi effetto");
+    addCard.getProperties().set ("bq.sub", t == nullptr ? juce::String (u8"Aggiungi prima una traccia: qui comparir\u00e0 la sua catena")
+                                           : empty ? "Nessun effetto su questa traccia: equalizzatore, compressore, limitatore o un plugin VST" : "");
+    addCard.setEnabled (t != nullptr);
     resized();
     repaint();
 }
 
+void ChainStrip::tick (bool running)
+{
+    if (track == nullptr) return;
+    ++tickCount;
+    // refresh() e' appena passato: riquadri ed effetti sono nello stesso ordine
+    const int n = jmin (cards.size(), (int) track->plugins.size());
+    for (int i = 0; i < n; ++i)
+        if (auto& s = *track->plugins[(size_t) i]; cards[i]->getRight() > 0 && cards[i]->getX() < cardRow.getWidth())   // solo quelli in vista
+            cards[i]->update (s, running && s.cpuLoad.load (std::memory_order_relaxed) > 0.0f, tickCount + i * 5);   // sfalsati: mai tutti nello stesso giro
+}
+
 void ChainStrip::resized()
 {
-    auto r = getLocalBounds().reduced (12, 10);
-    chainButton.setBounds (r.removeFromLeft (jmin (230, r.getWidth() / 4)).reduced (0, 8));
-    r.removeFromLeft (12);
-    cardsArea = r;
-    const int cw = 190, gap = 10;
-    contentW = (cards.size() + 1) * (cw + gap) - gap;
+    auto r = getLocalBounds().reduced (9);
+    chainButton.setBounds (r.removeFromLeft (jlimit (150, 196, r.getWidth() / 6)));
+    r.removeFromLeft (17);   // divisore a meta' (vedi paint)
+    cardRow.setBounds (r);
+    cardsArea = r.withZeroOrigin();
+    // i riquadri si allargano finche' c'e' posto; il posto libero ("aggiungi") sta subito dopo l'ultimo
+    const int gap = 18, n = cards.size(), need = n * (222 + gap);
+    const bool slim = n > 0 && need + 150 > r.getWidth() && need + 44 <= r.getWidth();   // ci stanno gli effetti ma non la scritta: resta il "+", mai una parola tagliata
+    const int addW = slim ? 44 : 150;
+    if (n > 0) addCard.setButtonText (slim ? String() : String ("Aggiungi effetto"));
+    const int cw = n > 0 ? jlimit (222, 340, (r.getWidth() - addW) / n - gap) : 0;
+    contentW = n * (cw + gap) + addW;
     scrollX = jlimit (0, jmax (0, contentW - cardsArea.getWidth()), scrollX);
-    int x = cardsArea.getX() - scrollX;
-    for (auto* c : cards) { c->setBounds (x, r.getY(), cw, r.getHeight()); x += cw + gap; }
-    addCard.setBounds (x, r.getY(), cw, r.getHeight());
+    int x = -scrollX;
+    cardRow.links.clear();
+    for (auto* c : cards)
+    {
+        c->setBounds (x, 0, cw, r.getHeight());
+        x += cw + gap;
+        cardRow.links.push_back (Rectangle<float> (11.0f, 11.0f).withCentre ({ (float) x - (float) gap * 0.5f, (float) r.getHeight() * 0.5f }));   // il segnale va da un effetto al successivo
+    }
+    addCard.setBounds (x, 0, n > 0 ? addW : jmin (r.getWidth(), 560), r.getHeight());
+    cardRow.scroll = scrollX;
+    cardRow.contentW = contentW;
+    cardRow.repaint();
 }
 
 void ChainStrip::paint (Graphics& g)
 {
-    auto b = getLocalBounds().toFloat().reduced (1.0f);
-    g.setColour (Colour (0xa00d0b14));
-    g.fillRoundedRectangle (b, 14.0f);
-    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.7f), b.getX(), 0.0f, Palette::violet.withAlpha (0.7f), b.getRight(), 0.0f, false));
-    g.drawRoundedRectangle (b.reduced (0.5f), 14.0f, 1.2f);
+    // fascia di servizio: piu' quieta dei pannelli principali, senza bordo; con la catena vuota resta solo un velo
+    g.setColour (Colour (cards.isEmpty() ? 0x70100d18 : 0xc8100d18));
+    g.fillRoundedRectangle (getLocalBounds().toFloat(), 10.0f);
+    g.setColour (Ui::hairline (0.09f));
+    g.fillRect (Rectangle<float> ((float) chainButton.getRight() + 8.0f, 16.0f, 1.0f, (float) getHeight() - 32.0f));
 }
 
 void MainComponent::refreshTrackFx (Track& t)
@@ -4194,12 +4630,20 @@ void MainComponent::showSourceMenu (Rectangle<int> screenArea)
     });
 }
 
-void MainComponent::updateAnalysis()
+void MainComponent::updateAnalysis (float ticks)
 {
     Track* first = engine.getTracks().empty() ? nullptr : engine.getTracks().front().get();
     // catena in basso: la traccia selezionata, altrimenti la traccia 1
     Track* sel = (selectedTrack != nullptr && hasTrack (selectedTrack)) ? selectedTrack : first;
-    if (chainStrip != nullptr && chainStrip->isVisible()) chainStrip->refresh (sel);
+    if (chainStrip != nullptr && chainStrip->isVisible())
+    {
+        chainStrip->refresh (sel);
+        // misure vive solo se la traccia suona davvero: muta, esclusa dal solo o senza scheda i valori sono vecchi
+        bool audible = sel != nullptr && ! sel->mute.load() && (previewMode || deviceManager.getCurrentAudioDevice() != nullptr);
+        if (audible && ! sel->isMaster && ! sel->solo.load())
+            for (auto& t : engine.getTracks()) if (t->solo.load()) { audible = false; break; }
+        for (int k = jlimit (1, 4, roundToInt (ticks)); --k >= 0;) chainStrip->tick (audible);   // i riquadri contano i sessantesimi di secondo
+    }
     // analizzatore: la traccia scelta nel suo menu, di base la traccia 1 (mai il master)
     if (analysisSource == nullptr || ! trackExists (analysisSource)) analysisSource = first;
     Track* t = analysisSource;
@@ -4207,9 +4651,10 @@ void MainComponent::updateAnalysis()
     if (! spectrum.isVisible()) return;   // 60 aggiornamenti al secondo: animazione fluida come i plug-in
     ++analysisTick;
     spectrum.sourceName = t != nullptr ? t->name : String ("nessuna traccia");
+    spectrum.hasSource = t != nullptr;
     std::array<float, SpectrumView::fftSize> buf;
     double sr = engine.getSampleRate();
-    if (previewMode)
+    if (previewMode && ! benchLive)
     {
         // anteprima senza audio: una voce sintetica (armoniche con formanti + fruscio), per vedere l'analizzatore vivo
         sr = 48000.0;
@@ -4233,9 +4678,9 @@ void MainComponent::updateAnalysis()
         // appena cambiata la sorgente si mostra silenzio finche' non arrivano campioni della nuova traccia
         const int uidNow = AudioEngine::analysisTap.uid.load (std::memory_order_relaxed);
         const uint32_t w = AudioEngine::analysisTap.copyLatest (buf.data(), SpectrumView::fftSize);
-        if (uidNow != lastTapUid) { lastTapUid = uidNow; lastTapWrite = w; tapFresh = 0; tapStall = 0; }
-        else if (w != lastTapWrite) { tapFresh = juce::jmin (tapFresh + (int) (w - lastTapWrite), SpectrumView::fftSize); lastTapWrite = w; tapStall = 0; }
-        else if (++tapStall > 8) tapFresh = 0;   // ferma da piu' di ~130 ms (i buffer grandi arrivano a scatti)
+        if (uidNow != lastTapUid) { lastTapUid = uidNow; lastTapWrite = w; tapFresh = 0; tapStall = 0.0f; }
+        else if (w != lastTapWrite) { tapFresh = juce::jmin (tapFresh + (int) (w - lastTapWrite), SpectrumView::fftSize); lastTapWrite = w; tapStall = 0.0f; }
+        else if ((tapStall += ticks) > 8.0f) tapFresh = 0;   // ferma da piu' di ~130 ms (i buffer grandi arrivano a scatti)
         for (int i = 0; i < SpectrumView::fftSize - tapFresh; ++i) buf[(size_t) i] = 0.0f;   // solo i campioni della traccia attuale
     }
     spectrum.pushFrame (buf.data(), sr);

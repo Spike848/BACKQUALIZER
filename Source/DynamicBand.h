@@ -90,6 +90,11 @@ namespace AuditionFx
             for (auto& h : scHist) for (auto& v : h) v = 0.0;
             for (auto& f : sc) f.reset();
             for (auto& f : dyn) f.reset();
+            for (auto& f : scOld) f.reset();
+            for (auto& f : dynOld) f.reset();
+            scFade = dynFade = laFade = curveFade = 0; laOld = 0; grHold = grLast = 0.0; oldUpTo = 0; curveKey[0] = -1.0f;
+            fadeLen = jmax (1, roundToInt (0.015 * sr));
+            for (auto* r : { outRamp, thrRamp, rangeRamp }) { r[0].reset(); r[1].reset(); }
             scLo = scHi = -1.0;   // filtri del rilevatore ricalcolati alla nuova frequenza di campionamento
             table.assign (maxEntries + 2, {});
             tableNext.assign (maxEntries + 2, {});
@@ -105,12 +110,20 @@ namespace AuditionFx
             if (nc == 0 || delay[0].empty()) return;
             for (auto& f : sc) f.sanitize();
             for (auto& f : dyn) f.sanitize();
+            for (auto& f : scOld) f.sanitize();
+            for (auto& f : dynOld) f.sanitize();
             if (! std::isfinite (y0) || ! std::isfinite (y1) || ! std::isfinite (yc) || ! std::isfinite (z1) || ! std::isfinite (z2) || ! std::isfinite (ov)) y0 = y1 = yc = z1 = z2 = ov = 0.0;
 
             // filtri della banda (rilevatore) e tabella del filtro dinamico se sono cambiati gli incroci
             const double fLo = lowF->get(), fHi = jmax ((double) highF->get(), fLo * 1.01);
-            if (fLo != scLo || fHi != scHi)
+            if ((fLo != scLo || fHi != scHi) && scFade == 0)   // una sfumatura per volta: trascinando si concatenano
             {
+                if (scLo >= 0.0)
+                {
+                    // i filtri nuovi partono da zero e si sfumano con i vecchi (15 ms): nessuno scatto nella riduzione
+                    for (int k = 0; k < 4; ++k) { scOld[k] = sc[k]; sc[k].reset(); }
+                    scFade = fadeLen;
+                }
                 scLo = fLo; scHi = fHi;
                 const double q = 1.0 / std::sqrt (2.0), ny = 0.45 * sampleRate;
                 sc[0].c = sc[1].c = Biquad::pass2 (sampleRate, jmin (fLo, ny), q, true);
@@ -119,9 +132,16 @@ namespace AuditionFx
             const double maxGr = range->get();
             ensureTable (fLo, fHi, maxGr, n);
 
-            float curve[DynBandCurves::numPoints];
-            buildCurve (knee->get(), maxGr, ratio->get(), curve);
-            const double thr = threshold->get();
+            // curva ricalcolata solo se cambiano i suoi tre valori (prima a ogni blocco); la vecchia sfuma nella nuova
+            const float key[3] { knee->get(), range->get(), ratio->get() };
+            if (curveFade == 0 && ! std::equal (key, key + 3, curveKey))
+            {
+                if (curveKey[0] >= 0.0f) { std::copy (std::begin (curve), std::end (curve), curveOld); curveOldMax = curveKey[1]; curveFade = fadeLen; }
+                std::copy (key, key + 3, curveKey);
+                buildCurve (key[0], key[1], key[2], curve);
+            }
+            const float thrT = -threshold->get();   // cambiato di segno: GainRamp vuole valori non negativi
+            const float kRamp = (float) coef (5.0, sampleRate);   // due poli da 5 ms: partenza e arrivo senza spigoli
             // tempi tarati sulla riduzione di Pro-MB con la voce (attacco e rilascio 20%, quattro livelli),
             // scalati con le tabelle misurate sui gradini
             const double atkMs = attackMs (attack->get());
@@ -130,12 +150,18 @@ namespace AuditionFx
             const double cF = coef (rf * 1.4174, sampleRate), cS = coef (rs * 0.17727, sampleRate);
             const double cC = coef (rs * 0.38423, sampleRate), cCls = coef (0.066, sampleRate);
             const double cO = coef (41.31, sampleRate);
-            const float outG = (float) fromDb (outGain->get());
+            const float outT = (float) fromDb (outGain->get());
 
             int la = latency.get();
             if (la != lookaheadSamples()) latency.requestUpdate();
             la = jlimit (0, (int) delay[0].size() - 3, la);
-            if (la != maLen) resetLookahead (la);
+            if (la != maLen && laFade == 0)
+            {
+                // il ritardo nuovo entra in 15 ms sopra il vecchio, e cosi' la riduzione: niente salto nel suono
+                if (maLen >= 0) { laOld = maLen; grHold = std::isfinite (grLast) ? grLast : 0.0; laFade = fadeLen; }
+                resetLookahead (la);
+            }
+            la = maLen;
 
             const int cap = (int) delay[0].size();
             float peakGr = 0.0f;
@@ -147,7 +173,12 @@ namespace AuditionFx
                 {
                     const float x = b.getSample (c, i);
                     delay[(size_t) c][(size_t) dPos] = x;
-                    const float s = sc[3].process (sc[2].process (sc[1].process (sc[0].process (x, c), c), c), c);
+                    float s = sc[3].process (sc[2].process (sc[1].process (sc[0].process (x, c), c), c), c);
+                    if (scFade > 0)
+                    {
+                        const float o = scOld[3].process (scOld[2].process (scOld[1].process (scOld[0].process (x, c), c), c), c);
+                        s = o + fadeIn (scFade) * (s - o);
+                    }
                     // picco quasi reale: campione e tre punti intermedi (Lagrange cubico) tra i due precedenti
                     auto& h = scHist[c];
                     const double a0 = h[0], a1 = h[1], a2 = h[2], a3 = s;
@@ -156,13 +187,20 @@ namespace AuditionFx
                     for (const auto& w : lagr) m = jmax (m, std::abs (w[0] * a0 + w[1] * a1 + w[2] * a2 + w[3] * a3));
                     pk = jmax (pk, m);
                 }
+                if (scFade > 0) --scFade;
                 pk = slideMax (pk);
+                const double thr = -(double) thrRamp[1].next (thrRamp[0].next (thrT, kRamp), kRamp);
                 const double over = (pk > 1.0e-10 ? dB (pk) : -200.0) - thr;
                 // spinta d'attacco: oltre +20,6 dB il livello sale di 0,47 dB che si esauriscono in ~41 ms
                 const double u = over > 20.604 ? 1.0 : 0.0;
                 ov = u + cO * (ov - u);
-                const double tgt = curveAt (curve, over + 0.471 * (u - ov), maxGr);
-
+                double tgt = curveAt (curve, over + 0.471 * (u - ov), curveKey[1]);
+                if (curveFade > 0)
+                {
+                    const double o = curveAt (curveOld, over + 0.471 * (u - ov), curveOldMax);
+                    tgt = o + fadeIn (curveFade) * (tgt - o);
+                    --curveFade;
+                }
 
                 // tenuta breve dei picchi (toglie l'ondulazione della forma d'onda), attacco a un polo e rilascio veloce
                 if (tgt > y0) y0 = tgt; else y0 = tgt + cH * (y0 - tgt);
@@ -184,19 +222,37 @@ namespace AuditionFx
                     if (++maPos >= maHalfA) { maPos = 0; ma1Sum = 0.0; for (int k = 0; k < maHalfA; ++k) ma1Sum += maRing[(size_t) k]; }
                     if (++maPos2 >= maHalfB) { maPos2 = 0; ma2Sum = 0.0; for (int k = 0; k < maHalfB; ++k) ma2Sum += maRing2[(size_t) k]; }
                 }
-                const double g = jlimit (0.0, maxGr, gr);
+                float laW = 1.0f;
+                if (laFade > 0) { laW = fadeIn (laFade); --laFade; gr = grHold + laW * (gr - grHold); }
+                const double g = jlimit (0.0, (double) rangeRamp[1].next (rangeRamp[0].next ((float) maxGr, kRamp), kRamp), gr);
+                grLast = g;
                 peakGr = jmax (peakGr, (float) g);
 
                 // EQ dinamico a fase minima: coefficienti dalla tabella (interpolati)
                 Biquad s1, s2;
-                coeffsAt (g, s1, s2);
+                coeffsAt (table, builtUpTo, g, s1, s2);
                 dyn[0].c = dyn[2].c = s1; dyn[1].c = dyn[3].c = s2;
-                const int rd = (dPos - la + 2 * cap) % cap;
+                if (dynFade > 0)
+                {
+                    // incroci appena cambiati: la tabella di prima (ora in tableNext) resta in ascolto e sfuma
+                    coeffsAt (tableNext, oldUpTo, g, s1, s2);
+                    dynOld[0].c = dynOld[2].c = s1; dynOld[1].c = dynOld[3].c = s2;
+                }
+                const float outG = outRamp[1].next (outRamp[0].next (outT, kRamp), kRamp);
+                const int rd = (dPos - la + 2 * cap) % cap, rdOld = (dPos - laOld + 2 * cap) % cap;
                 for (int c = 0; c < nc; ++c)
                 {
-                    const float x = delay[(size_t) c][(size_t) rd];
-                    b.setSample (c, i, dyn[3].process (dyn[2].process (dyn[1].process (dyn[0].process (x, c), c), c), c) * outG);
+                    float x = delay[(size_t) c][(size_t) rd];
+                    if (laW < 1.0f) { const float o = delay[(size_t) c][(size_t) rdOld]; x = o + laW * (x - o); }
+                    float y = dyn[3].process (dyn[2].process (dyn[1].process (dyn[0].process (x, c), c), c), c);
+                    if (dynFade > 0)
+                    {
+                        const float o = dynOld[3].process (dynOld[2].process (dynOld[1].process (dynOld[0].process (x, c), c), c), c);
+                        y = o + fadeIn (dynFade) * (y - o);
+                    }
+                    b.setSample (c, i, y * outG);
                 }
+                if (dynFade > 0) --dynFade;
                 dPos = (dPos + 1) % cap;
             }
             for (int c = nc; c < b.getNumChannels(); ++c) b.clear (c, 0, n);
@@ -204,48 +260,37 @@ namespace AuditionFx
         }
 
         // --- forma del filtro dinamico: |1 + (g - 1)|H(f)|| con H = passa-alto LR4 * passa-basso LR4, a fase minima ---
-        struct Sections { Biquad a, b; std::complex<double> roots[4]; };
         static constexpr double grStep = 0.05;
         static constexpr int maxEntries = 601;   // 0..30 dB
 
-        /** Due biquad (fase minima) per la riduzione g (dB) con incroci fLo/fHi; roots: radici di partenza (in u = s^2),
-            aggiornate. Fattorizzazione spettrale di |P(jw)|^2 + (g - 1) wh^4 w^4 (P = denominatori Butterworth del
-            passa-banda): Q/P ha modulo sqrt(1 + (g - 1)|H|), quindi le due sezioni si applicano due volte (come LR4 = BW2^2). */
-        static void sectionsFor (double sr, double fLo, double fHi, double grDb, std::complex<double>* roots, Biquad& outA, Biquad& outB)
+        /** Due biquad (fase minima) per la riduzione g (dB) con incroci fLo/fHi. Fattorizzazione spettrale di
+            |P(jw)|^2 + (g - 1) wh^4 w^4 (P = denominatori Butterworth del passa-banda): Q/P ha modulo sqrt(1 + (g - 1)|H|),
+            quindi le due sezioni si applicano due volte (come LR4 = BW2^2). Con w normalizzata a w0 = sqrt(w1 w2) il polinomio
+            in u = s^2 e' u^4 + c u^2 + 1, c = a^4 + g b^4, e si risolve in formula chiusa. (Prima si usavano iterazioni: quando
+            c scende sotto 2, cioe' bande strette o riduzioni forti, le radici si accoppiavano male e il filtro impazziva.) */
+        static void sectionsFor (double sr, double fLo, double fHi, double grDb, Biquad& outA, Biquad& outB)
         {
-            using C = std::complex<double>;
-            const double K = 2.0 * sr;
+            const double K = 2.0 * sr, r2 = std::sqrt (2.0);
             const double w1 = K * std::tan (MathConstants<double>::pi * jmin (fLo, 0.45 * sr) / sr);
             const double w2 = K * std::tan (MathConstants<double>::pi * jmin (fHi, 0.45 * sr) / sr);
-            const double w0 = std::sqrt (w1 * w2), a = w1 / w0, bb = w2 / w0, r2 = std::sqrt (2.0);
-            const double p3 = r2 * (a + bb), p2 = a * a + bb * bb + 2 * a * bb, p1 = r2 * (a * bb * bb + a * a * bb), p0 = a * a * bb * bb;
+            const double w0 = std::sqrt (w1 * w2), a2 = w1 / w2, b2 = w2 / w1;   // a^2 = w1^2 / w0^2, b^2 = w2^2 / w0^2 (reciproci)
             const double g = std::pow (10.0, -grDb / 20.0);
-            const double c3 = 2 * p2 - p3 * p3, c2 = p2 * p2 + 2 * p0 - 2 * p1 * p3 + (g - 1.0) * std::pow (bb, 4.0), c1 = 2 * p0 * p2 - p1 * p1, c0 = p0 * p0;
-            auto f = [&] (C u) { return (((u + c3) * u + c2) * u + c1) * u + c0; };
-            for (int it = 0; it < 200; ++it)   // Durand-Kerner partendo dalle radici precedenti
-            {
-                double change = 0.0;
-                for (int k = 0; k < 4; ++k)
-                {
-                    C den (1.0, 0.0);
-                    for (int j = 0; j < 4; ++j) if (j != k) den *= roots[k] - roots[j];
-                    if (std::abs (den) < 1.0e-300) den = C (1.0e-12, 1.0e-12);
-                    const C d = f (roots[k]) / den;
-                    roots[k] -= d;
-                    // criterio relativo: con bande larghe le radici arrivano a ~1000 e un errore assoluto di 1e-14
-                    // e' sotto la precisione del double (non convergeva mai: sempre 200 iterazioni); per radici
-                    // di modulo <= 1 resta identico a prima
-                    change = jmax (change, std::abs (d) / jmax (1.0, std::abs (roots[k])));
-                }
-                if (change < 1.0e-14) break;   // relativo al modulo della radice (vedi sopra)
-            }
-            // s = -sqrt(u): radici nel semipiano sinistro; coppie (0,1) col passa-alto, (2,3) col passa-basso
-            C s[4];
-            for (int k = 0; k < 4; ++k) s[k] = -std::sqrt (roots[k]);
-            auto quad = [&] (C x, C y, double& q1, double& q0) { q1 = -(x + y).real() * w0; q0 = (x * y).real() * w0 * w0; };
+            const double m = (b2 - a2) * (b2 - a2) + (g - 1.0) * b2 * b2;        // c - 2, senza perdere cifre
             double qa1, qa0, qb1, qb0;
-            quad (s[0], s[1], qa1, qa0);
-            quad (s[2], s[3], qb1, qb0);
+            if (m >= 0.0)
+            {
+                // u = +-j/v e +-j v: due sezioni Butterworth che si avvicinano man mano che la riduzione cresce
+                const double v = std::sqrt (0.5 * (m + 2.0 + std::sqrt (m * (m + 4.0))));
+                qa0 = w0 * w0 / v; qb0 = w0 * w0 * v;
+                qa1 = r2 * std::sqrt (qa0); qb1 = r2 * std::sqrt (qb0);
+            }
+            else
+            {
+                // u = +-x +-j y di modulo 1: stessa frequenza, smorzamenti che si allontanano
+                const double x = 0.5 * std::sqrt (-m);
+                qa0 = qb0 = w0 * w0;
+                qa1 = w0 * std::sqrt (2.0 * (1.0 - x)); qb1 = w0 * std::sqrt (2.0 * (1.0 + x));
+            }
             auto bil = [K] (double n1, double n0, double d1, double d0)
             {
                 return Biquad::norm (K * K + n1 * K + n0, 2 * n0 - 2 * K * K, K * K - n1 * K + n0,
@@ -255,21 +300,18 @@ namespace AuditionFx
             outB = bil (qb1, qb0, r2 * w2, w2 * w2);
         }
 
-        /** Radici di partenza (g = 0 dB): quelle dei due denominatori, in u = s^2 e normalizzate. */
-        static void startRoots (double sr, double fLo, double fHi, std::complex<double>* roots)
-        {
-            const double K = 2.0 * sr;
-            const double w1 = K * std::tan (MathConstants<double>::pi * jmin (fLo, 0.45 * sr) / sr);
-            const double w2 = K * std::tan (MathConstants<double>::pi * jmin (fHi, 0.45 * sr) / sr);
-            const double w0 = std::sqrt (w1 * w2), a = w1 / w0, bb = w2 / w0;
-            roots[0] = { 0.0, -a * a }; roots[1] = { 0.0, a * a };
-            roots[2] = { 0.0, -bb * bb }; roots[3] = { 0.0, bb * bb };
-        }
-
     private:
         double sampleRate = 48000.0;
         StereoBiquad sc[4], dyn[4];
         double scLo = -1.0, scHi = -1.0;
+        // controlli mossi: dissolvenze da 15 ms (campioni rimasti, 0 = nessuna) tra filtri, ritardi e curve vecchi e nuovi
+        StereoBiquad scOld[4], dynOld[4];
+        int fadeLen = 720, scFade = 0, dynFade = 0, laFade = 0, curveFade = 0, laOld = 0, oldUpTo = 0;
+        double grHold = 0.0, grLast = 0.0, curveOldMax = 0.0;
+        float curve[DynBandCurves::numPoints] {}, curveOld[DynBandCurves::numPoints] {}, curveKey[3] { -1.0f, 0.0f, 0.0f };
+        GainRamp outRamp[2], thrRamp[2], rangeRamp[2];
+        /** Peso del nuovo (0..1, curva a S) quando mancano "left" campioni alla fine della dissolvenza. */
+        float fadeIn (int left) const { const float t = 1.0f - (float) left / (float) fadeLen; return t * t * (3.0f - 2.0f * t); }
         std::vector<float> delay[2];
         std::vector<float> maRing, maRing2;
         int dPos = 0, maPos = 0, maPos2 = 0, maLen = -1, maHalfA = 1, maHalfB = 1;
@@ -298,11 +340,8 @@ namespace AuditionFx
         std::vector<Entry> table;
         double builtLo = -1.0, builtHi = -1.0;
         int builtUpTo = -1;
-        int samplesSinceBuild = 0;   // campioni dall'ultima ricostruzione per cambio degli incroci
-        std::complex<double> contRoots[4];
         // tabella in costruzione (incroci cambiati): completata a pezzi, poi scambiata con quella in uso
         std::vector<Entry> tableNext;
-        std::complex<double> nextRoots[4];
         double nextLo = -1.0, nextHi = -1.0;
         int nextUpTo = -2;   // -2: nessuna costruzione in corso
 
@@ -360,60 +399,59 @@ namespace AuditionFx
         }
 
         /** Tabella dei coefficienti da 0 al range richiesto (passi di 0,05 dB), ricostruita se cambiano gli incroci.
-            Si estende solo quando serve: con 6 dB di range sono ~120 fattorizzazioni (qualche decina di microsecondi).
-            Quando gli incroci cambiano la nuova tabella si costruisce a pezzi (48 voci per blocco) mentre si usa la
-            vecchia, poi si scambiano: niente picchi di CPU in un solo blocco. A incroci fermi la tabella finale e'
-            identica (si riparte sempre dalle radici di partenza). */
+            Si estende solo quando serve: con 6 dB di range sono ~120 voci (qualche decina di microsecondi).
+            Quando gli incroci cambiano la nuova tabella si costruisce a pezzi (una voce ogni 2 campioni, qualunque sia il
+            buffer) mentre si usa la vecchia, poi si scambiano con una dissolvenza: niente picchi di CPU, niente click. A incroci fermi la tabella finale e'
+            identica (ogni voce dipende solo da incroci e riduzione). */
         void ensureTable (double fLo, double fHi, double maxGr, int numSamples)
         {
             if (table.empty()) return;
             const int need = jlimit (1, maxEntries, (int) std::ceil (maxGr / grStep) + 1);
-            samplesSinceBuild = jmin (samplesSinceBuild + numSamples, 1 << 30);
             if (builtUpTo < 0)
             {
                 // prima costruzione (dopo prepareToPlay): subito, serve almeno una voce
-                builtLo = fLo; builtHi = fHi; samplesSinceBuild = 0;
-                startRoots (sampleRate, fLo, fHi, contRoots);
+                builtLo = fLo; builtHi = fHi;
             }
-            else if ((fLo != builtLo || fHi != builtHi) && nextUpTo < -1 && samplesSinceBuild >= roundToInt (0.02 * sampleRate))
+            else if ((fLo != builtLo || fHi != builtHi) && nextUpTo < -1 && dynFade == 0)
             {
                 // incroci cambiati: la nuova tabella si costruisce a pezzi in secondo piano, quella attuale resta in uso
-                nextLo = fLo; nextHi = fHi; nextUpTo = -1; samplesSinceBuild = 0;
-                startRoots (sampleRate, fLo, fHi, nextRoots);
+                nextLo = fLo; nextHi = fHi; nextUpTo = -1;
             }
             if (nextUpTo >= -1)
             {
-                for (int budget = 48; nextUpTo < need && budget > 0; --budget)
+                for (int budget = jmax (1, numSamples / 2); nextUpTo < need && budget > 0; --budget)
                 {
                     ++nextUpTo;
-                    sectionsFor (sampleRate, nextLo, nextHi, nextUpTo * grStep, nextRoots, tableNext[(size_t) nextUpTo].a, tableNext[(size_t) nextUpTo].b);
+                    sectionsFor (sampleRate, nextLo, nextHi, nextUpTo * grStep, tableNext[(size_t) nextUpTo].a, tableNext[(size_t) nextUpTo].b);
                 }
                 if (nextUpTo >= need)
                 {
                     std::swap (table, tableNext);   // scambio dei puntatori: nessuna allocazione
+                    oldUpTo = builtUpTo;
                     builtLo = nextLo; builtHi = nextHi; builtUpTo = nextUpTo;
-                    std::copy (std::begin (nextRoots), std::end (nextRoots), std::begin (contRoots));
+                    for (int k = 0; k < 4; ++k) { dynOld[k] = dyn[k]; dyn[k].reset(); }
+                    dynFade = fadeLen;
                     nextUpTo = -2;
                 }
             }
             while (builtUpTo < need)
             {
                 ++builtUpTo;
-                sectionsFor (sampleRate, builtLo, builtHi, builtUpTo * grStep, contRoots, table[(size_t) builtUpTo].a, table[(size_t) builtUpTo].b);
+                sectionsFor (sampleRate, builtLo, builtHi, builtUpTo * grStep, table[(size_t) builtUpTo].a, table[(size_t) builtUpTo].b);
             }
         }
 
-        void coeffsAt (double g, Biquad& a, Biquad& b) const
+        static void coeffsAt (const std::vector<Entry>& t, int upTo, double g, Biquad& a, Biquad& b)
         {
-            const double x = jlimit (0.0, jmax (0.0, (double) builtUpTo - 1.0e-9), g / grStep);
+            const double x = jlimit (0.0, jmax (0.0, (double) upTo - 1.0e-9), g / grStep);
             const int i = (int) x;
             const double fr = x - i;
             auto mix = [fr] (const Biquad& p, const Biquad& q)
             {
                 return Biquad { p.b0 + fr * (q.b0 - p.b0), p.b1 + fr * (q.b1 - p.b1), p.b2 + fr * (q.b2 - p.b2), p.a1 + fr * (q.a1 - p.a1), p.a2 + fr * (q.a2 - p.a2) };
             };
-            const auto& e0 = table[(size_t) i];
-            const auto& e1 = table[(size_t) jmin (i + 1, builtUpTo)];
+            const auto& e0 = t[(size_t) i];
+            const auto& e1 = t[(size_t) jmin (i + 1, upTo)];
             a = mix (e0.a, e1.a); b = mix (e0.b, e1.b);
         }
     };
