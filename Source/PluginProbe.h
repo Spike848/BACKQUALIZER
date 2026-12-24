@@ -1546,9 +1546,7 @@ namespace PluginProbe
         out << "spettro degradata-pulita: " << md.bands << "\n" << "spettro restaurata-pulita: " << mo.bands << "\n";
         if (auto* vr = dynamic_cast<AuditionFx::VoiceRestore*> (&p))
         {
-            out << "stato: " << vr->statusText() << "\n" << "f0:";
-            for (int i = 0; i < 16; ++i) out << " " << i * 25 << ":" << vr->f0Hist[(size_t) i].load();
-            out << "\n";
+            out << "stato: " << vr->statusText() << "\n";
         }
         return out;
     }

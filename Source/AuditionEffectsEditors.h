@@ -215,6 +215,7 @@ namespace AuditionFx
         {
             std::vector<float> v;
             for (auto* q : fx.getParameters()) v.push_back (q->getValue());
+            extraValues (v, false);
             return v;
         }
         /** Porta i parametri ai valori dati, uno per uno e con inizio e fine del gesto: valgono le transizioni senza click di sempre. */
@@ -228,7 +229,11 @@ namespace AuditionFx
                 ps[i]->setValueNotifyingHost (v[(size_t) i]);
                 ps[i]->endChangeGesture();
             }
+            if (v.size() > (size_t) ps.size()) applyExtraValues (v, (size_t) ps.size());
         }
+        /** Dati che non sono parametri (le scene di "Voce a scatti"): seguono A/B e Reset, in coda ai parametri. */
+        virtual void extraValues (std::vector<float>&, bool /*defaults*/) const {}
+        virtual void applyExtraValues (const std::vector<float>&, size_t /*from*/) {}
         void selectCompare (bool b)
         {
             if (compare->onB == b) return;
@@ -247,6 +252,7 @@ namespace AuditionFx
             finishTyping (nullptr);
             std::vector<float> d;
             for (auto* q : fx.getParameters()) d.push_back (q->getDefaultValue());
+            extraValues (d, true);
             auto now = parameterValues();
             if (sameValues (now, d)) return;
             compare->beforeReset = std::move (now);
@@ -386,7 +392,7 @@ namespace AuditionFx
             float hzAt (float x) const { return 100.0f * std::pow (100.0f, (x - x100) / jmax (1.0f, x10k - x100)); }
             void paint (Graphics& g) const
             {
-                if (! on || ! g.clipRegionIntersects (area.getSmallestIntegerContainer())) return;
+                if (! on || ed.pointerHidden || ! g.clipRegionIntersects (area.getSmallestIntegerContainer())) return;
                 g.setColour (Colours::white.withAlpha (0.28f));
                 g.fillRect (pos.x - 0.5f, area.getY(), 1.0f, area.getHeight());
                 g.fillRect (area.getX(), pos.y - 0.5f, area.getWidth(), 1.0f);
@@ -416,6 +422,7 @@ namespace AuditionFx
         }
         /** Grafici con una scala propria in dB (equalizzatori): la targhetta legge quella e non i -90..0 dello spettro. */
         void setPointerScale (float topDb, float bottomDb) { hover.gain = true; hover.top = topDb; hover.bottom = bottomDb; }
+        bool pointerHidden = false;   // sopra una maniglia che mostra gia' i suoi valori la croce non serve
 
         // ------------------------------------------------------------ analizzatore di spettro
         struct Spectrum

@@ -102,7 +102,7 @@ namespace UiSelfTest
 
         // tutti gli effetti, quattro alla volta
         const std::initializer_list<K> groups[] = { { K::dynamics, K::apoEQ, K::wider, K::multiband }, { K::deesser, K::denoise, K::deepener, K::dynamicBand },
-                                                    { K::pitchCorrector, K::voiceRestore, K::autoVocoder, K::retroColor }, { K::lowControl, K::voiceClean, K::tonalBalance, K::compressor } };
+                                                    { K::pitchCorrector, K::voiceRestore, K::autoVocoder, K::retroColor }, { K::lowControl, K::voiceClean, K::tonalBalance, K::dereverb }, { K::glitch } };
         int n = 0;
         for (auto& gr : groups)
         {

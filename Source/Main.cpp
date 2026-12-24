@@ -840,6 +840,7 @@ public:
         shotPlugin = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[(size_t) k]));
         shotPlugin->setRateAndBufferSizeDetails (48000.0, 480);
         shotPlugin->prepareToPlay (48000.0, 480);
+        if (auto* g = dynamic_cast<AuditionFx::Glitch*> (shotPlugin.get())) *g->scene = juce::SystemStats::getEnvironmentVariable ("BQ_SCENE", "0").getIntValue();
         auto* ed = shotPlugin->createEditorAndMakeActive();
         shotWin = std::make_unique<juce::DocumentWindow> ("prova", juce::Colours::black, 0);
         shotWin->setUsingNativeTitleBar (true);

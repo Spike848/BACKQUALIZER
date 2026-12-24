@@ -80,11 +80,26 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - Il cavo virtuale VB-Audio compare tra le uscite anche quando la scheda principale usa ASIO: scegli "CABLE Input -> CABLE Output" e l'audio arriva su CABLE Output (da usare come microfono in Discord, OBS...).
 - Tutti i dispositivi di Windows sono disponibili come ingressi/uscite aggiuntivi; se un driver rifiuta il dispositivo viene provato il successivo (prima la modalita' a bassa latenza).
 
+## Novita' 1.3.0
+
+- Nuovo effetto integrato **Togli riverbero** (guid `bq-voice-dereverb`), 10 ms a 48 kHz: rete neurale addestrata per questo programma, toglie dalla voce rimbombo, stanza e scia degli alti (e il rumore di fondo). Le tre zone si trascinano sul grafico; "Ascolta cosa viene tolto" fa sentire solo la parte eliminata.
+- **Riduzione rumore**: quarto motore "Voce rapida", 10 ms invece di 40. DeepFilterNet 3 resta il motore predefinito e quello che pulisce meglio. Le nuove istanze partono con intensita' Forte (-18 dB) invece di Media: meno rumore residuo a pari qualita' della voce. Le sessioni salvate non cambiano.
+- **Restauro voce** rifatto: una rete neurale addestrata per questo programma toglie rumore, rimbombo ed eco e ricostruisce le frequenze mancanti. Latenza 31 ms invece di 63. I picchi in uscita non superano mai -0,3 dBFS (o quelli dell'ingresso, se piu' alti). Nelle 13 prove di voce rovinata l'errore medio passa da 4,5 a 3,9 dB; e' leggermente peggiore di prima (0,1-0,4 dB) con banda dei medi persa, solo rumore, solo eco e picchi tagliati. I comandi sono gli stessi, ma le sessioni salvate con questo effetto suoneranno diverse.
+- **Equilibrio tonale**: finestra e comandi rifatti; le sessioni salvate suonano come prima.
+- Nuovo effetto integrato **Voce a scatti (glitch)**, latenza zero (guid `bq-voice-glitch`):
+  - scegli uno schema pronto a sinistra e parla: i blocchi sulla linea del tempo colpiscono la voce a tempo. Trascina sul vuoto per aggiungere, il blocco per spostarlo, i bordi per allungarlo, Ctrl+trascina per copiarlo, doppio clic o Canc per toglierlo, rotella per la quantità, Ctrl+Z per annullare;
+  - quattro piste che possono sovrapporsi: la voce le attraversa dall'alto in basso;
+  - effetti: Ripeti, Nastro, Rovescio, Rimescola, Allunga, Tono, Robot, Metallo, Graffio, Taglia, Sgrana, Distorci, Filtro, Eco, Casuale. Ogni blocco ha i suoi comandi;
+  - tasti dal vivo: tieni premuto per far scattare un effetto, subito o a tempo. "Aspetta la voce": un blocco che cade nel silenzio parte con la prima parola;
+  - ritmo ai BPM scelti (anche con Tap), da capo a ogni frase, oppure un blocco a ogni sillaba;
+  - 8 scene cambiabili mentre suona, "Genera" e "Cambia un po'", Quanto (quanti blocchi suonano), Varia (cambi a ogni giro) e Seme (stesso numero = stesso risultato);
+  - prove: `--test-dsp` (solo questo effetto con `BQ_DSP_ONLY=glitch`), `--test-interaction "log.txt" fx19`.
+
 ## Novita' 1.2.0
 
 - Nuovo effetto integrato **Restauro voce**, per le voci registrate male (telefono, Zoom/Discord, audio a 8 kHz, microfono economico, eco, picchi distorti):
   - capisce da solo quali frequenze mancano e le ricrea dalla voce stessa: bassi attenuati riportati su (se la voce vera c'e' ancora sopra il rumore) e quelli spariti rigenerati dalle armoniche (solo sopra la nota fondamentale), bande dei medi sparite riempite, alti ricostruiti fino a 20 kHz;
-  - confrontato con dxRevive Pro sulle stesse voci: piu' vicino alla voce di studio originale in 11 casi su 13 (tabella nel README);
+  - confrontato con dxRevive Pro sulle stesse voci: piu' vicino alla voce di studio originale in 11 casi su 13 (tabella di allora nel README della 1.2.0);
   - toglie il rumore (DeepFilterNet 3) e ricostruisce i picchi tagliati; una voce gia' pulita esce invariata;
   - algoritmi Studio, Naturale, Delicata e Solo ricostruzione; Mix generale e per bassi, medi e alti; spettro prima/dopo nella finestra.
 - Prova a scatola chiusa del restauro: `--test-plugin "sessione" "interno:bq-voice-restore" "log.txt" restauro "voce.wav"` con `BQ_DEGRADE` (telefono, zoom, lp4k, mic, codec, buco, rumore, eco, clip, fondo). Al posto di `interno:...` si puo' dare `file:percorso\del\plugin.vst3` per provare nello stesso modo un plugin esterno.

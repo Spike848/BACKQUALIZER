@@ -139,7 +139,7 @@ namespace AuditionFx
         static void drawValue (Graphics& g, const String& txt, Rectangle<float> r, float h, Colour c, float)
         {
             int n = 0;
-            while (n < txt.length() && String ("0123456789.-+:").containsChar (txt[n])) ++n;
+            while (n < txt.length() && String ("0123456789.-+:/").containsChar (txt[n])) ++n;
             auto num = txt.substring (0, n).trimEnd();
             const auto unit = txt.substring (n).trim();
             if (num.startsWithChar ('-') && num.length() > 1 && ! num.containsAnyOf ("123456789")) num = num.substring (1);   // "-0.0" si legge 0.0
@@ -832,13 +832,23 @@ namespace AuditionFx
         static constexpr float fineRatio = 0.125f;
 
         /** Scrive il valore come farebbe un trascinamento (inizio e fine del gesto): fuori scala viene limitato. */
+        std::function<bool (const String&, double&)> parse;   // valori scelti da un elenco ("1/16", "Telefono")
         bool setTyped (const String& t)
         {
             double v = 0.0;
-            if (! parseTypedValue (t, unit, v)) return false;
+            if (! (parse != nullptr ? parse (t, v) : parseTypedValue (t, unit, v))) return false;
+            if (fromShown) v = fromShown (v);
             ScopedDragNotification gesture (*this);
             setValue (jlimit (getMinimum(), getMaximum(), v), sendNotificationSync);
             return true;
+        }
+        /** Mostra e accetta il valore in un'altra unita' (per esempio ms al posto di 0..10): il parametro resta quello. */
+        void showAs (const String& newUnit, std::function<String (double)> text, std::function<double (double)> back)
+        {
+            unit = newUnit; fromShown = std::move (back);
+            textFromValueFunction = std::move (text);
+            valueFromTextFunction = [this] (const String& t) { double v = 0.0; return parseTypedValue (t, unit, v) ? fromShown (v) : getValue(); };
+            updateText();
         }
         void resetToDefault()
         {
@@ -868,7 +878,7 @@ namespace AuditionFx
             const auto c = PluginLook::knobCircle (getBounds().toFloat(), *this).getCentre().toInt();
             field->setBounds (Rectangle<int> (76, 28).withCentre (c).constrainedWithin (parent->getLocalBounds().reduced (4)));
             const auto shown = getTextFromValue (getValue()).trim();
-            field->setText (shown.initialSectionContainingOnly ("+-0123456789.,"), false);
+            field->setText (parse != nullptr ? shown : shown.initialSectionContainingOnly ("+-0123456789.,"), false);
             field->setTitle (getTitle());
             editing = true;
             parent->addAndMakeVisible (*field);
@@ -945,6 +955,7 @@ namespace AuditionFx
         }
 
         String unit;
+        std::function<double (double)> fromShown;
         std::unique_ptr<TextEditor> field;
         Point<float> offset, last;
         double downValue = 0.0;

@@ -30,13 +30,13 @@ namespace AuditionFx
 {
     using namespace juce;
 
-    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener, dynamicBand, pitchCorrector, voiceRestore, autoVocoder, retroColor, lowControl, voiceClean, tonalBalance };
+    enum class Kind { dynamics, parametricEQ, compressor, hardLimiter, apoEQ, wider, multiband, deesser, denoise, deepener, dynamicBand, pitchCorrector, voiceRestore, autoVocoder, retroColor, lowControl, voiceClean, tonalBalance, dereverb, glitch };
     struct Info { Kind kind; const char* guid; const char* name; bool audition; };
 
-    inline const std::array<Info, 18>& infos()
+    inline const std::array<Info, 20>& infos()
     {
         // i primi 5 hanno indici fissi (usati altrove); i nuovi vanno sempre in fondo
-        static const std::array<Info, 18> list { {
+        static const std::array<Info, 20> list { {
             { Kind::dynamics,     "1eee85a7-3087-439e-906d-dc6204330e25", "Dinamiche", true },
             { Kind::parametricEQ, "8edcd326-33de-4a4d-985b-f1bf48ed1427", "Equalizzatore parametrico", true },
             { Kind::compressor,   "2da3e2bc-5005-481c-bbeb-7689d3169edf", "Compressore a banda singola", true },
@@ -54,7 +54,9 @@ namespace AuditionFx
             { Kind::retroColor,   "bq-retro-color", "Colore retro", false },
             { Kind::lowControl,   "bq-low-control", "Controllo bassi", false },
             { Kind::voiceClean,   "bq-voice-clean", "Pulisci voce", false },
-            { Kind::tonalBalance, "bq-tonal-balance", "Equilibrio tonale", false } } };
+            { Kind::tonalBalance, "bq-tonal-balance", "Equilibrio tonale", false },
+            { Kind::dereverb,     "bq-voice-dereverb", "Togli riverbero", false },
+            { Kind::glitch,       "bq-voice-glitch", "Voce a scatti (glitch)", false } } };
         return list;
     }
 
@@ -1525,6 +1527,7 @@ namespace AuditionFx
 #include "EqualizerAPO.h"
 }   // namespace AuditionFx (i file seguenti lo riaprono da soli)
 #include "BuiltinEffects.h"
+#include "VoiceDereverb.h"
 #include "NoiseReduction.h"
 #include "DynamicBand.h"
 #include "PitchCorrector.h"
@@ -1535,6 +1538,7 @@ namespace AuditionFx
 #include "LowControl.h"
 #include "VoiceClean.h"
 #include "TonalBalance.h"
+#include "Glitch.h"
 namespace AuditionFx
 {
 
@@ -1563,6 +1567,8 @@ namespace AuditionFx
             case Kind::lowControl:     return std::make_unique<LowControl> (*info);
             case Kind::voiceClean:     return std::make_unique<VoiceClean> (*info);
             case Kind::tonalBalance:   return std::make_unique<TonalBalance> (*info);
+            case Kind::dereverb:       return std::make_unique<VoiceDereverb> (*info);
+            case Kind::glitch:         return std::make_unique<Glitch> (*info);
         }
         return nullptr;
     }
@@ -1573,3 +1579,5 @@ namespace AuditionFx
 #include "BuiltinEffectsEditors.h"
 #include "VoiceCleanEditor.h"
 #include "TonalBalanceEditor.h"
+#include "VoiceDereverbEditor.h"
+#include "GlitchEditor.h"

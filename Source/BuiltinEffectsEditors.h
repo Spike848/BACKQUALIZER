@@ -781,11 +781,11 @@ namespace AuditionFx
             makeBig (*mix); makeBig (*gateKnob);
             postBtn = &toggle (*n.postFilter, "Pulizia extra (solo DeepFilterNet)");
             postBtn->setTooltip ("Toglie un altro po' del rumore rimasto. Spegnila se la voce suona meno naturale.");
-            modeBox->setTooltip (juce::String (u8"DeepFilterNet: qualit\u00e0 migliore, usa pi\u00f9 CPU (circa 15% di un core in stereo).\n"
-                                 u8"Con buffer audio molto piccoli (64-128 campioni) pu\u00f2 causare interruzioni: usa Mono o RNNoise.\n"
-                                 u8"RNNoise: leggerissimo, ottimo per voce e rumori costanti.\n"
+            modeBox->setTooltip (juce::String (u8"Voce rapida: la nostra rete, solo 10 ms di ritardo; va bene anche dal vivo e con buffer piccoli.\n"
+                                 u8"DeepFilterNet: molto accurata sulla voce, 40 ms di ritardo.\n"
+                                 u8"RNNoise: leggerissimo, per rumori costanti.\n"
                                  u8"Spettrale: non \u00e8 una rete neurale, non altera musica, canto e strumenti;\n"
-                                 u8"ideale per fruscio, ventole e rumori costanti (impara il rumore da solo in 1-2 secondi)."));
+                                 u8"ideale per fruscio e ventole (impara il rumore da solo in 1-2 secondi)."));
             levelBox->setTooltip (juce::String (u8"Quanto pu\u00f2 abbassare il rumore: pi\u00f9 forte = pi\u00f9 silenzio tra le parole,\nma la voce pu\u00f2 suonare meno naturale."));
             postBtn->getProperties().set ("bq.left", true);
             resized();
@@ -1357,7 +1357,7 @@ namespace AuditionFx
             const String rows4[][2] { { "Bassi", lo > 0.0f ? "ricostruiti sotto " + hz (lo) : String ("completi") },
                                       { "Medi", gaps > 0 ? String (gaps) + (gaps == 1 ? " buco riempito" : " buchi riempiti") : String ("completi") },
                                       { "Alti", hi > 0.0f ? "ricostruiti sopra " + hz (hi) : String ("completi") },
-                                      { "Eco", String (p.t60.load(), 2) + " s" },
+                                      { "Eco e rumore", p.removed.load() < -0.5f ? String (p.removed.load(), 1) + " dB" : String ("niente da togliere") },
                                       { "Picchi tagliati", clips > 0 ? String (clips) + (clips == 1 ? " riparato" : " riparati") : String ("nessuno") } };
             auto r = info;
             const int h = info.getHeight() / 5;
@@ -1380,7 +1380,7 @@ namespace AuditionFx
             const auto m = getMouseXYRelative();
             if (algoLab.contains (m)) return tipAlgo;
             if (graph.contains (m)) return "Spettro della voce: area piena = originale, linea = restaurata. Dove l'area manca (bassi o alti tagliati) la linea mostra le frequenze ricostruite.";
-            if (info.contains (m)) return "Cosa sta ricostruendo il restauro in questo momento: bande ricostruite, eco misurata e picchi riparati.";
+            if (info.contains (m)) return "Cosa sta ricostruendo il restauro in questo momento: bande ricostruite, quanto eco e rumore toglie, picchi riparati.";
             return {};
         }
         static constexpr const char8_t* tipAlgo = u8"Studio: toglie rumore ed eco, ricostruisce le frequenze mancanti e d\u00e0 il timbro di una voce registrata in studio. "

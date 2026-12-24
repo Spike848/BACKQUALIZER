@@ -52,6 +52,8 @@ static String shortFxNames (const PluginDescription& d)
             case K::lowControl:     return "Bassi";
             case K::voiceClean:     return "Pulisci";
             case K::tonalBalance:   return "Equil. tonale|Equilibrio";
+            case K::dereverb:       return "Riverbero";
+            case K::glitch:         return "Scatti|Glitch";
             default:                return {};
         }
     }
@@ -2391,10 +2393,10 @@ void MainComponent::showAddPluginMenu (Track& track, Component& target)
         using K = AuditionFx::Kind;
         struct Group { const char* title; std::vector<K> kinds; bool newColumn; };
         const Group groups[] = {
-            { "Voce",           { K::voiceClean, K::denoise, K::deesser, K::pitchCorrector, K::voiceRestore, K::deepener }, false },
+            { "Voce",           { K::voiceClean, K::denoise, K::dereverb, K::deesser, K::pitchCorrector, K::voiceRestore, K::deepener }, false },
             { "Tono",           { K::parametricEQ, K::tonalBalance, K::lowControl, K::apoEQ }, false },
             { "Dinamica",       { K::compressor, K::hardLimiter, K::multiband, K::dynamics, K::dynamicBand }, true },
-            { "Colore e spazio", { K::retroColor, K::wider, K::autoVocoder }, false } };
+            { "Colore e spazio", { K::glitch, K::retroColor, K::wider, K::autoVocoder }, false } };
         const auto& infos = AuditionFx::infos();
         std::array<bool, std::tuple_size_v<std::decay_t<decltype (infos)>>> listed {};
         for (auto& gr : groups)

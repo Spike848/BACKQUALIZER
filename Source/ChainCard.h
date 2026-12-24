@@ -43,8 +43,8 @@ public:
             switch (fxKind)
             {
                 case K::parametricEQ: case K::apoEQ:                                      view = View::curve; break;
-                case K::multiband: case K::dynamicBand: case K::voiceClean: case K::tonalBalance:
-                case K::voiceRestore: case K::autoVocoder:                                view = View::curve; live = true; break;
+                case K::multiband: case K::dynamicBand: case K::voiceClean: case K::tonalBalance: case K::dereverb:
+                case K::voiceRestore: case K::autoVocoder: case K::glitch:                view = View::curve; live = true; break;
                 case K::deesser:                                                          view = View::curveMeter; live = true; break;
                 case K::compressor: case K::hardLimiter: case K::dynamics: case K::lowControl: view = View::transfer; break;
                 case K::pitchCorrector:                                                   view = View::pitch; break;
@@ -357,7 +357,9 @@ private:
                 break;
             }
             case Kind::voiceClean:   footer = "Riduzione " + juce::String (juce::roundToInt (as<VoiceClean>().amount->get())) + "%"; break;
+            case Kind::dereverb:     footer = juce::String (u8"Quantit\u00e0 ") + juce::String (juce::roundToInt (as<VoiceDereverb>().amount->get())) + "%"; break;
             case Kind::tonalBalance: footer = juce::String (u8"Intensit\u00e0 ") + juce::String (as<TonalBalance>().amount->get(), 1); break;
+            case Kind::glitch:       footer = as<Glitch>().scene->getCurrentChoiceName() + ", quanto " + juce::String (juce::roundToInt (as<Glitch>().amount->get())) + "%"; break;
             case Kind::voiceRestore: footer = "Mix " + juce::String (juce::roundToInt (as<VoiceRestore>().mix->get())) + "%"; break;
             case Kind::autoVocoder:  footer = firstPart (as<AutoVocoder>().harmony->getCurrentChoiceName()) + ", mix " + juce::String (juce::roundToInt (as<AutoVocoder>().mix->get())) + "%"; break;
             case Kind::pitchCorrector:
@@ -487,6 +489,18 @@ private:
                 zero = cutPos (0.0f, 1.0f);
                 break;
             }
+            case Kind::dereverb:
+            {
+                auto& p = as<VoiceDereverb>(); const auto& f = VoiceDereverb::bandHz(); int k = 0;
+                for (int i = 0; i < N; ++i)
+                {
+                    const float hz = hzAt (i); while (k < VoiceNet::bands - 2 && f[(size_t) k + 1] < hz) ++k;
+                    float s = 0.0f; int m = 0; for (int j = juce::jmax (0, k - 4); j <= juce::jmin (VoiceNet::bands - 1, k + 4); ++j, ++m) s += p.shown[(size_t) j].load (std::memory_order_relaxed);
+                    next[(size_t) i] = cutPos (running ? 20.0f * std::log10 (juce::jlimit (0.001f, 1.0f, s / (float) m)) : 0.0f, 36.0f);
+                }
+                zero = cutPos (0.0f, 1.0f);
+                break;
+            }
             case Kind::tonalBalance:
             {
                 auto& eng = as<TonalBalance>().engine;
@@ -498,6 +512,25 @@ private:
                     next[(size_t) i] = juce::jlimit (0.0f, 1.0f, 0.5f + 0.5f * (running ? a + (b - a) * (pos - (float) k) : 0.0f) / 12.0f);
                 }
                 zero = 0.5f;
+                break;
+            }
+            case Kind::glitch:
+            {
+                // attenuato: i blocchi dello schema; in primo piano: la voce che esce, lungo il giro
+                auto& p = as<Glitch>();
+                nextBase.assign ((size_t) N, 0.0f);
+                const int sc = p.scene->getIndex();
+                const auto bank = p.copyBank();
+                const auto& s = bank.s[sc];
+                for (int i = 0; i < N; ++i)
+                {
+                    const float at = (float) i / (float) N, step = at * (float) s.steps();
+                    for (int b = 0; b < s.count; ++b)
+                        if (const auto& q = s.b[b]; step >= (float) q.start && step < (float) q.end())
+                            nextBase[(size_t) i] = juce::jmax (nextBase[(size_t) i], 0.9f * GlitchArt::shape (q, (step - (float) q.start) / (float) q.len, (float) q.len / (float) s.divs, p.tempo->get()));
+                    if (running) next[(size_t) i] = 0.95f * std::pow (juce::jlimit (0.0f, 1.0f, p.engine.waveOut[(size_t) (at * (float) GlitchDsp::Engine::columns)].load (std::memory_order_relaxed)), 0.55f);
+                }
+                std::swap (base, nextBase);
                 break;
             }
             case Kind::voiceRestore:

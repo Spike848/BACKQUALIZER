@@ -5684,6 +5684,9 @@ namespace AuditionFx
         // massimo della manopola Quantita': lo squash (quantita' > 7) del modello non e' affidabile (vedi PORT.md),
         // quindi la manopola si ferma a 7. Il codice dello squash resta: per riattivarlo portare questo valore a 10.
         constexpr double amountMax = 7.0;
+        constexpr double maxDbOff = 12.0;             // correzione massima: da qui in su nessun limite
+        // effetto misurato del livello di una banda (voce, quantita' 5): 10 = circa 5,5 dB al centro della zona
+        constexpr double levelDb = 0.55;
 
         // nodi della curva: f_i = 20 * (22000/20)^(i/127)
         inline double gridHz (int i) { return 20.0 * std::pow (22000.0 / 20.0, (double) i / (double) (numBands - 1)); }
@@ -6387,6 +6390,11 @@ namespace AuditionFx
             double link = 1.0;                                     // collegamento dell'analisi nei modi separati, 0..1
             double focusV = 0.5;                                   // fuoco tra i due canali nei modi separati, 0..1
             double mix = 1.0, trimDb = 0.0, outDb = 0.0, squashCalDb = 0.0;
+            // aggiunte della 1.3: con questi valori il suono e' identico, bit per bit, a quello della 1.2
+            double maxDb = maxDbOff;                               // correzione massima in dB (maxDbOff = nessun limite)
+            bool pause = false;                                    // nelle pause: analisi ferma e niente spinte
+            bool autoVolume = false;                               // volume uguale a quello in ingresso
+            bool delta = false;                                    // ascolto della sola differenza
         };
 
         /** Valore che segue il bersaglio con tre poli in serie (~9 ms in tutto): anche un salto di 48 dB parte e arriva senza
@@ -6416,6 +6424,8 @@ namespace AuditionFx
             std::array<std::atomic<float>, numBands> curve[2];
             std::atomic<int> curvePaths { 1 };
             std::atomic<float> maxBoost { 0.0f }, maxCut { 0.0f };
+            std::atomic<float> volumeDb { 0.0f };                  // compensazione del volume in uso (dB)
+            std::atomic<bool> inPause { false };                   // pausa riconosciuta (solo con Settings::pause)
 
             Engine()
             {
@@ -6540,7 +6550,7 @@ namespace AuditionFx
                 }
                 tmpA.assign ((size_t) nFft, 0.0); tmpB.assign ((size_t) nFft, 0.0);
                 specR.assign ((size_t) nBins + 3, 0.0); specI.assign ((size_t) nBins + 3, 0.0);   // +3: nuclei a gruppi di 4
-                for (auto* v : { &gainMix, &gainTrim, &gainOut }) v->assign ((size_t) blk, 0.0);
+                for (auto* v : { &gainMix, &gainTrim, &gainOut, &gainDry }) v->assign ((size_t) blk, 0.0);
                 // banco del rilevatore dello squash (gaussiane da 2 ottave sui bin della finestra da 2048): solo se raggiungibile
                 sqW.clear();
                 if constexpr (amountMax > amountTone)
@@ -6561,6 +6571,15 @@ namespace AuditionFx
                         for (int k = 0; k < nb; ++k) sqW[(size_t) (i * nb + k)] = (float) (row[(size_t) k] / sum);
                     }
                 }
+                // peso di ogni nodo nel volume percepito: curva K (BS.1770) x larghezza della zona (cresce con f)
+                for (int i = 0; i < numBands; ++i)
+                {
+                    const double f = grid[(size_t) i], r = f / 38.0, s = f / 1500.0;
+                    volW[(size_t) i] = f > 0.45 * sr ? 0.0 : f * (r * r * r * r) / ((1.0 + r * r) * (1.0 + r * r)) * (1.0 + 1.51 * s * s * s * s / (1.0 + s * s * s * s));
+                }
+                // zona in cui si riconosce una pausa: 120 Hz .. 12 kHz (il rimbombo non conta come voce)
+                lvLo = (int) std::ceil (120.0 * nFrame[0] / sr); lvHi = std::min (nFrame[0] / 2, (int) (12000.0 * nFrame[0] / sr));
+                blkSec = (double) blk / sr;
                 lastMaskKey[0] = -1.0;
                 applySettings (cur, true);
                 reset();
@@ -6590,6 +6609,10 @@ namespace AuditionFx
                 firValid[0] = firValid[1] = false;
                 equalBlocks = nFrame[2];                                  // storia a zero: i due canali sono uguali
                 for (auto& c : curve) for (auto& v : c) v.store (0.0f, std::memory_order_relaxed);
+                started = false; startRamp = 0.0; retract = 0.0; quietSec = 0.0; progDb = floorDb = -200.0; volCount = 0;
+                for (auto* v : { &volIn, &volOut }) for (auto& c : *v) c.fill (0.0);
+                for (auto& c : aimed) c.fill (0.0);
+                volumeDb.store (0.0f, std::memory_order_relaxed); inPause.store (false, std::memory_order_relaxed);
             }
 
             /** Nuove impostazioni (thread audio, una volta per blocco dell'host): ricalcola solo cio' che cambia. */
@@ -6673,6 +6696,10 @@ namespace AuditionFx
                 n.focusV = std::clamp (n.focusV, 0.0, 1.0);
                 n.mix = std::clamp (n.mix, 0.0, 1.0);
                 n.stereo = std::clamp (n.stereo, 0, 2);
+                n.maxDb = std::clamp (n.maxDb, 1.0, maxDbOff);
+                if (n.maxDb != cur.maxDb || n.pause != cur.pause) curveMoved = true;
+                if (n.pause && ! cur.pause && ! first) { started = true; startRamp = 1.0; retract = quietSec = 0.0; }   // acceso a meta' ascolto
+                if (! n.pause) inPause.store (false, std::memory_order_relaxed);
                 if (force || n.attack != cur.attack || n.release != cur.release || ! coefsReady)
                 {
                     const double tu = tauFromKnob (n.attack, TonalBalanceData::tauAttack) * tauScale;
@@ -6753,6 +6780,92 @@ namespace AuditionFx
                 }
                 g = VecMath<S>::sum (P + inLo[f], std::max (0, inHi[f] - inLo[f])) / (double) std::max (1, inHi[f] - inLo[f]) + 1.0e-20;
                 VecMath<S>::decibels (bp, D, numBands, 10.0 * std::log10 (g));
+            }
+
+            /** Pausa: livello (120 Hz .. 12 kHz) molto sotto quello del programma, oppure appoggiato al rumore di fondo.
+                Ferma da 0,25 s: le spinte rientrano piano (retract) e il fondo non viene alzato; i tagli restano e l'analisi
+                continua. Alla ripresa la curva torna in pochi ms. Restituisce true in pausa. */
+            bool followPause()
+            {
+                double e = 0.0;
+                for (int c = 0; c < 2; ++c)
+                {
+                    const double* P = powRaw[c][0].data();
+                    for (int k = lvLo; k < lvHi; ++k) e += P[k];
+                }
+                const double lv = 10.0 * std::log10 (e / (double) nFrame[0] + 1.0e-20);
+                if (! std::isfinite (lv)) return true;
+                const double thr = std::max (progDb - 30.0, std::min (floorDb + 6.0, progDb - 14.0));
+                const bool quiet = lv < -80.0 || lv < thr;
+                // programma: sale in ~20 ms, scende di 2 dB al secondo (0,3 nelle pause); fondo: scende subito, sale piano
+                if (lv > progDb) progDb += (std::max (lv, -120.0) - progDb) * (progDb < -150.0 ? 1.0 : 1.0 - std::exp (-blkSec / 0.02));
+                else progDb = std::max (lv, progDb - (quiet ? 0.3 : 2.0) * blkSec);
+                if (lv > -80.0) floorDb = floorDb < -150.0 ? lv : std::min (lv, floorDb + 1.5 * blkSec);
+                if (! quiet)
+                {
+                    resumed = retract > 0.0;
+                    started = true; quietSec = retract = 0.0;
+                    startRamp = std::min (1.0, startRamp + blkSec / 0.4);
+                }
+                else quietSec += blkSec;
+                const bool still = quietSec > 0.25;
+                if (still) retract = retract > 0.999 ? 1.0 : retract + (1.0 - retract) * (1.0 - std::exp (-blkSec / 0.4));
+                inPause.store (still, std::memory_order_relaxed);
+                return quiet;
+            }
+
+            /** Correzione massima: sotto il 60% del limite non cambia niente, poi si avvicina al limite senza spigoli. */
+            static double softLimit (double g, double top)
+            {
+                const double a = std::abs (g), knee = 0.6 * top;
+                if (a <= knee) return g;
+                const double y = knee + (top - knee) * (1.0 - std::exp ((knee - a) / (top - knee)));
+                return g < 0.0 ? -y : y;
+            }
+
+            /** Volume uguale: energia pesata K prima e dopo la curva, per nodo, media di 1,5 s sui soli momenti con segnale.
+                Un comando mosso corregge subito la media "dopo", cosi' il volume non sale o scende per un secondo e mezzo. */
+            void followVolume (int nPaths, const double (*G)[numBands], bool moved, bool hold)
+            {
+                constexpr int step = 2;
+                if (moved)
+                    for (int p = 0; p < nPaths; ++p)
+                        for (int i = 0; i < numBands; i += step) volOut[p][(size_t) i] *= std::exp (2.0 * ln10over20 * (G[p][i] - aimed[p][(size_t) i]));
+                for (int p = 0; p < nPaths; ++p) std::memcpy (aimed[p].data(), G[p], sizeof (double) * numBands);
+                if (! moved && (++volCount & 3) != 0) return;
+                double s[2][numBands], now = 0.0, sum = 0.0, in = 0.0, out = 0.0;
+                for (int p = 0; p < nPaths; ++p)
+                {
+                    const double* w = bandW[0].data();
+                    const double *a = powRaw[p][0].data(), *b = powRaw[1][0].data();
+                    for (int i = 0; i < numBands; ++i)
+                    {
+                        const int from = bandStart[0][(size_t) i], len = bandLen[0][(size_t) i];
+                        if (i % step == 0)
+                        {
+                            double e = 0.0;
+                            for (int k = 0; k < len; ++k) e += w[k] * (nPaths == 1 ? a[from + k] + b[from + k] : a[from + k]);
+                            s[p][i] = e * volW[(size_t) i]; now += s[p][i]; sum += volIn[p][(size_t) i];
+                        }
+                        w += len;
+                    }
+                }
+                const bool heard = ! hold && std::isfinite (now) && now > 1.0e-3 && now > 1.0e-3 * sum;
+                const double k = 1.0 - std::exp (-4.0 * blkSec / 1.5), mix = cur.mix;
+                for (int p = 0; p < nPaths; ++p)
+                    for (int i = 0; i < numBands; i += step)
+                    {
+                        double &x = volIn[p][(size_t) i], &y = volOut[p][(size_t) i];
+                        if (heard)
+                        {
+                            x += k * (s[p][i] - x);
+                            y += k * (s[p][i] * std::exp (2.0 * ln10over20 * G[p][i]) - y);
+                        }
+                        // mix: ampiezze sommate (la fase minima sposta poco le due parti)
+                        const double g = x > 0.0 ? (1.0 - mix) + mix * std::sqrt (y / x) : 1.0;
+                        in += x; out += x * g * g;
+                    }
+                if (in > 0.0 && out > 0.0) compDb = std::clamp (-10.0 * std::log10 (out / in), -12.0, 12.0);
             }
 
             /** Analisi di un percorso: aggiorna gli smussatori e riempie gli ingressi dinamici della rete.
@@ -6991,6 +7104,7 @@ namespace AuditionFx
                     for (auto& a : an) a.fresh = true;
                     if (lastStereo == 0) { hPrev[1].re = hFrozen[0].re; hPrev[1].im = hFrozen[0].im; }
                     netValid = firValid[0] = firValid[1] = false; offOn = curveMoved = false;
+                    for (auto* v : { &volIn, &volOut }) for (auto& c : *v) c.fill (0.0);
                     lastStereo = st;
                 }
                 // 1) finestra di analisi (ultimi nFrame[2] campioni)
@@ -7039,7 +7153,11 @@ namespace AuditionFx
                 float bMax = -1.0e9f, bMin = 1.0e9f;
                 bool still[2] = { false, false };                                 // curva identica a prima: il filtro non cambia
                 double offMax = 0.0;
-                if (curveMoved) offOn = true;
+                resumed = false;
+                const bool quiet = cur.pause && followPause();
+                const bool glideOn = curveMoved || resumed;                       // la curva salta: si riparte da dov'era
+                if (glideOn) offOn = true;
+                double shape[2][numBands];                                        // curva richiesta, senza lo scarto da smaltire
                 for (int p = 0; p < nPaths; ++p)
                 {
                     // collegato: P_L + P_R; separati: (1-k/2) P_proprio + (k/2) P_altro (k = collegamento)
@@ -7055,7 +7173,11 @@ namespace AuditionFx
                         for (int k = 0; k < nb; ++k) d[k] = wOwn * po[k] + wOth * pt[k] + 1.0e-14;
                     }
                     // con due percorsi netIn e' condiviso: la curva gia' calcolata vale solo con un percorso
-                    if (analyze<S> (p) || baseStale || ! netValid || nPaths == 2) { runCore<S> (coreOut.data()); netValid = nPaths == 1; }
+                    if (! cur.pause || started)
+                    {
+                        if (analyze<S> (p) || baseStale || ! netValid || nPaths == 2) { runCore<S> (coreOut.data()); netValid = nPaths == 1; }
+                    }
+                    else { coreOut.fill (0.0); netValid = false; }                // nessun segnale ancora: niente curva sul silenzio
                     double G[numBands];
                     for (int i = 0; i < numBands; ++i) G[i] = coreOut[(size_t) i] * tone;
                     if (cur.amount > amountTone && ! sqW.empty())
@@ -7071,12 +7193,15 @@ namespace AuditionFx
                     {
                         G[i] *= mask[(size_t) i];
                         if (nPaths == 2) G[i] *= foc[p];
+                        if (cur.maxDb < maxDbOff) G[i] = softLimit (G[i], cur.maxDb);
+                        if (cur.pause) G[i] *= startRamp * startRamp * (3.0 - 2.0 * startRamp) * (G[i] > 0.0 ? 1.0 - retract : 1.0);
                         if (! std::isfinite (G[i])) G[i] = 0.0;
+                        shape[p][i] = G[i];
                         if (offOn)
                         {
                             // controllo mosso: la curva riparte da dov'era e raggiunge la nuova in pochi ms
                             double& off = curveOff[p][(size_t) i];
-                            off = curveK * (curveMoved ? used[p][(size_t) i] - G[i] : off);
+                            off = curveK * (glideOn ? used[p][(size_t) i] - G[i] : off);
                             offMax = std::max (offMax, std::abs (off));
                             G[i] += off;
                         }
@@ -7090,6 +7215,7 @@ namespace AuditionFx
                         designFir<S> (G, hNew[p]);
                     }
                 }
+                if (cur.autoVolume) followVolume (nPaths, shape, curveMoved, quiet); else compDb = 0.0;
                 curveMoved = false;
                 if (offOn && offMax < 1.0e-4) offOn = false;
                 curvePaths.store (nPaths, std::memory_order_relaxed);
@@ -7130,12 +7256,23 @@ namespace AuditionFx
                 // 5) y = ((1-mix)*secco + mix*livello*effetto)*uscita -> taglio bassi -> taglio alti (3 poli ciascuno)
                 if (cur.trimDb != lastTrimDb) { lastTrimDb = cur.trimDb; trimGain = std::pow (10.0, cur.trimDb / 20.0); }
                 if (cur.outDb != lastOutDb) { lastOutDb = cur.outDb; outGain = std::pow (10.0, cur.outDb / 20.0); }
-                if (first) { softMix.jump (cur.mix); softTrim.jump (trimGain); softOut.jump (outGain); cuts.set (cur.cutLoHz, cur.cutHiHz, sr); }
+                if (first) { softMix.jump (cur.mix); softTrim.jump (trimGain); softOut.jump (outGain); softDelta.jump (cur.delta ? 1.0 : 0.0); softComp.jump (1.0); cuts.set (cur.cutLoHz, cur.cutHiHz, sr); }
                 softMix.aim (cur.mix); softTrim.aim (trimGain); softOut.aim (outGain);
                 for (int i = 0; i < blk; ++i)
                 {
                     gainMix[(size_t) i] = softMix.next (softK); gainTrim[(size_t) i] = softTrim.next (softK); gainOut[(size_t) i] = softOut.next (softK);
                 }
+                // volume uguale e ascolto della differenza (uscita meno ingresso, senza compensazione): spenti non toccano il suono
+                softComp.aim (compDb == 0.0 ? 1.0 : std::exp (compDb * ln10over20)); softDelta.aim (cur.delta ? 1.0 : 0.0);
+                volumeDb.store ((float) compDb, std::memory_order_relaxed);
+                const bool extra = softComp.moving || softDelta.moving || softComp.target != 1.0 || softDelta.target != 0.0;
+                if (extra)
+                    for (int i = 0; i < blk; ++i)
+                    {
+                        const double d = softDelta.next (softK), c = softComp.next (softK);
+                        gainDry[(size_t) i] = d * gainOut[(size_t) i];
+                        gainOut[(size_t) i] *= 1.0 + (c - 1.0) * (1.0 - d);
+                    }
                 // tagli mossi: filtro vecchio e nuovo insieme per 12 ms; se la manopola si muove ancora, il passo dopo parte alla fine
                 if (cutFade == 0 && ! cuts.is (cur.cutLoHz, cur.cutHiHz))
                 {
@@ -7160,6 +7297,7 @@ namespace AuditionFx
                             const double w = fadeIn (cutFade - 1 - i);
                             y = (1.0 - w) * cutsB.run (x, cutStateB[c]) + w * y;
                         }
+                        if (extra) y -= gainDry[(size_t) i] * (double) inBuf[c][(size_t) i];
                         ok = ok && std::isfinite (y);
                         outBuf[c][(size_t) i] = (float) y;
                     }
@@ -7195,9 +7333,17 @@ namespace AuditionFx
             std::array<float, 2 * netWork> work {};
             std::array<double, numBands> coreOut {}, used[2] {}, curveOff[2] {}; // curva della rete, curva in uso, scarto da smaltire
             const NetWeights* net = nullptr;
+            // pause: livello del programma e del fondo, rientro delle spinte; partenza graduale
+            double progDb = -200.0, floorDb = -200.0, quietSec = 0.0, retract = 0.0, startRamp = 0.0, blkSec = 1.0 / 750.0;
+            int lvLo = 0, lvHi = 0;
+            bool started = false, resumed = false;
+            // volume uguale
+            std::array<double, numBands> volW {}, volIn[2] {}, volOut[2] {}, aimed[2] {};
+            double compDb = 0.0;
+            int volCount = 0;
             std::vector<double> anaBuf[2], msA[2];
             std::vector<float> inBuf[2], outBuf[2];
-            std::vector<double> wet[2], yNew[2], yOld[2], gainMix, gainTrim, gainOut;
+            std::vector<double> wet[2], yNew[2], yOld[2], gainMix, gainTrim, gainOut, gainDry;
             std::vector<double> powRaw[2][3], powPath[2][3];
             std::vector<double> histR[4], histI[4];                              // spettri degli ultimi numPart blocchi: L, R, M, S
             PartFir hPrev[2], hNew[2], hFrozen[2];
@@ -7205,7 +7351,7 @@ namespace AuditionFx
             std::vector<float> sqW;
             std::array<std::array<double, 9>, 2> cutState {}, cutStateB {};
             Cuts cuts, cutsB;
-            SoftValue softMix, softTrim, softOut;
+            SoftValue softMix, softTrim, softOut, softComp, softDelta;
             double softK = 0.0, curveK = 0.0, trimGain = 1.0, outGain = 1.0, lastTrimDb = 0.0, lastOutDb = 0.0;
             int fadeLen = 576, modeFade = 0, cutFade = 0, frozenStereo = 0, head = 0, equalBlocks = 0;
             bool avx2 = false, first = true, netValid = false, firValid[2] { false, false }, baseStale = true, curveMoved = false, offOn = false;
@@ -7249,6 +7395,21 @@ namespace AuditionFx
             mix     = addFloat ("mix",     "Mix",                0.0f, 100.0f, 100.0f, "%", 0);
             trim    = addFloat ("trim",    "Livello effetto",  -24.0f, 24.0f, 0.0f, "dB", 1);
             outGain = addFloat ("gain",    "Guadagno di output", -24.0f, 24.0f, 0.0f, "dB", 1);
+            // dalla 1.3, in fondo: l'ordine dei parametri di prima non cambia. I valori di partenza valgono per un effetto
+            // appena inserito; un progetto salvato prima riceve in loadExtra() quelli che non cambiano il suono
+            maxDb   = addFloat ("maxDb",   "Correzione massima",  1.0f, (float) maxDbOff, (float) maxDbOff, "dB", 1);
+            autoVol = addBool  ("autoVol", "Volume uguale", true);
+            pause   = addBool  ("pause",   "Quiete nelle pause", true);
+            delta   = addBool  ("delta",   "Ascolta la differenza", false);
+        }
+
+        /** Stato senza i parametri nuovi (progetti e preset della 1.2): il suono deve restare identico. */
+        void loadExtra (const XmlElement& x) override
+        {
+            if (! x.hasAttribute ("maxDb"))   setReal (*maxDb, (float) TonalBalanceDsp::maxDbOff);
+            if (! x.hasAttribute ("autoVol")) setReal (*autoVol, 0.0f);
+            if (! x.hasAttribute ("pause"))   setReal (*pause, 0.0f);
+            setReal (*delta, 0.0f);   // e' un ascolto di prova: un progetto riaperto non deve mai partire muto o a meta'
         }
 
         void prepareToPlay (double sr, int) override
@@ -7290,6 +7451,7 @@ namespace AuditionFx
             s.link = link->get() * 0.01;
             s.focusV = (focus->get() + 100.0) / 200.0;
             s.mix = mix->get() * 0.01; s.trimDb = trim->get(); s.outDb = outGain->get();
+            s.maxDb = maxDb->get(); s.autoVolume = autoVol->get(); s.pause = pause->get(); s.delta = delta->get();
             return s;
         }
 
@@ -7297,10 +7459,11 @@ namespace AuditionFx
         void writeAudition (XmlElement&) override {}
         AudioProcessorEditor* createEditor() override;
 
-        AudioParameterFloat *amount, *attack, *release, *level[4], *freq[4], *limLo, *limHi, *cutLo, *cutHi, *link, *focus, *mix, *trim, *outGain;
-        AudioParameterBool *bandOn[4], *limFlip;
+        AudioParameterFloat *amount, *attack, *release, *level[4], *freq[4], *limLo, *limHi, *cutLo, *cutHi, *link, *focus, *mix, *trim, *outGain, *maxDb;
+        AudioParameterBool *bandOn[4], *limFlip, *autoVol, *pause, *delta;
         AudioParameterChoice* stereo;
         TonalBalanceDsp::Engine engine;
+        bool expertOpen = false;   // finestra: sezione dei comandi esperti aperta (non salvata, thread dei messaggi)
     };
 #endif
 }

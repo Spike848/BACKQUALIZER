@@ -29,6 +29,8 @@ namespace AuditionFx
         virtual void setPostFilter (bool) {}
         /** Svuota l'audio trattenuto dentro il motore (senza allocare). false = non possibile con questa libreria. */
         virtual bool reset() { return false; }
+        /** Un passo da 240 (solo i motori che lavorano a passi da 5 ms). */
+        virtual void processHop (const float* in, float* out) { std::copy (in, in + 240, out); }
     };
 
    #if BQ_HAVE_RNNOISE
@@ -120,7 +122,7 @@ namespace AuditionFx
                 step (in + part * hop, out + part * hop);
         }
         /** Un solo passo da 240 campioni: il canale lo chiama direttamente (attesa di 5 ms invece di 10). */
-        void processHop (const float* in, float* out) { step (in, out); }
+        void processHop (const float* in, float* out) override { step (in, out); }
         void setAttenuationLimit (float dB) override { gMin = dB >= 99.0f ? 0.01f : std::pow (10.0f, -dB / 20.0f); }
         int delay() const override { return frame - hop; }
         bool reset() override
@@ -225,68 +227,16 @@ namespace AuditionFx
         float gMin = 0.25f;
     };
 
-    //==============================================================================
-    /** Conversione di frequenza a seno cardinale finestrato (Kaiser, circa 80 dB). L'interpolazione di Lagrange a 5 punti
-        toglieva fino a 6 dB a 18 kHz e, senza passa-basso, ripiegava nell'udibile cio' che stava oltre 24 kHz.
-        L'uscita m vale l'ingresso all'istante m * ratio - half: ritardo esatto di "half" campioni d'ingresso. */
-    struct SincResampler
+    /** Rete Voce (VoiceNet.h): voce molto pulita con 10 ms di ritardo in tutto. Passi da 240, un canale. */
+    struct VoiceEngine : DenoiseEngine
     {
-        static constexpr int phases = 128;
-        static int halfFor (double inRate, double outRate) { return (int) std::ceil (32.0 * jmax (1.0, inRate / outRate)); }
-
-        void prepare (double inRate, double outRate)
-        {
-            half = halfFor (inRate, outRate);
-            const int len = 2 * half;
-            const double fc = 0.94 * jmin (1.0, outRate / inRate), beta = 8.0;
-            auto i0 = [] (double x) { double a = 1.0, y = 1.0; for (int k = 1; k < 40; ++k) { a *= (x * 0.5 / k) * (x * 0.5 / k); y += a; } return y; };
-            table.assign ((size_t) ((phases + 1) * len), 0.0f);
-            for (int p = 0; p <= phases; ++p)
-            {
-                double sum = 0.0;
-                std::vector<double> t ((size_t) len);
-                for (int k = 0; k < len; ++k)
-                {
-                    const double x = (double) (k - half + 1) - (double) p / phases, u = x / half;
-                    const double a = MathConstants<double>::pi * x * fc;
-                    t[(size_t) k] = std::abs (u) >= 1.0 ? 0.0 : (std::abs (a) < 1.0e-9 ? 1.0 : std::sin (a) / a) * i0 (beta * std::sqrt (1.0 - u * u));
-                    sum += t[(size_t) k];
-                }
-                for (int k = 0; k < len; ++k) table[(size_t) (p * len + k)] = (float) (t[(size_t) k] / sum);
-            }
-            hist.assign ((size_t) (2 * len), 0.0f);
-            reset();
-        }
-        void reset() { std::fill (hist.begin(), hist.end(), 0.0f); w = 0; pos = 1.0; }
-
-        /** Produce numOut campioni; restituisce quanti campioni d'ingresso ha usato. */
-        int process (double ratio, const float* in, float* out, int numOut)
-        {
-            const int len = 2 * half;
-            int used = 0;
-            for (int m = 0; m < numOut; ++m)
-            {
-                while (pos >= 1.0)
-                {
-                    hist[(size_t) w] = hist[(size_t) (w + len)] = in[used++];
-                    if (++w >= len) w = 0;
-                    pos -= 1.0;
-                }
-                const double ph = pos * phases;
-                const int p = jmin (phases - 1, (int) ph);
-                const float g = (float) (ph - p);
-                const float *x = hist.data() + w, *h0 = table.data() + p * len, *h1 = h0 + len;
-                float y = 0.0f;
-                for (int k = 0; k < len; ++k) y += x[k] * (h0[k] + g * (h1[k] - h0[k]));
-                out[m] = y;
-                pos += ratio;
-            }
-            return used;
-        }
-
-        int half = 32, w = 0;
-        double pos = 1.0;
-        std::vector<float> table, hist;
+        VoiceEngine() : core (voiceWeights()) { core.task[0] = 1.0f; core.task[1] = 0.0f; }
+        void process (const float* in, float* out) override { processHop (in, out); processHop (in + 240, out + 240); }
+        void processHop (const float* in, float* out) override { core.process (in, nullptr, out, nullptr, true); }
+        void setAttenuationLimit (float dB) override { core.floorGain = dB >= 99.0f ? 0.0f : std::pow (10.0f, -dB / 20.0f); }
+        int delay() const override { return VoiceNet::Cleaner::delay(); }
+        bool reset() override { core.reset(); return true; }
+        VoiceNet::Cleaner core;
     };
 
     //==============================================================================
@@ -294,30 +244,32 @@ namespace AuditionFx
         ritorno alla frequenza della scheda. Lo spettrale lavora a passi da 240: 5 ms di attesa in meno. */
     struct DenoiseChannel
     {
-        // 0 = DeepFilterNet, 1 = RNNoise, 2 = spettrale. Creati solo quando servono (thread dei messaggi);
+        // 0 = DeepFilterNet, 1 = RNNoise, 2 = spettrale, 3 = rete Voce. Creati solo quando servono (thread dei messaggi);
         // il thread audio li legge dal puntatore atomico, pubblicato dopo la creazione.
-        std::unique_ptr<DenoiseEngine> owned[3];
-        std::atomic<DenoiseEngine*> engines[3] {};
-        std::atomic<bool> failed[3] {};   // il modello non si e' caricato: non si riprova a ogni blocco
+        static constexpr int numEngines = 4;
+        std::unique_ptr<DenoiseEngine> owned[numEngines];
+        std::atomic<DenoiseEngine*> engines[numEngines] {};
+        std::atomic<bool> failed[numEngines] {};   // il modello non si e' caricato: non si riprova a ogni blocco
 
         /** Ritardo di ogni motore, noto anche prima di crearlo: la latenza non cambia quando un motore arriva. */
         static int delayOf (int e)
         {
             if (e == 0) return BQ_DEEPFILTER_DELAY;
             if (e == 1) return 960;
+            if (e == 3) return VoiceNet::Cleaner::delay();
             return SpectralEngine::frame - SpectralEngine::hop;
         }
         /** Motore presente in questa versione (lo spettrale c'e' sempre). */
         static constexpr int G = 240;   // passo del canale a 48 kHz
         /** Attesa in piu' dei motori neurali (blocchi da 480 = 2 passi): fa parte del loro ritardo. */
-        static int framingOf (int e) { return e == 2 ? 0 : G; }
+        static int framingOf (int e) { return e >= 2 ? 0 : G; }
         /** Ritardo totale di un percorso oltre al margine iniziale del canale. */
         static int pathDelayOf (int e) { return delayOf (e) + framingOf (e); }
-        static bool canCreate (int e) { return e == 2 || (e == 0 && BQ_HAVE_DEEPFILTER != 0) || (e == 1 && BQ_HAVE_RNNOISE != 0); }
+        static bool canCreate (int e) { return e == 2 || e == 3 || (e == 0 && BQ_HAVE_DEEPFILTER != 0) || (e == 1 && BQ_HAVE_RNNOISE != 0); }
         // ritardo aggiunto al motore piu' veloce: cambiando motore la latenza (e l'allineamento con le altre tracce) non cambia
-        std::vector<float> pad[3];
+        std::vector<float> pad[numEngines];
         // motori neurali: ingresso raccolto fino a 480 e uscita in coda, consumata a passi da 240
-        std::vector<float> acc[3], outQ[3];
+        std::vector<float> acc[numEngines], outQ[numEngines];
         int stagger = 0;   // 0 o 240: canali diversi calcolano il blocco neurale in passi diversi
         std::vector<float> hostIn, in48, out48, hostOut, tmp;
         SincResampler toModel, fromModel;
@@ -333,7 +285,7 @@ namespace AuditionFx
         void prepare (double sr, int primeSamples, int offset48 = 0, int neuralStagger = 0)
         {
             stagger = neuralStagger;
-            for (int e = 0; e < 3; ++e)
+            for (int e = 0; e < numEngines; ++e)
             {
                 pad[e].reserve (1440 + 960 + 480);   // niente allocazioni nel thread audio (anche col ritardo di riserva)
                 pad[e].clear();
@@ -361,7 +313,7 @@ namespace AuditionFx
             in48.assign (o.in48.begin(), o.in48.end());
             out48.assign (o.out48.begin(), o.out48.end());
             hostOut.assign (o.hostOut.begin(), o.hostOut.end());
-            for (int e = 0; e < 3; ++e)
+            for (int e = 0; e < numEngines; ++e)
             {
                 pad[e].assign (o.pad[e].begin(), o.pad[e].end());
                 acc[e].assign (o.acc[e].begin(), o.acc[e].end());
@@ -381,9 +333,9 @@ namespace AuditionFx
         /** Un passo da 240 attraverso un motore, ritardato col suo "pad" fino al ritardo obiettivo. */
         void runPath (int e, DenoiseEngine* eng, const float* in, float* out)
         {
-            if (e == 2)
+            if (e >= 2)
             {
-                if (eng != nullptr) static_cast<SpectralEngine*> (eng)->processHop (in, out);
+                if (eng != nullptr) eng->processHop (in, out);
                 else std::copy (in, in + G, out);
             }
             else
@@ -430,12 +382,12 @@ namespace AuditionFx
             }
 
             // stessa regola di updateLatency: la latenza dichiarata e' sempre quella vera
-            const int target = canCreate (jlimit (0, 2, mode)) ? jlimit (0, 2, mode) : 2;
+            const int target = canCreate (jlimit (0, 3, mode)) ? jlimit (0, 3, mode) : 2;
             int e = target;
             auto* eng = engines[e].load (std::memory_order_acquire);
-            for (int tries = 0; tries < 2 && eng == nullptr; ++tries)   // motore non ancora pronto: un altro gia' creato
+            for (int tries = 0; tries < 3 && eng == nullptr; ++tries)   // motore non ancora pronto: un altro gia' creato
             {
-                const int alt = (e + 1 + tries) % 3;
+                const int alt = (e + 1 + tries) % numEngines;
                 if (auto* a = engines[alt].load (std::memory_order_acquire)) { eng = a; e = alt; }
             }
             // il motore di riserva e' piu' veloce: si ritarda della differenza, cosi' la latenza resta quella dichiarata
@@ -518,11 +470,11 @@ namespace AuditionFx
         explicit NoiseReduction (const Info& i) : EffectBase (i)
         {
             mode      = addChoice ("engine", "Motore", { juce::String (u8"DeepFilterNet (voce, qualit\u00e0 migliore)"), "RNNoise (voce, leggero)",
-                                                       "Spettrale (musica, canto, fruscio costante)" }, 0);
+                                                       "Spettrale (musica, canto, fruscio costante)", "Voce rapida (rete nostra, 10 ms)" }, 0);
             postFilter = addBool ("postFilter", "Pulizia extra (DeepFilterNet)", false);
             gate      = addFloat ("gate", "Silenzio tra le parole", 0.0f, 100.0f, 0.0f, "%", 0);
             intensity = addChoice ("intensity", juce::String (u8"Intensit\u00e0"), { "Leggera (fino a -6 dB)", "Media (fino a -12 dB)", "Forte (fino a -18 dB)",
-                                                                "Molto forte (fino a -30 dB)", "Massima" }, 1);
+                                                                "Molto forte (fino a -30 dB)", "Massima" }, 2);   // Forte: meno residuo di Media a pari voce (misurato)
             channels  = addChoice ("channels", "Canali", { "Stereo", juce::String (u8"Mono (met\u00e0 CPU, per un microfono)") }, 0);
             outGain   = addFloat ("gain", "Guadagno di output", -12.0f, 12.0f, 0.0f, "dB", 1);
         }
@@ -746,7 +698,7 @@ namespace AuditionFx
     private:
         bool needsEngine (int m, bool stereo) const
         {
-            const int e = jlimit (0, 2, m);
+            const int e = jlimit (0, 3, m);
             if (! canCreate (e)) return false;
             auto missing = [e] (const DenoiseChannel& c) { return c.engines[e].load() == nullptr && ! c.failed[e].load(); };
             return missing (ch[0]) || (stereo && missing (ch[1]));
@@ -763,6 +715,7 @@ namespace AuditionFx
             if (e == 1) { auto x = std::make_unique<RNNoiseEngine>(); if (x->ok()) p = std::move (x); }
            #endif
             if (e == 2) p = std::make_unique<SpectralEngine>();
+            if (e == 3) p = std::make_unique<VoiceEngine>();
             if (p == nullptr) { c.failed[e] = true; return; }
             p->setAttenuationLimit (limitFor (intensity->getIndex()));
             p->setPostFilter (postFilter->get());
@@ -776,7 +729,7 @@ namespace AuditionFx
             // si crea (ritardato della differenza, cosi' la latenza resta quella dichiarata)
             createEngine (ch[0], 2);
             createEngine (ch[1], 2);
-            const int e = jlimit (0, 2, mode->getIndex());
+            const int e = jlimit (0, 3, mode->getIndex());
             createEngine (ch[0], e);
             if (wantStereo.load()) createEngine (ch[1], e);
         }
@@ -786,7 +739,7 @@ namespace AuditionFx
         /** Latenza del motore scelto (thread dei messaggi). */
         void updateLatency()
         {
-            const int m = jlimit (0, 2, mode->getIndex());
+            const int m = jlimit (0, 3, mode->getIndex());
             const int e = canCreate (m) ? m : 2;
             latencyMode = m;
             declaredLatency = primeSamples + (int) std::round (DenoiseChannel::pathDelayOf (e) * sampleRate / 48000.0 + DenoiseChannel::resampleDelay (sampleRate));

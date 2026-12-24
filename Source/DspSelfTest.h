@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioEngine.h"
+#include "GlitchSelfTest.h"
 
 /** Autotest DSP senza dispositivi reali: deriva del cavo virtuale, click dell'EQ, CPU.
     Uso: BACKQUALIZER.exe --test-dsp "log.txt" */
@@ -388,7 +389,7 @@ namespace DspSelfTest
         }
         {   // qualita' della riduzione rumore: musica (accordo tenuto) + fruscio. Quanto rumore se ne va e quanto
             // segnale resta (misurati separatamente processando lo stesso rumore e lo stesso segnale: il guadagno e' quasi lineare)
-            for (int mode = 0; mode < 3; ++mode)
+            for (int mode = 0; mode < 4; ++mode)
             {
                 auto run = [&] (bool withMusic, bool withNoise, float gatePct, bool post) -> double
                 {
@@ -418,7 +419,7 @@ namespace DspSelfTest
                 };
                 const double music = run (true, false, 0.0f, false), noise = run (false, true, 0.0f, false), both = run (true, true, 0.0f, false);
                 // riferimento: livelli senza elaborazione (stessa formula)
-                log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale")
+                log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : mode == 2 ? "Spettrale" : "Voce rapida")
                     << ", accordo tenuto + fruscio (intensita' molto forte): rumore da solo " << String (Decibels::gainToDecibels (noise / (0.02 / std::sqrt (12.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1)
                     << " dB, accordo da solo " << String (Decibels::gainToDecibels (music / (0.05 * std::sqrt (5.0 / 2.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1)
                     << " dB, accordo + fruscio " << String (Decibels::gainToDecibels (both / (std::sqrt (0.0025 * 2.5 + 0.0004 / 12.0) * (48000 * 6 / 256 - 48000 * 6 / 256 / 2 - 1))), 1) << " dB\n";
@@ -429,7 +430,7 @@ namespace DspSelfTest
             }
         }
         {   // riduzione rumore: voce finta (sinusoidi a impulsi) + rumore bianco
-            for (int mode = 0; mode < 3; ++mode)
+            for (int mode = 0; mode < 4; ++mode)
                 for (double sr : { 48000.0, 44100.0 })
                 {
                     auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
@@ -449,14 +450,14 @@ namespace DspSelfTest
                         secs += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0);
                         if (bl > blocks / 3) eOut += b.getRMSLevel (0, 0, 256);
                     }
-                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale") << " a " << String ((int) sr) << " Hz, solo rumore bianco: "
+                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : mode == 2 ? "Spettrale" : "Voce rapida") << " a " << String ((int) sr) << " Hz, solo rumore bianco: "
                         << String (Decibels::gainToDecibels (eOut / jmax (1.0e-12, eIn)), 1) << " dB, latenza "
                         << String (nr->getLatencySamples() * 1000.0 / sr, 1) << " ms, CPU stereo " << String (secs / 6.0 * 100.0, 2) << " %"
                         << (fx != nullptr && ! fx->isAvailable() ? "  (motori non inclusi)" : "") << "\n";
                 }
         }
         {   // intensita' "Media" (limite 12 dB) e verifica della latenza dichiarata con un segnale simile alla voce
-            for (int mode = 0; mode < 3; ++mode)
+            for (int mode = 0; mode < 4; ++mode)
                 for (double sr : { 48000.0, 44100.0 })
                 {
                     auto nr = AuditionFx::create (AuditionFx::describe (AuditionFx::infos()[8]));
@@ -505,7 +506,7 @@ namespace DspSelfTest
                         for (size_t i = (size_t) (sr * 0.5); i + (size_t) lag < outR.size() && i < (size_t) (sr * 2.0); ++i) s += in[i] * outR[i + (size_t) lag];
                         if (s > best) { best = s; bestLagR = lag; }
                     }
-                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale") << " a " << String ((int) sr) << " Hz, intensita' media: rumore "
+                    log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : mode == 2 ? "Spettrale" : "Voce rapida") << " a " << String ((int) sr) << " Hz, intensita' media: rumore "
                         << String (Decibels::gainToDecibels (eOut / jmax (1.0e-12, eIn)), 1) << " dB; ritardo misurato "
                         << bestLag << " (R " << bestLagR << ") campioni, dichiarato " << nr->getLatencySamples() << "\n";
                 }
@@ -1075,6 +1076,60 @@ namespace DspSelfTest
     }
 
     /** Restauro voce: bande ricostruite su una voce "al telefono", ritardo reale = dichiarato, valori validi, CPU. */
+    inline String voiceRestoreTest();
+    /** Togli riverbero: a Quantita' 0 esce l'ingresso ritardato della latenza dichiarata, blocchi diversi stesso suono,
+        canali separati, ascolto senza click, valori non validi, silenzio leggero. */
+    inline String dereverbTest()
+    {
+        String log; MidiBuffer mb;
+        auto fresh = [] (double sr, int bs, float amount)
+        {
+            std::unique_ptr<AudioPluginInstance> fx;
+            for (auto& i : AuditionFx::infos()) if (i.kind == AuditionFx::Kind::dereverb) fx = AuditionFx::create (AuditionFx::describe (i));
+            setParam (*fx, "amount", amount); fx->setRateAndBufferSizeDetails (sr, bs); fx->prepareToPlay (sr, bs); return fx;
+        };
+        const double tp = MathConstants<double>::twoPi;
+        auto voice = [tp] (double t, int c) { double s = 0; const double e = 0.5 - 0.5 * std::cos (tp * 3.0 * t); for (int k = 1; k < 20; ++k) s += std::sin (tp * (c == 0 ? 130.0 : 197.0) * k * t + k * k) / k; return (float) (0.08 * e * s); };
+        auto render = [&] (AudioPluginInstance& fx, double sr, int bs, double secs, std::vector<float> (&o)[2], const std::function<void (int)>& before = {})
+        {
+            AudioBuffer<float> b (2, bs);
+            for (int pos = 0; pos + bs <= (int) (secs * sr); pos += bs)
+            {
+                if (before) before (pos);
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < bs; ++i) b.setSample (c, i, voice ((pos + i) / sr, c));
+                fx.processBlock (b, mb);
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < bs; ++i) o[c].push_back (b.getSample (c, i));
+            }
+        };
+        for (double sr : { 48000.0, 44100.0, 96000.0 })
+        {
+            auto fx = fresh (sr, 256, 0.0f); std::vector<float> o[2]; render (*fx, sr, 256, 3.0, o);
+            const int L = fx->getLatencySamples(); double d = 0, s = 1e-12;
+            for (size_t i = (size_t) sr; i < o[0].size(); ++i) for (int c = 0; c < 2; ++c) { const double x = voice (((double) i - L) / sr, c); d += std::pow (o[c][i] - x, 2.0); s += x * x; }
+            const double e = 10.0 * std::log10 (d / s + 1e-15);
+            log << "Togli riverbero a " << String (sr, 0) << " Hz, Quantita' 0: ritardo dichiarato " << L << " (" << String (1000.0 * L / sr, 1) << " ms), differenza dall'ingresso " << String (e, 1) << " dB" << (e < -60.0 ? "" : "  <-- RITARDO DIVERSO") << "\n";
+        }
+        {
+            std::vector<float> a[2], z[2]; auto f1 = fresh (48000.0, 64, 85.0f), f2 = fresh (48000.0, 1000, 85.0f); render (*f1, 48000.0, 64, 3.0, a); render (*f2, 48000.0, 1000, 3.0, z);
+            double d = 0, s = 1e-12; for (size_t i = 0; i < jmin (a[0].size(), z[0].size()); ++i) for (int c = 0; c < 2; ++c) { d += std::pow ((double) a[c][i] - z[c][i], 2.0); s += (double) z[c][i] * z[c][i]; }
+            const double e = 10.0 * std::log10 (d / s + 1e-15); log << "Togli riverbero, blocchi da 64 e da 1000: differenza " << String (e, 1) << " dB" << (e < -60.0 ? "" : "  <-- DIVERSI") << "\n";
+        }
+        {
+            auto fx = fresh (48000.0, 480, 85.0f); AudioBuffer<float> b (2, 480); bool fin = true; double tail = 0.0;
+            for (int blk = 0; blk < 500; ++blk)
+            {
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < 480; ++i) b.setSample (c, i, blk == 50 && i == 100 ? std::numeric_limits<float>::quiet_NaN() : blk == 60 ? 1.0e20f : voice ((blk * 480 + i) / 48000.0, c));
+                fx->processBlock (b, mb);
+                if (blk > 70) for (int i = 0; i < 480; ++i) { fin = fin && std::isfinite (b.getSample (0, i)); tail = jmax (tail, (double) std::abs (b.getSample (0, i))); }
+            }
+            log << "Togli riverbero dopo valori non validi: " << (fin && tail > 0.01 && tail < 4.0 ? "si riprende" : "NON SI RIPRENDE  <-- ERRORE") << "\n";
+            auto cpu = [&] (bool sound) { double t = 0; for (int blk = 0; blk < 600; ++blk) { for (int c = 0; c < 2; ++c) for (int i = 0; i < 480; ++i) b.setSample (c, i, sound ? voice ((blk * 480 + i) / 48000.0, c) : 0.0f); const auto t0 = Time::getHighResolutionTicks(); fx->processBlock (b, mb); if (blk >= 300) t += Time::highResolutionTicksToSeconds (Time::getHighResolutionTicks() - t0); } return t / 3.0 * 100.0; };
+            const double on = cpu (true), off = cpu (false); log << "Togli riverbero, CPU stereo con voce " << String (on, 2) << " %, nel silenzio " << String (off, 2) << " %" << (off < 0.5 ? "" : "  <-- SVEGLIO NEL SILENZIO") << "\n";
+        }
+        return log;
+    }
+
+    /** Restauro voce: vedi sopra. */
     inline String voiceRestoreTest()
     {
         String log;
@@ -1241,7 +1296,7 @@ namespace DspSelfTest
     inline String nrCreationTest()
     {
         String log;
-        for (int mode = 0; mode < 3; ++mode)
+        for (int mode = 0; mode < 4; ++mode)
             for (int chans = 0; chans < 2; ++chans)
             {
                 std::vector<std::unique_ptr<AudioPluginInstance>> v;
@@ -1257,7 +1312,7 @@ namespace DspSelfTest
                     v.push_back (std::move (nr));
                 }
                 const double ms = (Time::getMillisecondCounterHiRes() - t0) / 4.0, mb = (bqProcessMemoryMB() - m0) / 4.0;
-                log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : "Spettrale") << (chans == 0 ? " stereo" : " mono")
+                log << "Riduzione rumore " << (mode == 0 ? "DeepFilterNet" : mode == 1 ? "RNNoise" : mode == 2 ? "Spettrale" : "Voce rapida") << (chans == 0 ? " stereo" : " mono")
                     << " (motori creati " << dynamic_cast<AuditionFx::NoiseReduction*> (v[0].get())->numEnginesCreated() << ")"
                     << ": creazione " << String (ms, 1) << " ms, memoria " << String (mb, 1) << " MB per istanza\n";
             }
@@ -1503,6 +1558,7 @@ namespace DspSelfTest
 
     inline String run()
     {
+        if (SystemStats::getEnvironmentVariable ("BQ_DSP_ONLY", {}) == "glitch") return "== Voce a scatti ==\n" + GlitchSelfTest::run();
         String log;
         // avanzamento scritto subito accanto all'exe: se un test fa chiudere il programma si vede dove
         const File progress = File::getSpecialLocation (File::currentExecutableFile).getSiblingFile ("dsp-avanzamento.txt");
@@ -1542,7 +1598,9 @@ namespace DspSelfTest
         mark ("Autotune");
         log << "\n== Autotune ==\n" << pitchCorrectorTest();
         mark ("Restauro voce");
-        log << "\n== Restauro voce ==\n" << voiceRestoreTest();
+        log << "\n== Restauro voce ==\n" << voiceRestoreTest() << "\n== Togli riverbero ==\n" << dereverbTest();
+        mark ("Voce a scatti");
+        log << "\n== Voce a scatti ==\n" << GlitchSelfTest::run();
         mark ("Creazione");
         log << "\n== Creazione ==\n" << nrCreationTest();
         mark ("CPU (percentuale di un core)");

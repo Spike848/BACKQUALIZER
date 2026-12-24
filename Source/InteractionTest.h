@@ -7,7 +7,7 @@
 
 /** Prova dell'interfaccia con mouse e tastiera sintetici, dentro il programma: nessun evento di Windows, il mouse vero non si muove.
     Uso: BACKQUALIZER.exe --test-interaction "risultato.txt" ["parti"]
-    parti (separate da virgola, di base tutte): editor, misure, apri, perdite, principale (con le finestre secondarie), oppure fx0..fx17 per un solo effetto (ed0..ed17: solo al 100%, mi0..mi17: solo le altre misure).
+    parti (separate da virgola, di base tutte): editor, misure, apri, perdite, principale (con le finestre secondarie), oppure fx0..fx19 per un solo effetto (ed0..ed19: solo al 100%, mi0..mi19: solo le altre misure).
 
     Il contenuto vive in un componente con una finestra finta (FakePeer): gli eventi passano dallo smistamento vero di JUCE
     (componente sotto il puntatore, trascinamento, doppio clic, rotella, fuoco), e le zone segnate con repaint() vengono
@@ -797,6 +797,90 @@ struct InteractionTest
         }
     }
 
+    /** Equilibrio tonale: zone, bordi della zona d'azione e limite della correzione si muovono sul grafico; obiettivi. */
+    void testTonal (Stage& s)
+    {
+        auto& t = dynamic_cast<AuditionFx::TonalBalance&> (*s.fx);
+        auto& ed = dynamic_cast<AuditionFx::TonalBalanceEditor&> (*s.ed);
+        for (auto* q : t.getParameters()) q->setValueNotifyingHost (q->getDefaultValue());
+        auto atDefault = [] (juce::AudioProcessorParameter& q) { return std::abs (q.getValue() - q.getDefaultValue()) < 1.0e-3f; };
+        for (bool open : { false, true })
+        {
+            if (t.expertOpen != open) { const auto p0 = values (t); click (centre (ed.expertButton())); frames (4); check (t.expertOpen == open && changed (p0, values (t)).empty(), "sezione esperta", "il pulsante non la apre o cambia un parametro"); }
+            checkPixels (open ? "sezione esperta aperta" : "sezione esperta chiusa");
+            Component* disp = nullptr;
+            for (auto* c : s.ed->getChildren()) if (c->isVisible() && String (typeid (*c).name()).contains ("Display")) disp = c;
+            if (! check (disp != nullptr, "equilibrio", "grafico non trovato")) return;
+            const auto r = AuditionFx::GraphFace::plotOf (disp->getLocalBounds()).toFloat();
+            auto P = [&] (Pt p) { return at (*disp, p); };
+            const String where = open ? " (esperti aperti)" : "";
+            const float dy = r.getHeight() * 0.12f;
+            for (int b = 0; b < 4; ++b)
+            {
+                const String who = "zona " + String (b + 1) + where;
+                setReal (*t.level[b], 0.0f); frames (2);
+                auto p0 = values (t);
+                const auto h = ed.handleAt (b, r);
+                const Pt to (h.x + 20.0f, h.y - dy);
+                drag (P (h), P (to), left(), [&] { frames (3); checkPixels ("trascinamento della " + who); });
+                const auto now = ed.handleAt (b, r);
+                auto ch = changed (p0, values (t));
+                check (now.getDistanceFrom (to) < 2.0f && ch.size() == 2, "equilibrio", who + ": trascinata a " + to.toString() + ", e' a " + now.toString() + "; cambiano " + names (t, ch));
+                p0 = values (t);
+                click (P (now + Pt (6.0f, 4.0f))); frames (2);
+                check (changed (p0, values (t)).empty(), "equilibrio", who + ": un clic fermo cambia " + names (t, changed (p0, values (t))));
+                drag (P (now + Pt (8.0f, 0.0f)), P (now + Pt (9.0f, 0.0f)), left());
+                check (std::abs (ed.handleAt (b, r).x - now.x - 1.0f) < 1.5f, "equilibrio", who + ": presa di lato salta di " + String (ed.handleAt (b, r).x - now.x, 1) + " px");
+                p0 = values (t);
+                const float l0 = t.level[b]->get();
+                wheel (P (ed.handleAt (b, r)), 0.3f);
+                ch = changed (p0, values (t));
+                check (ch.size() == 1 && t.level[b]->get() > l0, "rotella", who + ": cambiano " + names (t, ch));
+                doubleClick (P (ed.handleAt (b, r))); frames (3);
+                check (std::abs (t.level[b]->get()) < 0.01f && atDefault (*t.freq[b]), "doppio clic", who + ": non torna neutra");
+                *t.bandOn[b] = false; frames (3);
+                checkPixels (who + " spenta");
+                const auto off = ed.handleAt (b, r);
+                drag (P (off), P (off + Pt (0.0f, dy)), left()); frames (2);
+                check (t.bandOn[b]->get() && t.level[b]->get() < -0.5f, "equilibrio", who + ": trascinandola da spenta non si accende");
+                doubleClick (P (ed.handleAt (b, r))); frames (2);
+            }
+            for (int i : { 4, 5 })
+            {
+                auto* prm = i == 4 ? t.limLo : t.limHi;
+                const String who = String (i == 4 ? "bordo sinistro" : "bordo destro") + where;
+                auto p0 = values (t);
+                const auto h = ed.handleAt (i, r);
+                const float dx = i == 4 ? 90.0f : -90.0f;
+                drag (P (h), P (h + Pt (dx, 0.0f)), left(), [&] { frames (3); checkPixels ("trascinamento del " + who); });
+                auto ch = changed (p0, values (t));
+                check (ch.size() == 1 && std::abs (ed.handleAt (i, r).x - h.x - dx) < 6.0f, "equilibrio", who + ": spostato di " + String (ed.handleAt (i, r).x - h.x, 1) + " px invece di " + String (dx) + "; cambiano " + names (t, ch));
+                drag (P (ed.handleAt (i, r)), P ({ i == 4 ? r.getRight() - 8.0f : r.getX() + 8.0f, ed.handleAt (i, r).y }), left());
+                check (t.limLo->get() * 1.4f < t.limHi->get(), "equilibrio", who + ": i bordi si incrociano, " + String (t.limLo->get()) + " / " + String (t.limHi->get()));
+                doubleClick (P (ed.handleAt (i, r))); frames (3);
+                check (atDefault (*prm), "doppio clic", who + ": non si toglie");
+            }
+            setReal (*t.maxDb, 9.0f); frames (3);
+            auto p0 = values (t);
+            const auto h = ed.handleAt (6, r);
+            drag (P (h), P (h + Pt (0.0f, dy)), left(), [&] { frames (3); checkPixels ("trascinamento del limite"); });
+            check (changed (p0, values (t)).size() == 1 && std::abs (ed.handleAt (6, r).y - h.y - dy) < 2.0f, "equilibrio", "limite della correzione" + where + ": " + String (t.maxDb->get(), 1) + " dB; cambiano " + names (t, changed (p0, values (t))));
+            setReal (*t.maxDb, 12.0f); frames (2);
+        }
+        // obiettivi: ognuno viene riconosciuto; ritoccata una zona diventa "Personalizzato"
+        for (int i = 1; i <= ed.goalBox().getNumItems(); ++i)
+        {
+            ed.goalBox().setSelectedId (i, juce::sendNotificationSync); frames (4);
+            check (ed.goalBox().getSelectedId() == i, "obiettivi", "scelto il numero " + String (i) + ", mostra " + String (ed.goalBox().getSelectedId()));
+        }
+        checkPixels ("scelta degli obiettivi");
+        setReal (*t.level[1], 3.3f); frames (4);
+        check (ed.goalBox().getSelectedId() == 0, "obiettivi", "dopo un ritocco mostra ancora " + ed.goalBox().getText());
+        checkPixels ("obiettivo personalizzato");
+        *t.delta = true; frames (4); checkPixels ("ascolto della differenza");
+        *t.delta = false; frames (4);
+    }
+
     void testPitch (Stage& s)
     {
         auto& a = dynamic_cast<AuditionFx::PitchCorrector&> (*s.fx);
@@ -814,6 +898,110 @@ struct InteractionTest
             checkPixels ("clic sul tasto " + String (k));
         }
         move ({ 3.0f, 3.0f }); frames (3); checkPixels ("puntatore uscito dalla tastiera");
+    }
+
+    /** "Voce a scatti": gesti sulla linea del tempo, manopole del blocco, tasti, scene, A/B e Reset. */
+    void testGlitch (Stage& s)
+    {
+        namespace G = GlitchDsp;
+        auto& a = dynamic_cast<AuditionFx::Glitch&> (*s.fx);
+        auto& ed = dynamic_cast<AuditionFx::GlitchEditor&> (*s.ed);
+        auto& tl = ed.testLine();
+        auto scene = [&] { return a.copyBank().s[a.scene->getIndex()]; };
+        auto cell = [&] (float step, int lane) { const auto sc = scene(); const float w = (float) tl.getWidth() - 20.0f, h = ((float) tl.getHeight() - 32.0f) / 4.0f; return at (tl, { 10.0f + w * step / (float) sc.steps(), 24.0f + h * ((float) lane + 0.5f) }); };
+        auto text = [&] { String t; const auto sc = scene(); for (int i = 0; i < sc.count; ++i) t << AuditionFx::Glitch::write (sc.b[i], true) << "\n"; return t; };
+        auto settle = [&] (const String& what) { frames (4); checkPixels (what); };
+        a.changeBank ([] (G::Bank& b) { AuditionFx::Glitch::factoryBank (b); });
+        *a.scene = 0; *a.amount = 100.0f; settle ("scene di fabbrica");
+        const auto p0 = values (*s.fx);
+        const auto start = text(); const int n0 = scene().count;
+
+        click (cell (1.5f, 2)); settle ("blocco disegnato con un clic");
+        auto one = [&] { const auto sc = scene(); const auto* b = sc.find (ed.testSelected()); return b != nullptr ? *b : G::Block(); };
+        check (scene().count == n0 + 1 && one().start == 1 && one().len == 1 && one().lane == 2, "linea del tempo", "clic su vuoto: " + AuditionFx::Glitch::write (one(), true));
+        drag (cell (4.5f, 3), cell (8.5f, 3), left()); settle ("blocco disegnato trascinando");
+        check (one().start == 4 && one().len == 5 && one().lane == 3, "linea del tempo", "trascinare su vuoto: inizio " + String (one().start) + " durata " + String (one().len));
+        drag (cell (6.5f, 3), cell (9.5f, 1), left()); settle ("blocco spostato");
+        check (one().start == 7 && one().len == 5 && one().lane == 1, "linea del tempo", "spostare: inizio " + String (one().start) + " durata " + String (one().len) + " pista " + String (one().lane));
+        { const auto r = ed.testBlock (ed.testSelected()); drag (at (tl, { r.getRight() - 3.0f, r.getCentreY() }), at (tl, { r.getRight() + r.getWidth() * 0.4f, r.getCentreY() }), left()); settle ("bordo destro allungato"); }
+        check (one().start == 7 && one().len == 7, "linea del tempo", "allungare a destra: durata " + String (one().len));
+        { const auto r = ed.testBlock (ed.testSelected()); drag (at (tl, { r.getX() + 3.0f, r.getCentreY() }), at (tl, { r.getX() + r.getWidth() * 2.0f / 7.0f + 3.0f, r.getCentreY() }), left()); settle ("bordo sinistro accorciato"); }
+        check (one().start == 9 && one().len == 5, "linea del tempo", "accorciare da sinistra: inizio " + String (one().start) + " durata " + String (one().len));
+        {
+            // sopra a un altro blocco: quello sotto si accorcia, e se si torna indietro riappare intero
+            const auto before = text(); const int id = ed.testSelected();
+            clock += 1000; press (cell (11.5f, 1), left()); send (*host->peer, cell (14.5f, 0), left()); frames (2);
+            const auto over = text();
+            send (*host->peer, cell (11.5f, 1), left()); frames (2); release (cell (11.5f, 1)); settle ("andata e ritorno sopra un altro blocco");
+            check (over != before && text() == before && ed.testSelected() == id, "linea del tempo", "andata e ritorno: lo schema non e' tornato com'era");
+        }
+        { const int n = scene().count; drag (cell (11.5f, 1), cell (4.5f, 1), left().withFlags (juce::ModifierKeys::ctrlModifier)); settle ("copia con Ctrl"); check (scene().count == n + 1 && one().start == 2, "linea del tempo", "Ctrl+trascina: " + String (n) + " blocchi, poi " + String (scene().count)); }
+        { const float m = one().v[G::cMix]; wheel (cell (4.5f, 1), -1.0f); settle ("rotella sul blocco"); check (std::abs (one().v[G::cMix] - (m - 5.0f)) < 0.01f, "linea del tempo", "rotella: mix da " + String (m) + " a " + String (one().v[G::cMix])); }
+        { const int n = scene().count; doubleClick (cell (4.5f, 1)); settle ("doppio clic"); check (scene().count == n - 1, "linea del tempo", "doppio clic: blocchi " + String (n) + " -> " + String (scene().count)); }
+        { click (cell (11.5f, 1)); const int n = scene().count; tl.grabKeyboardFocus(); key (juce::KeyPress::rightKey); check (one().start == 10, "tastiera", "freccia destra: inizio " + String (one().start)); key (juce::KeyPress::rightKey, juce::ModifierKeys::shiftModifier); check (one().len == 6, "tastiera", "Maiusc+freccia: durata " + String (one().len)); key (juce::KeyPress::deleteKey); settle ("Canc"); check (scene().count == n - 1, "tastiera", "Canc: blocchi " + String (n) + " -> " + String (scene().count)); }
+        for (int i = 0; i < 40 && text() != start; ++i) { ctrl ('z'); }
+        settle ("annulla fino all'inizio"); check (text() == start, "annulla", "Ctrl+Z non torna allo schema di partenza");
+        ctrl ('y'); check (text() != start, "annulla", "Ctrl+Y non rifa'"); ctrl ('z');
+        check (changed (p0, values (*s.fx)).empty(), "un solo parametro", "i gesti sulla linea del tempo cambiano " + names (*s.fx, changed (p0, values (*s.fx))));
+
+        // manopole di ogni effetto: scrivono nel suono del tasto e in nessun parametro dell'host
+        for (int k = 1; k < G::numKinds; ++k)
+        {
+            auto& pad = ed.testPad (k);
+            clock += 1000; press (centre (pad), left()); frames (2);
+            check (a.pad->getIndex() == k, "tasti", "tasto " + String (k) + " premuto: parametro " + String (a.pad->getIndex()));
+            release (centre (pad)); frames (3);
+            check (a.pad->getIndex() == 0, "tasti", "tasto " + String (k) + " lasciato: parametro " + String (a.pad->getIndex()));
+            checkPixels ("tasto " + G::kinds()[(size_t) k].name);
+            int seen = 0;
+            for (auto* sl : all<juce::Slider> (ed))
+            {
+                if (! sl->getProperties().contains ("bq.block")) continue;
+                ++seen;
+                check (dynamic_cast<juce::SettableTooltipClient*> (sl)->getTooltip().isNotEmpty(), "suggerimenti", nameOf (sl) + " senza suggerimento");
+                check (tl.getBottom() < sl->getY() && ed.getLocalBounds().contains (sl->getBounds()), "dentro la finestra", nameOf (sl) + " fuori posto");
+                if (! sl->isEnabled()) continue;
+                const auto b0 = AuditionFx::Glitch::write (scene().brush[k], false); const auto h0 = values (*s.fx);
+                const auto c = centre (*sl);
+                const double q = sl->valueToProportionOfLength (sl->getValue());
+                drag (c, c.translated (0.0f, q > 0.5 ? 60.0f : -60.0f), left()); frames (1);
+                check (AuditionFx::Glitch::write (scene().brush[k], false) != b0, "manopole del blocco", G::kinds()[(size_t) k].name + ", " + nameOf (sl) + ": non cambia niente");
+                check (changed (h0, values (*s.fx)).empty(), "un solo parametro", nameOf (sl) + " cambia " + names (*s.fx, changed (h0, values (*s.fx))));
+            }
+            const int want = k == G::chance ? 0 : (int) G::kinds()[(size_t) k].own.size() + 6;
+            check (seen == want, "manopole del blocco", G::kinds()[(size_t) k].name + ": " + String (seen) + " manopole visibili su " + String (want));
+            settle ("manopole di " + G::kinds()[(size_t) k].name);
+        }
+        // schemi pronti, scene, menu
+        auto& li = ed.testList();
+        for (int i = 0; i < (int) G::factories().size(); ++i) { click (at (li, { 60.0f, (float) li.getHeight() * ((float) i + 0.5f) / (float) G::factories().size() })); frames (2); check (scene().origin == i, "schemi pronti", "riga " + String (i) + ": caricato " + String (scene().origin)); }
+        settle ("schemi pronti");
+        for (auto* b : all<juce::TextButton> (ed))
+        {
+            if (! b->isEnabled() || b->getTooltip().isEmpty()) { check (! b->getTooltip().isEmpty(), "suggerimenti", nameOf (b) + " senza suggerimento"); continue; }
+            click (centre (*b)); frames (2); closeMenus(); frames (2);
+            checkPixels ("pulsante " + b->getButtonText());
+        }
+        for (auto* c : { &ed.testPad (3), &tl }) { click (c == &tl ? cell (0.5f, 0) : centre (*c), right()); frames (3); closeMenus(); frames (2); }
+        // A/B e Reset portano con se' anche gli schemi
+        a.changeBank ([] (G::Bank& b) { G::loadFactory (b, 0, 3); b.solo = 0; }); *a.scene = 0; frames (4);
+        const auto was = text();
+        ed.selectCompare (true); a.changeBank ([] (G::Bank& b) { b.s[0].count = 1; }); frames (3); ed.selectCompare (false); frames (3);
+        check (text() == was, "A/B", "tornando ad A lo schema non e' quello di prima"); ed.selectCompare (true); frames (3); check (scene().count == 1, "A/B", "B non ha tenuto il suo schema"); ed.selectCompare (false);
+        ed.resetParameters(); frames (4); check (scene().origin == 0, "Reset", "gli schemi non tornano quelli di fabbrica"); check (ed.canUndoReset(), "Reset", "non si puo' annullare"); ed.undoReset(); frames (4); check (text() == was, "Reset", "Annulla non rimette lo schema");
+        settle ("A/B e Reset");
+    }
+    template <typename Shot> void glitchPhotos (Stage& s, AuditionFx::GlitchEditor& ed, const String& pc, Shot shot)
+    {
+        namespace G = GlitchDsp;
+        auto& a = dynamic_cast<AuditionFx::Glitch&> (*s.fx);
+        auto load = [&] (int f) { a.changeBank ([f] (G::Bank& b) { G::loadFactory (b, 0, f); b.solo = 0; }); frames (4); };
+        *a.scene = 0; load (13); ed.testSelect (a.copyBank().s[0].b[6].id); framesMs (500); shot (pc + "_denso");
+        load (11); ed.testSelect (a.copyBank().s[0].b[0].id); framesMs (500); shot (pc + "_taglia");
+        load (7); a.amount->setValueNotifyingHost (0.5f); framesMs (500); shot (pc + "_quanto");
+        a.changeBank ([] (G::Bank& b) { b.s[0].count = 0; }); framesMs (300); shot (pc + "_vuoto");
+        a.changeBank ([] (G::Bank& b) { G::Random r (4); b.s[0].beats = 8; b.s[0].divs = 8; b.s[0].count = 0; for (int i = 0; i < 64; ++i) { G::Block n; n.kind = (G::uint8) (1 + i % 15); G::randomSound (n, r); n.start = (G::uint8) i; n.lane = (G::uint8) (i % 4); n.len = 1 + (i % 3); if (n.end() <= 64) b.add (0, n); } }); framesMs (300); shot (pc + "_pieno");
+        load (1); { auto& pad = ed.testPad (G::robot); clock += 1000; press (centre (pad), left()); framesMs (400); shot (pc + "_tasto"); release (centre (pad)); frames (3); }
     }
 
     void retroModule (Stage& s, int i)
@@ -967,7 +1155,7 @@ struct InteractionTest
             for (auto* c : v)
             {
                 if (! c->isVisible() || ! done.insert (c).second) continue;
-                if (auto* sl = dynamic_cast<juce::Slider*> (c)) testSlider (s, *sl, deep);
+                if (auto* sl = dynamic_cast<juce::Slider*> (c)) { if (! sl->getProperties().contains ("bq.block")) testSlider (s, *sl, deep); }   // manopole del blocco: vedi testGlitch
                 else if (auto* t = dynamic_cast<juce::ToggleButton*> (c)) testToggle (s, *t, deep);
                 else if (auto* cb = dynamic_cast<juce::ComboBox*> (c)) testCombo (s, *cb, deep);
             }
@@ -978,6 +1166,12 @@ struct InteractionTest
         if (auto* eq = dynamic_cast<AuditionFx::ParametricEQ*> (s.fx.get()))   // seconda faccia della tabella: larghezza al posto di Q
         {
             for (bool q : { false, true }) { *eq->constQ = q; frames (6); pass(); }
+        }
+        if (auto* tb = dynamic_cast<AuditionFx::TonalBalanceEditor*> (s.ed))   // sezione esperta
+        {
+            click (centre (tb->expertButton())); frames (6);
+            checkCoverage (*s.ed, "con i comandi esperti", false);
+            pass();
         }
     }
 
@@ -996,7 +1190,9 @@ struct InteractionTest
         if (k == 1)  testEq (s);
         if (k == 6)  testMultiband (s);
         if (k == 11) testPitch (s);
+        if (k == 17) testTonal (s);
         if (k == 4)  testApo (s);
+        if (dynamic_cast<AuditionFx::GlitchEditor*> (s.ed) != nullptr) testGlitch (s);
         testMeter (s);
         testPointer (s);
         testHeader (s);
@@ -1085,6 +1281,52 @@ struct InteractionTest
             }
             line ("tempo\t" + String (k) + "\t" + pc + "\t" + String (best * 1000.0, 3));
             if (scale == 1.0f && dynamic_cast<AuditionFx::EditorBase&> (*s.ed).testPointer (0.62f, 0.45f)) shot (pc + "_mirino");
+            if (auto* gl = dynamic_cast<AuditionFx::GlitchEditor*> (s.ed)) glitchPhotos (s, *gl, pc, shot);
+            closeEditor (s);
+        }
+        if (k != 17) return;
+        // equilibrio tonale: stati della finestra
+        for (const String name : { "esperti", "esperti_50", "esperti_300", "normale_50", "normale_300", "separati", "zonespente", "ritocco", "invertita" })
+        {
+            Stage s;
+            createFx (s, k);
+            auto& t = dynamic_cast<AuditionFx::TonalBalance&> (*s.fx);
+            t.expertOpen = ! name.startsWith ("normale") && name != "ritocco";
+            if (name == "separati") *t.stereo = 1;
+            if (name == "zonespente") for (auto* b : t.bandOn) *b = false;
+            if (name == "ritocco" || name == "invertita")
+            {
+                const float lv[4] = { 6.0f, -5.0f, 7.0f, -8.0f };
+                for (int b = 0; b < 4; ++b) setReal (*t.level[b], lv[b]);
+                setReal (*t.limLo, 60.0f); setReal (*t.limHi, 14000.0f); setReal (*t.maxDb, 5.0f); setReal (*t.cutLo, 45.0f);
+                if (name == "invertita") *t.limFlip = true; else *t.delta = true;
+            }
+            openEditor (s, name.endsWith ("_50") ? 0.5f : name.endsWith ("_300") ? 3.0f : 1.0f);
+            framesMs (1900);
+            juce::AudioBuffer<float> b (2, 480);
+            juce::MidiBuffer midi;
+            juce::Random rnd (5);
+            double t0 = 0.0;
+            for (int n = 0; n < 130; ++n)
+            {
+                for (int i = 0; i < 480; ++i, t0 += 1.0 / 48000.0)
+                {
+                    double v = 0.0;
+                    for (int h = 1; h <= 24; ++h) v += std::sin (juce::MathConstants<double>::twoPi * 180.0 * h * t0) / h;
+                    const float e = (float) (0.3 * std::pow (0.5 + 0.5 * std::sin (juce::MathConstants<double>::twoPi * 0.45 * t0), 2.0) * v), z = (rnd.nextFloat() - 0.5f) * 0.05f;
+                    b.setSample (0, i, e + z); b.setSample (1, i, e * 0.5f - z);
+                }
+                s.fx->processBlock (b, midi);
+                frames (1);
+            }
+            if (name == "ritocco")
+            {
+                auto& ed = dynamic_cast<AuditionFx::TonalBalanceEditor&> (*s.ed);
+                for (auto* c : s.ed->getChildren())
+                    if (c->isVisible() && String (typeid (*c).name()).contains ("Display"))
+                        { const auto r = AuditionFx::GraphFace::plotOf (c->getLocalBounds()).toFloat(); move (at (*c, ed.handleAt (2, r))); frames (2); }
+            }
+            shot (name);
             closeEditor (s);
         }
     }
@@ -1706,8 +1948,26 @@ struct InteractionTest
         t.out = f;
         static juce::File crashLog;
         crashLog = f;
-        juce::SystemStats::setApplicationCrashHandler ([] (void*)   // se il programma cade, nel resoconto resta dove
+        juce::SystemStats::setApplicationCrashHandler ([] (void* info)   // se il programma cade, nel resoconto resta dove
         {
+            // come EXCEPTION_RECORD di Windows (windows.h qui darebbe conflitti di nomi)
+            struct Record { unsigned long code, flags; void* next; void* address; unsigned long count; juce::pointer_sized_uint extra[15]; };
+            juce::DynamicLibrary k32 ("kernel32.dll");
+            using ModuleFn = void* (__stdcall*) (const wchar_t*);
+            using TraceFn = unsigned short (__stdcall*) (unsigned long, unsigned long, void**, unsigned long*);
+            const auto moduleOf = (ModuleFn) k32.getFunction ("GetModuleHandleW");
+            const auto trace = (TraceFn) k32.getFunction ("RtlCaptureStackBackTrace");
+            const auto* e = info != nullptr ? *static_cast<Record**> (info) : nullptr;
+            if (e != nullptr && moduleOf != nullptr && trace != nullptr)
+            {
+                // codice, indirizzo relativo al programma e indirizzi di ritorno: con il .pdb danno la riga esatta
+                const auto base = (juce::pointer_sized_uint) moduleOf (nullptr);
+                juce::String s ("codice " + juce::String::toHexString ((int) e->code) + ", punto +" + juce::String::toHexString ((juce::int64) ((juce::pointer_sized_uint) e->address - base)));
+                if (e->count > 1) s << ", memoria " << juce::String::toHexString ((juce::int64) e->extra[1]);
+                void* st[48]; const int n = trace (0, 48, st, nullptr);
+                for (int i = 0; i < n; ++i) s << "\n  +" << juce::String::toHexString ((juce::int64) ((juce::pointer_sized_uint) st[i] - base));
+                crashLog.appendText (s + "\n", false, false, "\n");
+            }
             crashLog.appendText ("CADUTA (thread " + juce::String (juce::MessageManager::existsAndIsCurrentThread() ? "dei messaggi" : "secondario") + ")\n" + juce::SystemStats::getStackBacktrace(), false, false, "\n");
         });
         f.deleteFile(); f.create();
