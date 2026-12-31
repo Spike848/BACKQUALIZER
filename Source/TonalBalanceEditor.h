@@ -314,7 +314,7 @@ namespace AuditionFx
             k.push_back ({ EditorArt::inputKey(), "Ingresso" }); k.push_back ({ Palette::measure, "Uscita" });
             return k;
         }
-        static constexpr uint32 secondCurve = 0xffffb8e6;
+        static constexpr uint32 secondCurve = 0xffebccd1;
         static constexpr float rangeDb = 12.0f;   // scala verticale: +-12 dB
         static float yOfDb (Rectangle<float> r, float db) { return r.getCentreY() - jlimit (-1.15f, 1.15f, db / rangeDb) * r.getHeight() * 0.42f; }
         static float dbOfY (Rectangle<float> r, float y) { return (r.getCentreY() - y) / (r.getHeight() * 0.42f) * rangeDb; }
@@ -386,7 +386,7 @@ namespace AuditionFx
             const float x0 = lo ? xOf (p.limLo->get()) : r.getX(), x1 = hi ? xOf (p.limHi->get()) : r.getRight();
             if (lo || hi)
             {
-                g.setColour (Colour (0x960b0912));
+                g.setColour (Colour (0x960d0c0c));
                 if (! p.limFlip->get())
                 {
                     if (lo) g.fillRect (r.withRight (x0));
@@ -463,7 +463,7 @@ namespace AuditionFx
             if (on || hot) { g.setColour ((hot ? Colours::white : Palette::accentLight).withAlpha (hot ? 0.9f : 0.75f)); g.fillRect (x - 0.75f, r.getY(), 1.5f, r.getHeight()); }
             const auto grip = Rectangle<float> (8.0f, 30.0f).withCentre ({ x, gripY (r) });
             g.setColour (hot ? Colours::white : on ? Palette::accent : Palette::accent.withAlpha (0.55f)); g.fillRoundedRectangle (grip, 4.0f);
-            g.setColour (Colour (0xaa1a0d04)); g.fillRoundedRectangle (grip.withSizeKeepingCentre (2.0f, 14.0f), 1.0f);
+            g.setColour (Colour (0xaa16080b)); g.fillRoundedRectangle (grip.withSizeKeepingCentre (2.0f, 14.0f), 1.0f);
             if (hot) tag (g, r, { x + (high ? -90.0f : 90.0f), grip.getCentreY() - 12.0f }, on ? (high ? "Agisce fino a" : "Agisce da") : "Agisce ovunque", on ? hzText (high ? p.limHi->get() : p.limLo->get()) : String());
         }
 
@@ -482,11 +482,11 @@ namespace AuditionFx
                         { g.setColour (Palette::accent.withAlpha (0.4f)); g.fillRect (Rectangle<float>::leftTopRightBottom (c.x - 0.6f, jmin (yl, c.y), c.x + 0.6f, jmax (yl, c.y))); }
                     g.setColour (Palette::accent.withAlpha (hot ? 0.45f : 0.16f + 0.2f * glow())); g.fillEllipse (ball (hot ? 34.0f : 26.0f));
                     g.setColour (Palette::accent); g.fillEllipse (ball (hot ? 18.0f : 16.0f));
-                    g.setColour (Colour (0xfffff3e6)); g.fillEllipse (ball (hot ? 10.0f : 8.0f));
+                    g.setColour (Colour (0xfffff3ec)); g.fillEllipse (ball (hot ? 10.0f : 8.0f));
                 }
                 else
                 {
-                    g.setColour (Colour (0xff17131f)); g.fillEllipse (ball (12.0f));
+                    g.setColour (Colour (0xff181616)); g.fillEllipse (ball (12.0f));
                     g.setColour ((hot ? Palette::text : Palette::textDim).withAlpha (0.85f)); g.drawEllipse (ball (12.0f), 1.4f);
                 }
                 if (hot) continue;
@@ -496,7 +496,7 @@ namespace AuditionFx
                 if (b > 0)
                     if (const auto q = nodeAt (b - 1, r, xOf); std::abs (q.x - c.x) < 74.0f && std::abs (q.y - c.y) < 30.0f) above = ! (q.y <= r.getCentreY() + 0.5f);
                 const auto box = Rectangle<float> (w, 17.0f).withCentre ({ jlimit (r.getX() + w * 0.5f + 14.0f, r.getRight() - w * 0.5f - 14.0f, c.x), c.y + (above ? -23.0f : 23.0f) });
-                g.setColour (Colour (0xb00f0c17)); g.fillRoundedRectangle (box, 5.0f);
+                g.setColour (Colour (0xb0110f0f)); g.fillRoundedRectangle (box, 5.0f);
                 g.setColour (on ? Palette::accentLight : Palette::textDim); g.setFont (f);
                 g.drawText (bandName (b), box, Justification::centred, false);
             }
@@ -515,7 +515,7 @@ namespace AuditionFx
             const Font a (uiFont (13.0f)), b (numberFont (13.5f, true));
             const float wa = GlyphArrangement::getStringWidth (a, name), wb = value.isEmpty() ? 0.0f : GlyphArrangement::getStringWidth (b, value) + 10.0f, w = wa + wb + 22.0f;
             const auto box = Rectangle<float> (jlimit (r.getX() + 4.0f, jmax (r.getX() + 4.0f, r.getRight() - 4.0f - w), topCentre.x - w * 0.5f), jmin (topCentre.y, r.getBottom() - 28.0f), w, 24.0f);
-            g.setColour (Colour (0xf0140f1c)); g.fillRoundedRectangle (box, 7.0f);
+            g.setColour (Colour (0xf0151213)); g.fillRoundedRectangle (box, 7.0f);
             g.setColour (Palette::accent.withAlpha (0.8f)); g.drawRoundedRectangle (box.reduced (0.5f), 7.0f, 1.0f);
             g.setColour (Palette::text); g.setFont (a);
             g.drawText (name, box.withTrimmedLeft (11.0f), Justification::centredLeft, false);

@@ -123,7 +123,7 @@ public:
         const float ly = (float) graphArea.getY() + 15.0f;
         for (int c = 0; c < 2; ++c, x += 64.0f)
         {
-            g.setColour (c == 0 ? Palette::fireOrange : juce::Colour (0xffffb8e6));
+            g.setColour (c == 0 ? Palette::fireOrange : juce::Colour (0xffebccd1));
             g.fillRoundedRectangle (Rectangle<float> (14.0f, 3.0f).withCentre ({ x + 7.0f, ly }), 1.5f);
             g.setColour (Dlg::dim);
             g.drawText (c == 0 ? "L" : "R", Rectangle<float> (x + 20.0f, ly - 8.0f, 20.0f, 16.0f), Justification::centredLeft);

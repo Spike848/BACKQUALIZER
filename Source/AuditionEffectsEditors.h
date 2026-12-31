@@ -161,7 +161,7 @@ namespace AuditionFx
                     {
                         const Rectangle<float> bar (x0, y + 6.0f * (float) c, w, 4.0f);
                         g.setColour (Colour (0xff060607)); g.fillRoundedRectangle (bar.expanded (1.0f), 2.0f);
-                        g.setColour (Colour (0xff2a2539)); g.fillRoundedRectangle (bar, 1.5f);
+                        g.setColour (Colour (0xff2d292a)); g.fillRoundedRectangle (bar, 1.5f);
                         const float p = pos (r.db[c]) * w, z = pos (0.0f) * w;
                         if (p > 0.5f)
                         {
@@ -169,16 +169,16 @@ namespace AuditionFx
                             grad.addColour (0.6, measure);
                             g.setGradientFill (grad);
                             g.fillRoundedRectangle (bar.withWidth (jmin (p, z)), 1.5f);
-                            if (p > z) { g.setColour (Colour (0xffff3b30)); g.fillRect (bar.withX (x0 + z).withWidth (p - z)); }
+                            if (p > z) { g.setColour (Colour (0xfff13e5c)); g.fillRect (bar.withX (x0 + z).withWidth (p - z)); }
                         }
                         if (r.hold[c] > -59.0f)
                         {
-                            g.setColour (r.hold[c] > 0.0f ? Colour (0xffff3b30) : Colours::white.withAlpha (0.9f));
+                            g.setColour (r.hold[c] > 0.0f ? Colour (0xfff13e5c) : Colours::white.withAlpha (0.9f));
                             g.fillRect (Rectangle<float> (x0 + jmin (w - 1.5f, pos (r.hold[c]) * w - 0.75f), bar.getY(), 1.5f, 4.0f));
                         }
                     }
                     const Rectangle<float> num (x0 + w + 6.0f, y - 2.5f, 44.0f, 15.0f);
-                    if (r.over) { g.setColour (Colour (0xffd92d20)); g.fillRoundedRectangle (num, 3.0f); }
+                    if (r.over) { g.setColour (Colour (0xffd9203f)); g.fillRoundedRectangle (num, 3.0f); }
                     g.setColour (r.over ? Colours::white : r.shown > -60.0f ? measureLight : textDim);
                     g.setFont (numberFont (14.0f, true));
                     g.drawText (r.shown <= -60.0f ? String ("-inf") : (r.shown > 0.04f ? "+" : "") + String (r.shown, 1), num, Justification::centred);
@@ -397,7 +397,7 @@ namespace AuditionFx
                 g.fillRect (pos.x - 0.5f, area.getY(), 1.0f, area.getHeight());
                 g.fillRect (area.getX(), pos.y - 0.5f, area.getWidth(), 1.0f);
                 const auto r = tag();
-                g.setColour (Colour (0xf0140f1c)); g.fillRoundedRectangle (r, 6.0f);
+                g.setColour (Colour (0xf0151213)); g.fillRoundedRectangle (r, 6.0f);
                 g.setColour (Palette::outline.brighter (0.25f)); g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f);
                 g.setFont (numberFont (14.0f, true));
                 g.setColour (Palette::text);        g.drawText (hzText (hzAt (pos.x)), r.withTrimmedLeft (8.0f), Justification::centredLeft, false);
@@ -539,7 +539,7 @@ namespace AuditionFx
         bool wantSpectrum = false;
 
         // riquadro del grafico: legenda, estremi dello spettro in dB e tacche della scala a destra
-        std::vector<GraphFace::Key> graphKeys { { Colour (0xffa29cae), "Ingresso" }, { Palette::measure, "Uscita" } };
+        std::vector<GraphFace::Key> graphKeys { { Colour (0xffa7a3a4), "Ingresso" }, { Palette::measure, "Uscita" } };
         std::vector<GraphFace::Tick> graphTicks;
         float specTop = 0.0f, specBottom = -90.0f;
         /** Estremi dello spettro. La zona sopra i -12 dB resta quasi sempre vuota: di solito si parte da li'. */
@@ -686,20 +686,20 @@ namespace AuditionFx
             {
                 const bool main = r == primary;
                 const float rad = main ? 16.0f : 9.0f;
-                g.setGradientFill (ColourGradient (Colour (0xb01f1a2b), 0, (float) r.getY(), Colour (0xb0120f1a), 0, (float) r.getBottom(), false));
+                g.setGradientFill (ColourGradient (Colour (0xb0211e1f), 0, (float) r.getY(), Colour (0xb0141212), 0, (float) r.getBottom(), false));
                 g.fillRoundedRectangle (r.toFloat(), rad);
                 if (main) PluginLook::primaryEdge (g, r.toFloat(), rad, 0.75f);
                 else PluginLook::edge (g, r.toFloat(), rad, 0.55f);
             }
             // testata
             const auto head = b.withHeight ((float) headerH);
-            g.setGradientFill (ColourGradient (Colour (0xd01c1728), 0, 0, Colour (0xd0110e19), 0, head.getBottom(), false));
+            g.setGradientFill (ColourGradient (Colour (0xd01f1b1c), 0, 0, Colour (0xd0131111), 0, head.getBottom(), false));
             g.fillRect (head);
             g.setColour (outline);
             g.fillRect (head.withTop (head.getBottom() - 1.0f));
             // barra in basso
             const auto foot = b.withTop (b.getBottom() - (float) footerH);
-            g.setColour (Colour (0xc0090710)); g.fillRect (foot);
+            g.setColour (Colour (0xc00b0a0a)); g.fillRect (foot);
             g.setColour (outline.withAlpha (0.6f)); g.fillRect (foot.withHeight (1.0f));
         }
         /** Barra in basso: la latenza (sempre qui, per tutti gli effetti) e i formati compatibili. */
@@ -867,7 +867,7 @@ namespace AuditionFx
                 g.setGradientFill (ColourGradient (Colour (0xffffffff), led.getCentreX(), led.getCentreY(), c, led.getRight(), led.getCentreY(), true));
                 g.fillEllipse (led);
             }
-            else { g.setColour (Colour (0xff181621)); g.fillEllipse (led); g.setColour (Colour (0xff3c3552)); g.drawEllipse (led, 1.0f); }
+            else { g.setColour (Colour (0xff1a1819)); g.fillEllipse (led); g.setColour (Colour (0xff413b3c)); g.drawEllipse (led, 1.0f); }
         }
 
         struct Glide { Rectangle<float> area; float target, v; };
@@ -1157,10 +1157,10 @@ namespace AuditionFx
                 const auto tail = s.p - s.v * 0.045f;
                 g.setGradientFill (ColourGradient (s.c.withAlpha (0.9f * a), s.p.x, s.p.y, accentDeep.withAlpha (0.0f), tail.x, tail.y, false));
                 g.drawLine ({ s.p, tail }, s.size * 0.8f);
-                ColourGradient glowG (Colour (0xffffe2a8).withAlpha (0.55f * a), s.p.x, s.p.y, accent.withAlpha (0.0f), s.p.x + s.size * 2.6f, s.p.y, true);
+                ColourGradient glowG (Colour (0xfff9aebb).withAlpha (0.55f * a), s.p.x, s.p.y, accent.withAlpha (0.0f), s.p.x + s.size * 2.6f, s.p.y, true);
                 g.setGradientFill (glowG);
                 g.fillEllipse (Rectangle<float> (s.size * 5.2f, s.size * 5.2f).withCentre (s.p));
-                g.setColour (Colour (0xfffff6dc).withAlpha (a));
+                g.setColour (Colour (0xfffff3ec).withAlpha (a));
                 g.fillEllipse (Rectangle<float> (s.size * 0.9f, s.size * 0.9f).withCentre (s.p));
             }
         }
@@ -1326,13 +1326,13 @@ namespace AuditionFx
         static Colour measure()      { return Palette::measure; }
         static Colour measureLight() { return Palette::measureLight; }
         /** Campione dello spettro d'ingresso nelle legende: deve restare uguale alla tinta usata da EditorBase::drawSpectrum. */
-        static Colour inputKey()     { return Colour (0xffa29cae); }
+        static Colour inputKey()     { return Colour (0xffa7a3a4); }
 
         /** Riquadro secondario: solo un fondo piano, senza bordo ne' ombra. Il bordo colorato resta alla lastra principale (slabArea). */
         static void quiet (Graphics& g, Rectangle<int> r, float rad = 8.0f)
         {
             if (! g.clipRegionIntersects (r)) return;
-            g.setColour (Colour (0xa81a1624)); g.fillRoundedRectangle (r.toFloat(), rad);
+            g.setColour (Colour (0xa81c191a)); g.fillRoundedRectangle (r.toFloat(), rad);
         }
 
         /** Barra di misura continua, viola: canale scuro, luce da lo a hi e punta chiara sull'estremo che si muove. Vuota non fa luce. */
@@ -1351,7 +1351,7 @@ namespace AuditionFx
             g.reduceClipRegion (clip);
             const float a = vertical ? (tipLow ? fill.getY() : fill.getBottom()) : (tipLow ? fill.getRight() : fill.getX());
             const float b = vertical ? (tipLow ? fill.getBottom() : fill.getY()) : (tipLow ? fill.getX() : fill.getRight());
-            ColourGradient grad (Colour (0xff5b35b4), vertical ? 0.0f : a, vertical ? a : 0.0f, measureLight(), vertical ? 0.0f : b, vertical ? b : 0.0f, false);
+            ColourGradient grad (Colour (0xff915861), vertical ? 0.0f : a, vertical ? a : 0.0f, measureLight(), vertical ? 0.0f : b, vertical ? b : 0.0f, false);
             grad.addColour (0.6, measure());
             g.setGradientFill (grad);
             g.fillRect (fill);
@@ -1756,7 +1756,7 @@ namespace AuditionFx
             if (! g.clipRegionIntersects (areaOf (r))) return;
             const auto dot = Rectangle<float> (8.0f, 8.0f).withCentre ({ r.getX() + 5.0f, r.getCentreY() });
             if (on) { g.setColour (EditorArt::measure().withAlpha (0.35f)); g.fillEllipse (dot.expanded (3.0f)); }
-            g.setColour (on ? EditorArt::measureLight() : Colour (0xff3c3552)); g.fillEllipse (dot);
+            g.setColour (on ? EditorArt::measureLight() : Colour (0xff413b3c)); g.fillEllipse (dot);
             g.setColour (on ? Palette::text : Palette::textDim); g.setFont (uiFont (13.0f));
             g.drawText (name, r.withTrimmedLeft (18.0f), Justification::centredLeft);
         }
@@ -2001,14 +2001,14 @@ namespace AuditionFx
                     if (on != (pass == 1)) continue;
                     if (! on)
                     {
-                        g.setColour (Colour (0xff17131f)); g.fillEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (pt));
+                        g.setColour (Colour (0xff181616)); g.fillEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (pt));
                         g.setColour (Palette::textDim.withAlpha (0.75f)); g.drawEllipse (Rectangle<float> (10.0f, 10.0f).withCentre (pt), 1.3f);
                         continue;
                     }
                     const float halo = i == dragging ? 30.0f : 22.0f;
                     g.setColour (Palette::accent.withAlpha (0.12f + 0.35f * glow() + (i == dragging ? 0.25f : 0.0f))); g.fillEllipse (Rectangle<float> (halo, halo).withCentre (pt));
                     g.setColour (Palette::accent); g.fillEllipse (Rectangle<float> (14.0f, 14.0f).withCentre (pt));
-                    g.setColour (Colour (0xfffff3e6)); g.fillEllipse (Rectangle<float> (8.0f, 8.0f).withCentre (pt));
+                    g.setColour (Colour (0xfffff3ec)); g.fillEllipse (Rectangle<float> (8.0f, 8.0f).withCentre (pt));
                 }
             usedLabels.clear();
             uint32 done = 0;
@@ -2048,7 +2048,7 @@ namespace AuditionFx
                 }
                 lr.setX (jlimit ((float) frame.getX() + 4.0f, (float) frame.getRight() - 4.0f - lr.getWidth(), lr.getX()));
                 usedLabels.push_back (lr);
-                g.setColour (Colour (0xd80d0a14)); g.fillRoundedRectangle (lr, 5.0f);
+                g.setColour (Colour (0xd80f0d0d)); g.fillRoundedRectangle (lr, 5.0f);
                 g.setColour (Palette::outline); g.drawRoundedRectangle (lr.reduced (0.5f), 5.0f, 1.0f);
                 g.setFont (f);
                 float x = lr.getCentreX() - (w - 10.0f) * 0.5f;
@@ -2249,7 +2249,7 @@ namespace AuditionFx
         /** Disegna le curve (prima R, poi L sopra), come sempre: L arancio 2 px, R giallo 1.2 px. */
         void strokeCurves (Graphics& g, float glow = 0.0f) const
         {
-            g.setColour (Colour (0xffffb8e6));
+            g.setColour (Colour (0xffebccd1));
             g.strokePath (paths[1], PathStrokeType (1.2f));
             PluginLook::glowCurve (g, paths[0], 2.0f, Palette::accent, glow);
         }
@@ -2293,7 +2293,7 @@ namespace AuditionFx
             text.setFont (FontOptions ("Consolas", 16.0f, Font::plain));
             for (auto id : { TextEditor::backgroundColourId, TextEditor::outlineColourId, TextEditor::focusedOutlineColourId })
                 text.setColour (id, Colours::transparentBlack);   // il campo incassato e' disegnato sotto, in paintExtra
-            text.setColour (TextEditor::textColourId, Colour (0xfff1e9e0));
+            text.setColour (TextEditor::textColourId, Colour (0xfffff3ec));
             text.setLineSpacing (1.2f);
             text.setTextToShowWhenEmpty ("Scrivi qui i filtri, oppure premi Importa per aprire un file di Equalizer APO.", Palette::textDim);
             shownConfig = p.getConfig();
@@ -2393,7 +2393,7 @@ namespace AuditionFx
             {
                 g.setColour (Palette::text); g.setFont (EditorArt::titleFont());
                 g.drawText ("Configurazione", title, Justification::centredLeft);
-                g.setColour (Colour (0xff0a0810)); g.fillRoundedRectangle (field.toFloat(), 6.0f);
+                g.setColour (Colour (0xff0c0a0b)); g.fillRoundedRectangle (field.toFloat(), 6.0f);
                 g.setColour (fieldLit ? Palette::accent.withAlpha (0.65f) : Palette::outline); g.drawRoundedRectangle (field.toFloat().reduced (0.6f), 6.0f, 1.0f);
             }
             if (! g.clipRegionIntersects (frame)) return;
@@ -2449,7 +2449,7 @@ namespace AuditionFx
     private:
         /** "Applica" si accende quando c'e' del testo non ancora applicato. */
         void showPending() { applyBtn.setToggleState (userEdited, dontSendNotification); }
-        static Colour rightCol() { return Colour (0xffffb8e6); }
+        static Colour rightCol() { return Colour (0xffebccd1); }
         void applyText()
         {
             shownConfig = text.getText();

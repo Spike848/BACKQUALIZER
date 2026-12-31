@@ -188,7 +188,7 @@ private:
             l = juce::String (ms, ms >= 99.95 || ms == 0.0 ? 0 : 1) + " ms";
             const float load = running ? s.cpuLoad.load() * 100.0f : 0.0f;
             c = "CPU " + juce::String (load, 1) + "%";
-            cc = load >= 50.0f ? juce::Colour (0xffff5a4d) : (load >= 25.0f ? Palette::fireYellow : Palette::textDim);
+            cc = load >= 50.0f ? Palette::mute : (load >= 25.0f ? Palette::warning : Palette::textDim);
         }
         if (fx == nullptr)
         {
@@ -748,7 +748,7 @@ private:
         g.addTransform (AffineTransform::scale (px));
         const auto r = getLocalBounds().toFloat();
         const float dim = off() ? 0.6f : 1.0f;
-        g.setGradientFill (ColourGradient (Colour (0xff221e2d).withMultipliedAlpha (dim), 0.0f, 0.0f, Colour (0xff16131e).withMultipliedAlpha (dim), 0.0f, r.getBottom(), false));
+        g.setGradientFill (ColourGradient (Colour (0xff242121).withMultipliedAlpha (dim), 0.0f, 0.0f, Colour (0xff181516).withMultipliedAlpha (dim), 0.0f, r.getBottom(), false));
         g.fillRoundedRectangle (r, corner);
 
         // nome: acceso o spento lo dice gia' il pulsante a destra, niente altre spie
@@ -779,7 +779,7 @@ private:
             g.setColour (Palette::textDim.withMultipliedAlpha (dim));
             g.setFont (FontOptions (12.0f));
             Ui::readout (&g, label, textArea, 12.0f);
-            g.setColour (Colour (0xff0b0911));
+            g.setColour (Colour (0xff0d0b0b));
             g.fillRoundedRectangle (barArea, barArea.getHeight() * 0.5f);
             g.setColour (Ui::hairline (0.08f));
             g.drawRoundedRectangle (barArea, barArea.getHeight() * 0.5f, 1.0f);
@@ -787,7 +787,7 @@ private:
         if (view == View::pitch || view == View::modules || view == View::meter) return;
 
         // fondo del grafico, con la griglia appena accennata
-        g.setColour (Colour (0xff0b0911).withAlpha (0.55f * dim));
+        g.setColour (Colour (0xff0d0b0b).withAlpha (0.55f * dim));
         g.fillRoundedRectangle (plot.expanded (4.0f, 3.0f), 5.0f);
         Graphics::ScopedSaveState ss (g);
         g.reduceClipRegion (plot.expanded (1.0f).getSmallestIntegerContainer());

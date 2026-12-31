@@ -332,7 +332,7 @@ void TrackRow::refreshRouting()
         if (shown.isEmpty()) shown = input ? "Ingresso" : "Uscita";
         box.addItem (shown + " assente", (int) opts.size());
         box.setSelectedId ((int) opts.size(), dontSendNotification);
-        box.setColour (ComboBox::textColourId, Colour (0xffffc27a));
+        box.setColour (ComboBox::textColourId, Colour (0xfff68396));
         return "(non disponibile) " + current.device + (current.channel >= 0 ? " " + String (current.channel + 1) : String())
              + "\nCollega il dispositivo oppure scegline un altro da questo menu";
     };
@@ -505,7 +505,7 @@ void TrackRow::paint (Graphics& g)
     const float selected = Ui::soft (*this, selId, owner.isSelected (&track));
     const auto accent = track.isMaster ? Palette::violet : Palette::fireOrange;
     const float rad = Ui::stripRadius;
-    g.setColour (Colour (track.isMaster ? 0xf41a1528 : 0xf4141120).interpolatedWith (Colour (0xf4221c30), 0.35f * hover));
+    g.setColour (Colour (track.isMaster ? 0xf41e1a1b : 0xf4181516).interpolatedWith (Colour (0xf4252122), 0.35f * hover));
     g.fillRoundedRectangle (r, rad);
     if (selected > 0.0f)
     {
@@ -533,12 +533,12 @@ void TrackRow::paint (Graphics& g)
     {
         const auto n = track.name.toLowerCase();
         const char* ic = track.isMaster ? "crown" : (n.contains ("mic") || n.contains ("voc") || n.contains ("vox") || n.contains ("canto") ? "mic" : "note");
-        Ui::drawIcon (g, ic, headIcon.toFloat(), track.isMaster ? Palette::violet.brighter (0.45f) : Colour (0xffb9b2c6).interpolatedWith (Palette::fireOrange, selected));
+        Ui::drawIcon (g, ic, headIcon.toFloat(), track.isMaster ? Palette::violet.brighter (0.45f) : Colour (0xffbebaba).interpolatedWith (Palette::fireOrange, selected));
     }
     // ingresso e uscita: icone (microfono, altoparlante); il nome completo e' nel tooltip dei menu
     auto capIcon = [&g] (Rectangle<int> c, const char* name, bool missing)
     {
-        if (! c.isEmpty()) Ui::drawIcon (g, name, c.toFloat().withWidth (15.0f).withSizeKeepingCentre (15.0f, 15.0f), missing ? Colour (0xffffb357) : Palette::textDim);
+        if (! c.isEmpty()) Ui::drawIcon (g, name, c.toFloat().withWidth (15.0f).withSizeKeepingCentre (15.0f, 15.0f), missing ? Colour (0xfff3637b) : Palette::textDim);
     };
     if (! track.isMaster) capIcon (inCaption, "mic", inMissing);
     capIcon (outCaption, "audio", outMissing);
@@ -590,7 +590,7 @@ void TrackRow::paintVeil (Graphics& g, float amount)
     if (! track.isMaster) g.excludeClipRegion (soloButton.getBounds());
     g.reduceClipRegion (getLocalBounds().withTop (nameLabel.getBottom() + 2));   // la riga del nome resta piena
     const float vy = (float) nameLabel.getBottom() + 2.0f;
-    const auto veil = Colour (0xff100e17).withAlpha (0.36f * amount);
+    const auto veil = Colour (0xff121010).withAlpha (0.36f * amount);
     g.setGradientFill (ColourGradient (veil.withAlpha (0.0f), 0.0f, vy, veil, 0.0f, vy + 14.0f, false));
     g.fillRoundedRectangle (getLocalBounds().toFloat().reduced ((float) inset), Ui::stripRadius);
 }
@@ -799,6 +799,11 @@ void MainComponent::fxCountChanged (const TrackRow& changed)
 MainComponent::MainComponent()
 {
     LookAndFeel::setDefaultLookAndFeel (&lnf);
+    Sangue::Vita::view() = [this] (Component&)   // qui si sa anche quando la finestra e' coperta da altre
+    {
+        using Seen = Sangue::Vita::Seen;
+        return activity.hidden() ? Seen::no : activity.level() == WindowActivity::Level::active ? Seen::front : Seen::behind;
+    };
     Dlg::installTexts();   // testi di JUCE in italiano, prima che nascano le finestre
 
     // nuovo nome: porta con sé impostazioni, lista plugin e ultima sessione del vecchio "BackMultitrack LIVE"
@@ -879,7 +884,7 @@ MainComponent::MainComponent()
     pluginsButton.onClick  = [this] { showPluginManager(); };
     // barra degli strumenti: azione principale in evidenza, il resto con icone e senza bordi
     Ui::style (addTrackButton, "primary");  Ui::icon (addTrackButton, "plus");
-    addTrackButton.setColour (TextButton::textColourOffId, Colours::black);
+    addTrackButton.setColour (TextButton::textColourOffId, Colours::white);
     addTrackButton.setTooltip ("Aggiungi una traccia: ingresso -> effetti -> master (Ctrl+T)");
     for (auto [b, ic, tip] : { std::tuple { &newButton, "new", "Nuovo progetto (Ctrl+N)" }, std::tuple { &openButton, "open", "Apri un progetto .bmlive (Ctrl+O)" },
                                std::tuple { &saveButton, "save", "Salva il progetto (Ctrl+S)" }, std::tuple { &saveAsButton, "saveas", "Salva con un altro nome (Ctrl+Maiusc+S)" },
@@ -895,7 +900,7 @@ MainComponent::MainComponent()
     Ui::icon (zoomButton, "zoom");
     Ui::style (configureAudioButton, "primary");
     Ui::icon (configureAudioButton, "audio");
-    configureAudioButton.setColour (TextButton::textColourOffId, Colours::black);
+    configureAudioButton.setColour (TextButton::textColourOffId, Colours::white);
     configureAudioButton.setTooltip (juce::String (u8"Apre le impostazioni audio: scegli la scheda, gli ingressi e le uscite. Serve quando l'audio \u00e8 fermo."));
     configureAudioButton.onClick = [this] { audioButton.triggerClick(); };
     addChildComponent (configureAudioButton);
@@ -906,7 +911,7 @@ MainComponent::MainComponent()
     // progetto senza tracce: le due cose da fare, al centro della finestra
     Ui::style (emptyAddButton, "primary");
     Ui::icon (emptyAddButton, "plus");
-    emptyAddButton.setColour (TextButton::textColourOffId, Colours::black);
+    emptyAddButton.setColour (TextButton::textColourOffId, Colours::white);
     emptyAddButton.setTooltip (addTrackButton.getTooltip());
     emptyAddButton.onClick = [this] { addTrack(); };
     Ui::icon (emptyOpenButton, "open");
@@ -918,8 +923,6 @@ MainComponent::MainComponent()
         auto src = ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
         if (src.isValid())
         {
-            logo = src;   // il PNG ha gia' la trasparenza
-
             // filigrana opaca già miscelata con lo sfondo (niente alpha parziale = niente artefatti)
             watermark = Image (Image::RGB, src.getWidth(), src.getHeight(), false, SoftwareImageType());
             for (int y = 0; y < src.getHeight(); ++y)
@@ -1033,6 +1036,7 @@ MainComponent::MainComponent()
 
 MainComponent::~MainComponent()
 {
+    Sangue::Vita::view() = nullptr;
     removeMouseListener (&sparkLayer);
     stopTimer();
     pendingLoader.stopTimer();
@@ -1077,103 +1081,16 @@ bool MainComponent::saveSessionOnExit()
 //==============================================================================
 void MainComponent::renderBackdrop (float px)
 {
-    // sfondo: blu notte con onde di seta arancio e viola (come le superfici degli effetti), calcolato una volta sola
+    // sfondo: nero con un alone di sangue e la grana, calcolato una volta sola
     backdropScale = px;
     const int W = jmax (1, roundToInt ((float) getWidth() * px)), H = jmax (1, roundToInt ((float) getHeight() * px));
     backdrop = cachedImage (Image::RGB, W, H, true);
     Graphics g (backdrop);
     g.addTransform (AffineTransform::scale (px));
     const float w = (float) getWidth(), h = (float) getHeight();
-    g.setGradientFill (ColourGradient (Colour (0xff0e0c17), 0.0f, 0.0f, Colour (0xff07060b), 0.0f, h, false));
-    g.fillAll();
-    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.22f), w * 0.85f, 0.0f, Palette::violet.withAlpha (0.0f), w * 0.4f, h * 0.5f, true));
-    g.fillAll();
-    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.10f), w * 0.15f, h, Palette::fireOrange.withAlpha (0.0f), w * 0.55f, h * 0.4f, true));
-    g.fillAll();
-
-    // onde di seta: curve morbide (campionate fitte, nessuno spigolo) fatte di tanti fili paralleli, con alone
-    struct Wave { float y0, y1, amp, freq, phase, spread; Colour a, b; float alpha; };
-    const Wave waves[] = {
-        { 0.92f, 0.30f, 0.07f, 0.9f, 0.10f, 0.110f, Palette::fireOrange, Palette::violet, 1.00f },
-        { 1.02f, 0.52f, 0.06f, 0.8f, 0.35f, 0.035f, Palette::fireRed,    Palette::violet, 0.55f },
-        { 0.70f, 0.08f, 0.08f, 0.7f, 0.60f, 0.080f, Palette::violet,     Palette::fireOrange, 0.55f },
-        { 1.10f, 0.78f, 0.05f, 1.1f, 0.85f, 0.030f, Palette::violet,     Palette::violet.brighter (0.4f), 0.50f },
-    };
-    auto smooth = [] (float t) { return t * t * (3.0f - 2.0f * t); };
-    for (auto& wv : waves)
-    {
-        auto curve = [&] (float off)
-        {
-            Path p;
-            for (int i = 0; i <= 160; ++i)
-            {
-                const float t = (float) i / 160.0f;
-                const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase))
-                                + off * (0.6f + 0.4f * std::sin (MathConstants<float>::twoPi * (t * 0.8f + wv.phase)));
-                const Point<float> pt (-0.05f * w + t * 1.1f * w, y * h);
-                if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
-            }
-            return p;
-        };
-        auto grad = [&] (float al)
-        {
-            ColourGradient cg (wv.a.withAlpha (0.0f), 0.0f, 0.0f, wv.b.withAlpha (0.0f), w, 0.0f, false);
-            cg.addColour (0.18, wv.a.withAlpha (al));
-            cg.addColour (0.55, wv.a.interpolatedWith (wv.b, 0.5f).withAlpha (al));
-            cg.addColour (0.85, wv.b.withAlpha (al));
-            return cg;
-        };
-        // velo sotto la curva
-        {
-            Path fillP (curve (0.0f));
-            fillP.lineTo (1.05f * w, h * 1.1f);
-            fillP.lineTo (-0.05f * w, h * 1.1f);
-            fillP.closeSubPath();
-            g.setGradientFill (ColourGradient (wv.a.withAlpha (0.045f * wv.alpha), 0.0f, wv.y1 * h, wv.b.withAlpha (0.0f), 0.0f, h, false));
-            g.fillPath (fillP);
-        }
-        const auto main = curve (0.0f);
-        for (int k = 3; k >= 1; --k)   // alone
-        {
-            g.setGradientFill (grad (wv.alpha * 0.09f / (float) k));
-            g.strokePath (main, PathStrokeType (6.0f + 10.0f * (float) k, PathStrokeType::curved, PathStrokeType::rounded));
-        }
-        {
-            // nastro tra il filo principale e quello piu' lontano: superficie di seta sfumata
-            Path ribbon (curve (0.0f));
-            Path far = curve (wv.spread);
-            for (int i = 160; i >= 0; --i)
-            {
-                const float t = (float) i / 160.0f;
-                const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase))
-                                + wv.spread * (0.6f + 0.4f * std::sin (MathConstants<float>::twoPi * (t * 0.8f + wv.phase)));
-                ribbon.lineTo (-0.05f * w + t * 1.1f * w, y * h);
-            }
-            ribbon.closeSubPath();
-            g.setGradientFill (grad (wv.alpha * 0.07f));
-            g.fillPath (ribbon);
-        }
-        for (int k = 0; k < 14; ++k)   // fili di seta
-        {
-            g.setGradientFill (grad (wv.alpha * (k == 0 ? 1.0f : 0.26f / std::sqrt ((float) k))));
-            g.strokePath (curve (wv.spread * (float) k / 13.0f), PathStrokeType (k == 0 ? 1.8f : 0.9f));
-        }
-    }
-    // vignettatura ai bordi
-    g.setGradientFill (ColourGradient (Colours::transparentBlack, w * 0.5f, h * 0.45f, Colours::black.withAlpha (0.55f), 0.0f, h * 1.1f, true));
-    g.fillAll();
-    // bordi della finestra: luce arancio a sinistra, viola a destra
-    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.14f), 0.0f, h * 0.6f, Palette::fireOrange.withAlpha (0.0f), w * 0.12f, h * 0.6f, false));
-    g.fillRect (0.0f, 0.0f, w * 0.12f, h);
-    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.14f), w, h * 0.4f, Palette::violet.withAlpha (0.0f), w * 0.88f, h * 0.4f, false));
-    g.fillRect (w * 0.88f, 0.0f, w * 0.12f, h);
-    {
-        ColourGradient eg (Palette::fireOrange.withAlpha (0.38f), 0.0f, 0.0f, Palette::violet.withAlpha (0.42f), w, 0.0f, false);
-        g.setGradientFill (eg);
-        g.drawRoundedRectangle (Rectangle<float> (0.5f, 0.5f, w - 1.0f, h - 1.0f), 10.0f, 1.0f);
-    }
+    Sangue::backdrop (g, w, h);
     // barra in alto e barra di stato: fasce scure piene con una linea sottile, come parte della finestra
-    const auto bar = Colour (0xff0b0a11);
+    const auto bar = Colour (0xff0d0c0c);
     g.setColour (bar.withAlpha (0.80f));
     g.fillRect (1.0f, 1.0f, w - 2.0f, (float) toolbarHeight - 1.0f);
     g.fillRect (1.0f, h - (float) statusBarHeight, w - 2.0f, (float) statusBarHeight - 1.0f);
@@ -1194,8 +1111,7 @@ void MainComponent::paint (Graphics& g)
     // la barra in alto si ridisegna solo se serve (l'analizzatore chiede 60 ridisegni al secondo, ma non qui)
     const bool bar = g.clipRegionIntersects ({ 0, 0, getWidth(), toolbarHeight });
     g.setOpacity (1.0f);
-    if (bar && logo.isValid())
-        g.drawImage (logo, Rectangle<float> (8.0f, 5.0f, 30.0f, 30.0f), RectanglePlacement::centred);
+    vein.paint (g);
 
     if (titlePath.isEmpty())   // il titolo non cambia: il tracciato si crea una volta sola
     {
@@ -1215,14 +1131,14 @@ void MainComponent::paint (Graphics& g)
     {
         // avviso: pannello come gli altri, con l'icona ambra; il colore pieno resta sul pulsante che risolve
         auto b = noDeviceArea.toFloat();
-        g.setColour (Colour (0xf4191623));
+        g.setColour (Colour (0xf41c1919));
         g.fillRoundedRectangle (b, Ui::panelRadius);
-        g.setGradientFill (ColourGradient (Palette::fireYellow.withAlpha (0.13f), b.getX(), 0.0f, Palette::fireYellow.withAlpha (0.0f), b.getX() + 340.0f, 0.0f, false));
+        g.setGradientFill (ColourGradient (Palette::warning.withAlpha (0.13f), b.getX(), 0.0f, Palette::warning.withAlpha (0.0f), b.getX() + 340.0f, 0.0f, false));
         g.fillRoundedRectangle (b, Ui::panelRadius);
-        g.setColour (Palette::fireYellow.withAlpha (0.30f));
+        g.setColour (Palette::warning.withAlpha (0.30f));
         g.drawRoundedRectangle (b.reduced (0.5f), Ui::panelRadius, 1.0f);
         b.removeFromLeft (12.0f);
-        Ui::drawIcon (g, "warning", b.removeFromLeft (17.0f), Palette::fireYellow);
+        Ui::drawIcon (g, "warning", b.removeFromLeft (17.0f), Palette::warning);
         g.setColour (Palette::text);
         g.setFont (FontOptions (13.5f));
         b = b.withTrimmedLeft (9.0f).withTrimmedRight (164.0f);
@@ -1247,6 +1163,13 @@ void MainComponent::paintEmptyProject (Graphics& g)
 {
     const auto r = emptyArea.toFloat();
     Ui::drawPanel (g, r);
+    {
+        Graphics::ScopedSaveState ss (g);
+        Path clip;
+        clip.addRoundedRectangle (r, Ui::panelRadius);
+        g.reduceClipRegion (clip);
+        emptyVein.paint (g);
+    }
     const float cx = r.getCentreX(), top = (float) emptyAddButton.getY();
     const bool steps = r.getHeight() > 330.0f && r.getWidth() > 560.0f;
     g.setColour (Palette::text);
@@ -1287,7 +1210,7 @@ void MainComponent::updatePrimary()
     auto fill = [] (TextButton& b, bool on)
     {
         Ui::style (b, on ? "primary" : "");
-        b.setColour (TextButton::textColourOffId, on ? Colours::black : Palette::text);
+        b.setColour (TextButton::textColourOffId, on ? Colours::white : Palette::text);
     };
     fill (addTrackButton, ! showNoDeviceBanner && ! rows.isEmpty());
     fill (emptyAddButton, ! showNoDeviceBanner);
@@ -1296,6 +1219,7 @@ void MainComponent::updatePrimary()
 void MainComponent::resized()
 {
     updatePrimary();
+    vein.set ({ 0, 0, getWidth(), toolbarHeight - 1 }, { .film = 5.0f, .drops = 0.9f, .heart = { 23.0f, 22.0f }, .size = 30.0f, .floor = (float) toolbarHeight - 1.0f, .cell = 1.0f });
     auto r = getLocalBounds();
     auto top = r.removeFromTop (toolbarHeight).reduced (margin, 6);
 
@@ -1416,6 +1340,7 @@ void MainComponent::resized()
     viewport.setBounds (r.expanded (in));
     emptyArea = rows.isEmpty() ? r : Rectangle<int>();
     addRowButton.setVisible (! rows.isEmpty());
+    if (! rows.isEmpty()) emptyVein.set ({}, {});
     for (auto* b : { &emptyAddButton, &emptyOpenButton }) { b->setVisible (rows.isEmpty()); if (rows.isEmpty()) b->toFront (false); }
     if (rows.isEmpty())
     {
@@ -1425,6 +1350,8 @@ void MainComponent::resized()
         emptyAddButton.setBounds (line.removeFromLeft (bw));
         line.removeFromLeft (gap);
         emptyOpenButton.setBounds (line);
+        const float above = (float) (emptyAddButton.getY() - r.getY()) - (steps ? 222.0f : 84.0f);   // spazio sopra il titolo: ci batte il cuore
+        emptyVein.set (r, { .film = 13.0f, .drops = 1.8f, .heart = { (float) r.getWidth() * 0.5f, above * 0.56f }, .size = above > 70.0f ? jmin (110.0f, above * 0.62f) : 0.0f });
     }
     fxDragOverlay.setBounds (getLocalBounds());
     {
@@ -2762,8 +2689,8 @@ void MainComponent::showLatencyPanel()
                                  : "   CPU " + String (cpu, cpu < 10.0f ? 1 : 0) + "% (max " + String (cpuMax, 0) + "%)";
             PopupMenu::Item it (s->instance->getName() + (byp && ! crashed ? "  (spento)" : String()) + ":  " + ms (lat) + cpuText);
             it.itemID = 1000 + (int) targets.size();   // 1001...: non si confonde con 99 e 100+
-            if (lat > 0) it.colour = lat * 1000.0 / sr >= 5.0 ? Palette::fireOrange : Palette::fireYellow;
-            if (crashed || cpuMax >= 50.0f) it.colour = Palette::fireRed;
+            if (lat > 0) it.colour = lat * 1000.0 / sr >= 5.0 ? Palette::warning : Palette::fireYellow;
+            if (crashed || cpuMax >= 50.0f) it.colour = Palette::mute;
             m.addItem (it);
         }
         if (! t.plugins.empty())
@@ -3035,6 +2962,7 @@ void MainComponent::timerCallback()
     // finestra nascosta nella tray o ridotta a icona: niente meter, il timer rallenta
     // lo stesso se e' coperta del tutto, su un altro desktop, o con schermo spento o PC bloccato (WindowActivity)
     const bool asLive = ! previewMode || benchLive;
+    if (! activity.hidden() && getTimerInterval() <= 34) vein.pace();   // stesso fotogramma dei meter: un ridisegno solo
     if (asLive && activity.hidden())
     {
         if (getTimerInterval() != 500) startTimer (500);
@@ -3099,7 +3027,7 @@ void MainComponent::runFrame (float ticks)
         Colour c = Colours::transparentBlack;   // punto colorato solo se c'e' da guardarci
         if (p < 1.0e-4f)                { lr = "L/R: silenzio"; }
         else if (d <= p * 1.0e-5f)      { lr = "L/R identici"; }
-        else                            { lr = "L/R diversi (" + String (Decibels::gainToDecibels (d / p), 0) + " dB)"; c = Palette::fireYellow; }
+        else                            { lr = "L/R diversi (" + String (Decibels::gainToDecibels (d / p), 0) + " dB)"; c = Palette::warning; }
         String latText = "Latenza n/d";
         Colour latColour = Colours::transparentBlack;
         if (auto* dev = deviceManager.getCurrentAudioDevice())
@@ -3123,7 +3051,7 @@ void MainComponent::runFrame (float ticks)
             {
                 const double ms = (io + bs + worst) * 1000.0 / sr;
                 latText = "Latenza " + String (ms, 1) + " ms";
-                if (ms > 30.0) latColour = Palette::fireYellow;
+                if (ms > 30.0) latColour = Palette::warning;
                 cpuLabel.setTooltip (statusLabel.getText() + "\n\n" + "Latenza totale stimata (ingresso -> uscita): " + String (ms, 1) + " ms\n"
                                      "  scheda audio (driver + buffer " + String (bs) + "): " + String ((io + bs) * 1000.0 / sr, 1) + " ms\n"
                                      "  plugin (catena peggiore): " + String (worst * 1000.0 / sr, 1) + " ms\n"
@@ -3132,7 +3060,7 @@ void MainComponent::runFrame (float ticks)
             }
         }
         const double cpu = deviceManager.getCpuUsage() * 100.0;
-        Colour cpuColour = cpu < 50.0 ? Palette::violet.brighter (0.25f) : (cpu < 80.0 ? Palette::fireYellow : Palette::danger);
+        Colour cpuColour = cpu < 50.0 ? Palette::violet.brighter (0.25f) : (cpu < 80.0 ? Palette::warning : Palette::danger);
         // "xN": in questo momento le tracce girano su piu' core (N = core usati)
         const String cores = engine.parallelBlocks.load() > 0 ? "  x" + String (engine.numWorkerThreads() + 1) : String();
         // sovraccarichi (blocchi elaborati troppo lentamente) e interruzioni segnalate dal driver: rosso per 10 secondi
@@ -4162,7 +4090,7 @@ void SpectrumView::renderStatic (float px)
     g.addTransform (AffineTransform::scale (px));
 
     const auto b = getLocalBounds().toFloat();
-    Ui::drawPanel (g, b, Colour (0xe6161222), Colour (0xe60c0a13));
+    Ui::drawPanel (g, b, Colour (0xe61a1617), Colour (0xe60e0c0d));
 
     // intestazione: sorgente (menu) a sinistra, legenda, picchi e modalita' a destra
     const Font f (FontOptions (13.5f, Font::bold)), fq (FontOptions (13.5f));
@@ -4175,7 +4103,7 @@ void SpectrumView::renderStatic (float px)
     staticHover = hoverIndex();
     {
         const bool hot = staticHover == 3;
-        StudioLookAndFeel::glossyFill (g, sourceRect, Ui::controlRadius, Colour (0xff14121b), hot, false);
+        StudioLookAndFeel::glossyFill (g, sourceRect, Ui::controlRadius, Colour (0xff161414), hot, false);
         g.setColour (hot ? Palette::fireOrange.withAlpha (0.8f) : Ui::hairline (0.11f));
         g.drawRoundedRectangle (sourceRect.reduced (0.5f), Ui::controlRadius, 1.0f);
         Ui::drawIcon (g, "bars", { sourceRect.getX() + 10.0f, sourceRect.getCentreY() - 7.5f, 15.0f, 15.0f }, Palette::violet.brighter (0.4f));
@@ -4193,7 +4121,7 @@ void SpectrumView::renderStatic (float px)
     }
     {
         const auto group = modeRect (0).getUnion (modeRect (2));
-        g.setColour (Colour (0xff14121b));
+        g.setColour (Colour (0xff161414));
         g.fillRoundedRectangle (group, Ui::controlRadius);
         const char* icons[] = { "wave", "bars", "curve" };
         for (int k = 0; k < 3; ++k)
@@ -4216,7 +4144,7 @@ void SpectrumView::renderStatic (float px)
         {
             const bool hot = staticHover == 4;
             // stessa famiglia dei tre pulsanti accanto: vasca scura, tassello tinto se acceso
-            g.setColour (Colour (0xff14121b));
+            g.setColour (Colour (0xff161414));
             g.fillRoundedRectangle (pr, Ui::controlRadius);
             if (showPeaks || hot)
             {
@@ -4371,7 +4299,7 @@ void SpectrumView::drawMode (Graphics& g, int m, float alpha)
         fg.addColour (0.5, Palette::violet.withAlpha (0.06f * alpha));
         g.setGradientFill (fg);
         g.fillPath (area);
-        stroke (line, Palette::violet.brighter (0.45f), Colour (0xffc77dff), 1.6f);
+        stroke (line, Palette::violet.brighter (0.45f), Colour (0xffdba1ab), 1.6f);
         return;
     }
 
@@ -4420,7 +4348,7 @@ void SpectrumView::drawMode (Graphics& g, int m, float alpha)
     }
     build (spec, soft ? 4 : 1, m == mode ? &shownDb : nullptr);
     fillUnder (Palette::violet.withAlpha (soft ? 0.36f : 0.50f), Palette::violet.withAlpha (soft ? 0.03f : 0.05f));
-    stroke (line, Palette::violet.brighter (0.45f), Colour (0xffc77dff), soft ? 1.8f : 1.4f);
+    stroke (line, Palette::violet.brighter (0.45f), Colour (0xffdba1ab), soft ? 1.8f : 1.4f);
     build (slow, 9, nullptr);
     stroke (line, averageColour, averageColour, soft ? 2.2f : 2.0f);
 }
@@ -4459,7 +4387,7 @@ void SpectrumView::drawCross (Graphics& g)
     {
         const float db = topDb - (topDb - floorDb) * (y - plot.getY()) / plot.getHeight();
         const auto tag = Rectangle<float> (4.0f, jlimit (plot.getY(), plot.getBottom() - 9.0f, y) - 9.0f, plot.getX() - 7.0f, 18.0f);
-        g.setColour (Colour (0xff2a2438));
+        g.setColour (Colour (0xff2c2829));
         g.fillRoundedRectangle (tag, 5.0f);
         g.setColour (Palette::text);
         g.setFont (numberFont (11.5f, true));
@@ -4478,7 +4406,7 @@ void SpectrumView::drawCross (Graphics& g)
     float tx = x + 12.0f;
     if (tx + tw > plot.getRight()) tx = x - 12.0f - tw;
     const auto tag = Rectangle<float> (jmax (plot.getX(), tx), plot.getY() + 6.0f, tw, 26.0f);
-    g.setColour (Colour (0xf21b1726));
+    g.setColour (Colour (0xf21e1b1b));
     g.fillRoundedRectangle (tag, Ui::controlRadius);
     g.setColour (Palette::fireOrange.withAlpha (0.55f));
     g.drawRoundedRectangle (tag.reduced (0.5f), Ui::controlRadius, 1.0f);
@@ -4607,7 +4535,7 @@ void ChainStrip::resized()
 void ChainStrip::paint (Graphics& g)
 {
     // fascia di servizio: piu' quieta dei pannelli principali, senza bordo; con la catena vuota resta solo un velo
-    g.setColour (Colour (cards.isEmpty() ? 0x70100d18 : 0xc8100d18));
+    g.setColour (Colour (cards.isEmpty() ? 0x70121010 : 0xc8121010));
     g.fillRoundedRectangle (getLocalBounds().toFloat(), 10.0f);
     g.setColour (Ui::hairline (0.09f));
     g.fillRect (Rectangle<float> ((float) chainButton.getRight() + 8.0f, 16.0f, 1.0f, (float) getHeight() - 32.0f));

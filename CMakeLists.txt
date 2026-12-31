@@ -70,6 +70,10 @@ if (NOT BQ_DEV)
     target_link_libraries(Backqualizer PRIVATE juce::juce_recommended_lto_flags)
 endif()
 
+# Sangue dell'interfaccia, in Blood gia' compilato: sorgente e ricostruisci.ps1 in ThirdParty/blood
+target_link_libraries(Backqualizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/blood/sangue.lib" synchronization)
+target_link_options(Backqualizer PRIVATE /NOIMPLIB /NOEXP)
+
 # Riduzione rumore: RNNoise (BSD-3, sorgenti C con il modello incluso)
 set(BQ_RNNOISE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/rnnoise")
 if (EXISTS "${BQ_RNNOISE_DIR}/src/denoise.c")

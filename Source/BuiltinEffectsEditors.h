@@ -72,7 +72,7 @@ namespace AuditionFx
             }
             g.setColour (Colours::white.withAlpha (0.30f)); g.fillRect (mid - 0.5f, meter.getY(), 1.0f, meter.getHeight());
             g.setColour (tint.withAlpha (0.45f * glow())); g.fillEllipse (Rectangle<float> (23.0f, 23.0f).withCentre ({ x, meter.getCentreY() }));
-            g.setColour (Colour (0xff0d0a14)); g.fillEllipse (Rectangle<float> (16.0f, 16.0f).withCentre ({ x, meter.getCentreY() }));
+            g.setColour (Colour (0xff0f0d0d)); g.fillEllipse (Rectangle<float> (16.0f, 16.0f).withCentre ({ x, meter.getCentreY() }));
             g.setColour (tint); g.fillEllipse (Rectangle<float> (12.0f, 12.0f).withCentre ({ x, meter.getCentreY() }));
             g.setColour (Colours::white); g.fillEllipse (Rectangle<float> (5.0f, 5.0f).withCentre ({ x, meter.getCentreY() }));
 
@@ -121,7 +121,7 @@ namespace AuditionFx
             {
                 PluginLook::panelBox (g, r);
                 const auto disc = Rectangle<float> (rad * 2.0f, rad * 2.0f).withCentre (c);
-                g.setGradientFill (ColourGradient (Colour (0xff1d1729), c.x, c.y, Colour (0xff0c0912), c.x + rad, c.y, true));
+                g.setGradientFill (ColourGradient (Colour (0xff1f1c1c), c.x, c.y, Colour (0xff0d0c0c), c.x + rad, c.y, true));
                 g.fillEllipse (disc);
                 g.setColour (Palette::outline); g.drawEllipse (disc, 1.3f);
                 const float d = rad * 0.7071f;
@@ -194,7 +194,7 @@ namespace AuditionFx
                     for (int i = 0; i < 256; ++i)
                     {
                         const float v = (float) i / 255.0f;
-                        const auto col = v < 0.5f ? Colour (0xff7a3cf0).interpolatedWith (EditorArt::measureLight(), v * 2.0f) : EditorArt::measureLight().interpolatedWith (Colours::white, (v - 0.5f) * 1.6f);
+                        const auto col = v < 0.5f ? Colour (0xffbe6e7b).interpolatedWith (EditorArt::measureLight(), v * 2.0f) : EditorArt::measureLight().interpolatedWith (Colours::white, (v - 0.5f) * 1.6f);
                         t[(size_t) i] = col.withAlpha (jmin (1.0f, 1.25f * std::pow (v, 0.75f))).getPixelARGB();
                     }
                     t[0] = PixelARGB (0, 0, 0, 0);
@@ -338,18 +338,18 @@ namespace AuditionFx
                     g.setColour (hot ? Colours::white : accentLight); g.fillRect (xs[i] - 0.75f, r.getY(), 1.5f, lineH);
                     const auto grip = Rectangle<float> (8.0f, 30.0f).withCentre ({ xs[i], r.getCentreY() });
                     g.setColour (hot ? Colours::white : accent); g.fillRoundedRectangle (grip, 4.0f);
-                    g.setColour (Colour (0xaa1a0d04)); g.fillRoundedRectangle (grip.withSizeKeepingCentre (2.0f, 14.0f), 1.0f);
+                    g.setColour (Colour (0xaa16080b)); g.fillRoundedRectangle (grip.withSizeKeepingCentre (2.0f, 14.0f), 1.0f);
                     const float hz = i == 0 ? p.xLow->get() : p.xHigh->get();
                     const String t = hz >= 1000.0f ? String (hz / 1000.0f, 1) + " kHz" : String (roundToInt (hz)) + " Hz";
                     const float tw = GlyphArrangement::getStringWidth (tagFont, t) + 16.0f;
                     tags[i] = Rectangle<float> (i == 0 ? xs[i] - tw - 7.0f : xs[i] + 7.0f, r.getY() + 8.0f, tw, 20.0f);
-                    g.setColour (Colour (0xe0140f1c)); g.fillRoundedRectangle (tags[i], 10.0f);
+                    g.setColour (Colour (0xe0151213)); g.fillRoundedRectangle (tags[i], 10.0f);
                     g.setColour (accent.withAlpha (hot ? 1.0f : 0.6f)); g.drawRoundedRectangle (tags[i].reduced (0.5f), 10.0f, 1.0f);
                     g.setColour (hot ? Colours::white : accentLight); g.setFont (tagFont);
                     g.drawText (t, tags[i], Justification::centred, false);
                 }
                 // soglie: linea continua e maniglia al centro di ogni banda, nella tinta chiara dell'arancio (le regola chi usa)
-                const Colour thr (0xffffd3a1);
+                const Colour thr (0xfff8a8b5);
                 const Font nameFont (EditorArt::titleFont (14.0f));
                 float prev = r.getX();
                 for (int k = 0; k < 3; ++k)
@@ -364,7 +364,7 @@ namespace AuditionFx
                     const auto hc = Point<float> ((prev + next) * 0.5f, y);
                     if (hot) { g.setColour (thr.withAlpha (0.30f)); g.fillEllipse (Rectangle<float> (28.0f, 28.0f).withCentre (hc)); }
                     const auto ball = Rectangle<float> (16.0f, 16.0f).withCentre (hc);
-                    g.setColour (k == selBand ? accent : Colour (0xff2a2539)); g.fillEllipse (ball);
+                    g.setColour (k == selBand ? accent : Colour (0xff2d292a)); g.fillEllipse (ball);
                     g.setColour (c); g.drawEllipse (ball, 1.6f);
                     const float nl = k == 1 ? prev + 5.0f : prev + (k == 2 ? tags[1].getWidth() + 7.0f : 0.0f), nr = k == 0 ? tags[0].getX() : next - 5.0f;
                     if (nr - nl > 40.0f)
@@ -487,7 +487,7 @@ namespace AuditionFx
             {
                 // la banda scelta e' l'unica col bordo colorato
                 const auto s = col[selBand].box.toFloat();
-                g.setGradientFill (ColourGradient (Colour (0xff2b2030), 0, s.getY(), Colour (0xff17121f), 0, s.getBottom(), false));
+                g.setGradientFill (ColourGradient (Colour (0xff262324), 0, s.getY(), Colour (0xff181516), 0, s.getBottom(), false));
                 g.fillRoundedRectangle (s, 14.0f);
                 g.setColour (Palette::accent.withAlpha (0.8f)); g.drawRoundedRectangle (s.reduced (0.7f), 13.5f, 1.4f);
             }
@@ -1071,7 +1071,7 @@ namespace AuditionFx
                     const bool on = ((act >> k) & 1) != 0;
                     const auto r = noteCell (k).toFloat();
                     glassKey (g, r, black, on, on ? 1.0f : 0.0f, k == heard, false, k == hoverKey, glow(), 6.0f);
-                    g.setColour (k == heard ? (on ? Colour (0xff1c0f33) : Palette::text) : on ? Palette::text : Palette::textDim.withAlpha (0.6f));
+                    g.setColour (k == heard ? (on ? Colour (0xff221b1c) : Palette::text) : on ? Palette::text : Palette::textDim.withAlpha (0.6f));
                     g.setFont (numberFont (black ? 13.0f : 15.5f, true));
                     g.drawText (PitchCorrector::noteClass (k), r.withTrimmedBottom (11.0f).toNearestInt(), Justification::centredBottom);
                 }
@@ -1086,8 +1086,8 @@ namespace AuditionFx
                 // nota misurata: viola pieno se e' permessa, viola spento se la voce passa su una nota esclusa
                 const float e = jmin (6.0f, rad);
                 const auto tint = EditorArt::measure();
-                const auto c0 = white ? Colour (0xffffffff) : on ? Colour (0xffe6d9ff) : Colour (0xff6a4e9e);
-                const auto c1 = white ? EditorArt::measureLight() : on ? tint.darker (black ? 0.25f : 0.05f) : Colour (0xff3a2a5c);
+                const auto c0 = white ? Colour (0xffffffff) : on ? Colour (0xfff5e3e6) : Colour (0xff88646a);
+                const auto c1 = white ? EditorArt::measureLight() : on ? tint.darker (black ? 0.25f : 0.05f) : Colour (0xff43393a);
                 g.setColour (tint.withAlpha (0.05f + 0.27f * gl)); g.fillRoundedRectangle (r.expanded (e), rad + e);
                 g.setColour (tint.withAlpha (0.12f + 0.43f * gl)); g.fillRoundedRectangle (r.expanded (e * 0.45f), rad + e * 0.45f);
                 g.setGradientFill (ColourGradient (c0, 0, r.getY(), c1, 0, r.getBottom(), false));
@@ -1095,14 +1095,14 @@ namespace AuditionFx
                 if (! white && r.getWidth() > 30.0f)
                 {
                     const auto bar = Rectangle<float> (r.getWidth() * 0.62f, 3.0f).withCentre ({ r.getCentreX(), r.getBottom() - 6.0f });
-                    if (on) { g.setColour (Colour (0xffb8480c)); g.fillRoundedRectangle (bar, 1.5f); }   // arancio scuro: il rosso e' solo per i pericoli
+                    if (on) { g.setColour (Colour (0xffb60e2a)); g.fillRoundedRectangle (bar, 1.5f); }   // arancio scuro: il rosso e' solo per i pericoli
                 }
             }
             else
             {
                 if (black) { g.setColour (Colours::black.withAlpha (0.55f)); g.fillRoundedRectangle (r.expanded (1.6f, 0.0f).withTrimmedTop (2.0f).translated (0.0f, 2.0f), rad); }
-                const auto c0 = black ? (on ? Colour (0xff2b2439) : Colour (0xff0e0b13)) : (on ? Colour (0xff5a5070) : Colour (0xff211b2d));
-                const auto c1 = black ? (on ? Colour (0xff120e1a) : Colour (0xff08060b)) : (on ? Colour (0xff342c46) : Colour (0xff17131f));
+                const auto c0 = black ? (on ? Colour (0xff2d2929) : Colour (0xff0f0d0d)) : (on ? Colour (0xff67595b) : Colour (0xff231f20));
+                const auto c1 = black ? (on ? Colour (0xff141112) : Colour (0xff080707)) : (on ? Colour (0xff373233) : Colour (0xff181616));
                 g.setGradientFill (ColourGradient (c0, 0, r.getY(), c1, 0, r.getBottom(), false));
                 g.fillPath (key);
                 if (ember > 0.0f)
@@ -1117,7 +1117,7 @@ namespace AuditionFx
                 }
             }
             if (hot) { g.setColour (Colours::white.withAlpha (0.10f)); g.fillPath (key); }
-            g.setColour (Colour (0xff07050a));
+            g.setColour (Colour (0xff070607));
             g.strokePath (key, PathStrokeType (1.0f));
             g.setColour (Colours::white.withAlpha (on || lit ? 0.16f : 0.06f));
             g.fillRect (Rectangle<float> (r.getX() + 1.0f, r.getY() + 1.0f, r.getWidth() - 2.0f, 1.0f));
@@ -1184,7 +1184,7 @@ namespace AuditionFx
             {
                 const auto fill = Rectangle<float>::leftTopRightBottom (jmin (cx, hx), meter.getY(), jmax (cx, hx), meter.getBottom());
                 g.setColour (EditorArt::measure().withAlpha (0.24f * k)); g.fillRoundedRectangle (fill.expanded (3.0f), 7.0f);
-                g.setGradientFill (ColourGradient (Colour (0xff5b35b4), cx, 0.0f, EditorArt::measureLight(), hx < cx ? meter.getX() : meter.getRight(), 0.0f, false));
+                g.setGradientFill (ColourGradient (Colour (0xff915861), cx, 0.0f, EditorArt::measureLight(), hx < cx ? meter.getX() : meter.getRight(), 0.0f, false));
                 g.fillRoundedRectangle (fill, jmin (5.0f, fill.getWidth() * 0.5f));
             }
             g.setColour (Colours::white.withAlpha (0.35f)); g.fillRect (Rectangle<float> (1.0f, meter.getHeight()).withCentre ({ cx, cy }));
@@ -1547,7 +1547,7 @@ namespace AuditionFx
                     for (int i = 0; i < 420; ++i) v.push_back ({ 2.39996323f * (float) i, 0.58f + 0.30f * std::sqrt (rnd.nextFloat()), rnd.nextFloat() });
                     return v;
                 }();
-                const auto warm = Colour (0xfff3ece6);
+                const auto warm = Colour (0xfffff3ec);
                 for (auto& q : dust)
                 {
                     const float ang = q.a + ph * (0.05f + 0.07f * q.s), rr = R * q.r * (1.0f + 0.03f * gl * std::sin (ph * 4.0f + q.s * 40.0f)), sz = 0.8f + 1.1f * q.s;
@@ -1564,11 +1564,11 @@ namespace AuditionFx
                     const float v = jlimit (0.0f, 1.0f, side == 0 ? lvIn : lvOut), dir = side == 0 ? 1.0f : -1.0f;
                     const float start = pi + dir * 0.12f * pi, len = dir * 0.76f * pi;
                     Path track; track.addCentredArc (c.x, c.y, rr, rr, 0.0f, start, start + len, true);
-                    g.setColour (Colour (0xff241f31)); g.strokePath (track, pen (tw));
+                    g.setColour (Colour (0xff272324)); g.strokePath (track, pen (tw));
                     if (v < 0.01f) continue;
                     Path lit; lit.addCentredArc (c.x, c.y, rr, rr, 0.0f, start, start + len * v, true);
                     g.setColour (vocA().withAlpha (0.12f + 0.12f * gl)); g.strokePath (lit, pen (tw * 2.4f));
-                    ColourGradient grad (Colour (0xff5b35b4), 0.0f, c.y + rr, EditorArt::measureLight(), 0.0f, c.y - rr, false);
+                    ColourGradient grad (Colour (0xff915861), 0.0f, c.y + rr, EditorArt::measureLight(), 0.0f, c.y - rr, false);
                     grad.addColour (0.5, vocA());
                     g.setGradientFill (grad); g.strokePath (lit, pen (tw));
                 }
@@ -1604,7 +1604,7 @@ namespace AuditionFx
             const int mel = p.melodyNote.load();
             auto posOf = [&] (int pc) { const float ang = (float) pc / 12.0f * MathConstants<float>::twoPi; return c + Point<float> (std::sin (ang), -std::cos (ang)) * rw; };
             const auto disc = Rectangle<float> (r0 * 2.0f, r0 * 2.0f).withCentre (c);
-            g.setGradientFill (ColourGradient (Colour (0xff231d31), c.x - r0 * 0.3f, c.y - r0 * 0.5f, Colour (0xff09070d), c.x + r0 * 0.7f, c.y + r0 * 0.9f, true));
+            g.setGradientFill (ColourGradient (Colour (0xff262223), c.x - r0 * 0.3f, c.y - r0 * 0.5f, Colour (0xff0a0909), c.x + r0 * 0.7f, c.y + r0 * 0.9f, true));
             g.fillEllipse (disc);
             g.setColour (outline.interpolatedWith (vocA(), jmin (1.0f, gl * 1.5f))); g.drawEllipse (disc.reduced (0.8f), 1.6f);
             if (voiced && npc >= 2)
@@ -1631,11 +1631,11 @@ namespace AuditionFx
                     g.setGradientFill (ColourGradient ((isMel ? Colours::white : EditorArt::measureLight()).withAlpha (0.7f * jmin (1.0f, 0.2f + gl * 1.5f)), q.x, q.y, vocA().withAlpha (0.0f), q.x + rr * 2.6f * pulse, q.y, true));
                     g.fillEllipse (Rectangle<float> (rr * 5.2f * pulse, rr * 5.2f * pulse).withCentre (q));
                 }
-                g.setColour (isMel ? Colours::white : inChord ? EditorArt::measureLight() : Colour (0xff3a3150));
+                g.setColour (isMel ? Colours::white : inChord ? EditorArt::measureLight() : Colour (0xff3e3839));
                 g.fillEllipse (Rectangle<float> (rr * 2.0f, rr * 2.0f).withCentre (q));
                 if (inScale || inChord)
                 {
-                    g.setColour (isMel || inChord ? Colour (0xff1c0f33) : text.withAlpha (0.88f));
+                    g.setColour (isMel || inChord ? Colour (0xff221b1c) : text.withAlpha (0.88f));
                     g.setFont (numberFont (inChord || isMel ? 13.5f : 12.5f, true));
                     g.drawText (shortKey (pc), Rectangle<float> (30.0f, 14.0f).withCentre (q).toNearestInt(), Justification::centred);
                 }
@@ -1643,8 +1643,8 @@ namespace AuditionFx
             // centro: tonalita' in uso, su un velo scuro cosi' l'accordo non copre la scritta
             {
                 const float rd = rw * 0.80f;
-                ColourGradient veil (Colour (0xf00b0910), c.x, c.y, Colour (0x000b0910), c.x + rd, c.y, true);
-                veil.addColour (0.62, Colour (0xd80b0910));
+                ColourGradient veil (Colour (0xf00c0b0b), c.x, c.y, Colour (0x000b0910), c.x + rd, c.y, true);
+                veil.addColour (0.62, Colour (0xd80c0b0b));
                 g.setGradientFill (veil);
                 g.fillEllipse (Rectangle<float> (rd * 2.0f, rd * 2.0f).withCentre (c));
             }
@@ -1698,7 +1698,7 @@ namespace AuditionFx
                     PitchCorrectorEditor::glassKey (g, r, black, inScale || inChord || isMel, 0.0f, inChord || isMel, isMel, false, voiced ? gl : 0.0f, 3.0f);
                     if (! black && m % 12 == 0)
                     {
-                        g.setColour (inChord || isMel ? Colour (0xff1c0f33) : text.withAlpha (0.75f));
+                        g.setColour (inChord || isMel ? Colour (0xff221b1c) : text.withAlpha (0.75f));
                         g.setFont (numberFont (12.0f, true));
                         g.drawText ("C" + String (m / 12 - 1), r.withTrimmedBottom (9.0f).expanded (3.0f, 0.0f).toNearestInt(), Justification::centredBottom);
                     }
@@ -1773,7 +1773,7 @@ namespace AuditionFx
             const auto top = wave (bars);
             Path body (top);
             body.lineTo (plot.getRight(), plot.getBottom()); body.lineTo (plot.getX(), plot.getBottom()); body.closeSubPath();
-            ColourGradient grad (Colour (0xff5b35b4).withAlpha (0.35f), 0, plot.getBottom(), EditorArt::measureLight(), 0, plot.getY(), false);
+            ColourGradient grad (Colour (0xff915861).withAlpha (0.35f), 0, plot.getBottom(), EditorArt::measureLight(), 0, plot.getY(), false);
             grad.addColour (0.55, vocA().withAlpha (0.85f));
             g.setGradientFill (grad);
             g.fillPath (body);
@@ -1872,8 +1872,8 @@ namespace AuditionFx
     class RetroColorEditor : public EditorBase, public TooltipClient
     {
     public:
-        static Colour retroA() { return Colour (0xffffb347); }   // ambra da nastro: il colore di Colore retro
-        static Colour cream()  { return Colour (0xfff3e3c3); }
+        static Colour retroA() { return Colour (0xfff2546e); }   // ambra da nastro: il colore di Colore retro
+        static Colour cream()  { return Colour (0xfff3c3cb); }
 
         explicit RetroColorEditor (RetroColor& r) : EditorBase (r, 1104, 736), p (r)
         {
@@ -2148,36 +2148,36 @@ namespace AuditionFx
         void paintTapeShell (Graphics& g, const Tape& t)
         {
             using namespace Palette;
-            const auto ink = Colour (0xff2e1f16);
+            const auto ink = Colour (0xff291b1d);
             // guscio di plastica scura con riflesso in alto
-            g.setGradientFill (ColourGradient (Colour (0xff2f2840), t.body.getX(), t.body.getY(), Colour (0xff110e18), t.body.getX(), t.body.getBottom(), false));
+            g.setGradientFill (ColourGradient (Colour (0xff322d2e), t.body.getX(), t.body.getY(), Colour (0xff121011), t.body.getX(), t.body.getBottom(), false));
             g.fillRoundedRectangle (t.body, 14.0f);
             g.setTiledImageFill (PluginLook::noiseTexture(), 0, 0, 0.4f);
             g.fillRoundedRectangle (t.body, 14.0f);
             g.setColour (outline); g.drawRoundedRectangle (t.body.reduced (0.5f), 14.0f, 1.0f);
             // etichetta di carta con tre righe di colore (ambra, arancio, viola)
-            g.setGradientFill (ColourGradient (Colour (0xffd6c39d), t.label.getX(), t.label.getY(), Colour (0xffa58a63), t.label.getRight(), t.label.getBottom(), false));
+            g.setGradientFill (ColourGradient (Colour (0xffe8c8cd), t.label.getX(), t.label.getY(), Colour (0xffa5636e), t.label.getRight(), t.label.getBottom(), false));
             g.fillRoundedRectangle (t.label, 7.0f);
             g.setTiledImageFill (PluginLook::noiseTexture(), 0, 0, 0.6f);
             g.fillRoundedRectangle (t.label, 7.0f);
             auto s = t.label.withTrimmedTop (18.0f);
             g.setColour (retroA());   g.fillRect (s.withHeight (8.0f));
-            g.setColour (Colour (0xffe0602e)); g.fillRect (s.withTrimmedTop (10.0f).withHeight (5.0f));
-            g.setColour (Colour (0xff7a4bc4)); g.fillRect (s.withTrimmedTop (17.0f).withHeight (3.0f));
+            g.setColour (Colour (0xffe02e4c)); g.fillRect (s.withTrimmedTop (10.0f).withHeight (5.0f));
+            g.setColour (Colour (0xffa36c75)); g.fillRect (s.withTrimmedTop (17.0f).withHeight (3.0f));
             // finestra di vetro fume' con le due bobine di nastro
             const float rad = t.win.getHeight() * 0.5f;
             g.setColour (ink.withAlpha (0.35f)); g.fillRoundedRectangle (t.win.expanded (2.0f), rad + 2.0f);
-            g.setGradientFill (ColourGradient (Colour (0xff08060b), 0, t.win.getY(), Colour (0xff1b1724), 0, t.win.getBottom(), false));
+            g.setGradientFill (ColourGradient (Colour (0xff080707), 0, t.win.getY(), Colour (0xff1c1a1a), 0, t.win.getBottom(), false));
             g.fillRoundedRectangle (t.win, rad);
             auto pack = [&] (Point<float> c, float r)
             {
-                g.setGradientFill (ColourGradient (Colour (0xff6b4426), c.x - r * 0.4f, c.y - r * 0.6f, Colour (0xff2b1a10), c.x + r * 0.7f, c.y + r * 0.8f, true));
+                g.setGradientFill (ColourGradient (Colour (0xff6b2632), c.x - r * 0.4f, c.y - r * 0.6f, Colour (0xff261518), c.x + r * 0.7f, c.y + r * 0.8f, true));
                 g.fillEllipse (Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (c));
                 g.setColour (Colours::white.withAlpha (0.05f));
                 for (float k = 0.72f; k < 0.99f; k += 0.09f) g.drawEllipse (Rectangle<float> (r * 2.0f * k, r * 2.0f * k).withCentre (c), 0.7f);
             };
             const float r1 = t.pack, r2 = t.pack * 0.74f;
-            g.setColour (Colour (0xff5a3820));
+            g.setColour (Colour (0xff5a202a));
             g.drawLine (t.c1.x, t.c1.y + r1 - 0.8f, t.c2.x, t.c2.y + r2 - 0.8f, 1.8f);   // nastro teso tra le bobine
             pack (t.c1, r1); pack (t.c2, r2);
             Path glass; glass.addRoundedRectangle (t.win, rad);
@@ -2230,9 +2230,9 @@ namespace AuditionFx
             auto reel = [&] (Point<float> c, float ang)
             {
                 const auto hub = Rectangle<float> (r0 * 2.0f, r0 * 2.0f).withCentre (c);
-                g.setGradientFill (ColourGradient (Colour (0xfffbefd8), 0, hub.getY(), Colour (0xffc9ad84), 0, hub.getBottom(), false));
+                g.setGradientFill (ColourGradient (Colour (0xfffff3ec), 0, hub.getY(), Colour (0xffc98490), 0, hub.getBottom(), false));
                 g.fillEllipse (hub);
-                g.setColour (Colour (0xff0c0a11)); g.fillEllipse (hub.reduced (r0 * 0.28f));
+                g.setColour (Colour (0xff0d0c0c)); g.fillEllipse (hub.reduced (r0 * 0.28f));
                 g.setColour (cream());
                 g.fillPath (teeth, AffineTransform::rotation (ang).translated (c.x, c.y));
             };

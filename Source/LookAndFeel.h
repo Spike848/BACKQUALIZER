@@ -1,33 +1,35 @@
 #pragma once
 
 #include "NumberFont.h"
+#include "Sangue.h"
 #include <JuceHeader.h>
 
-// Tema "fuoco" basato sul logo di BACKQUALIZER: nero profondo, rosso, arancio, ambra.
+// Tema "sangue": nero quasi pieno, rosso sangue, osso. I nomi vecchi (fire*, violet) restano per non toccare ogni riga.
 namespace Palette
 {
     // contrasti pensati per la leggibilita' (testo secondario >= 7:1 sul fondo)
     // stile "terminale": nero, testo bianco, bordi sottili grigi, angoli vivi
-    const juce::Colour background   { 0xff0a0910 };
-    const juce::Colour panel        { 0xff15131d };
-    const juce::Colour panelLight   { 0xff201d2b };
-    const juce::Colour outline      { 0xff2f2a3e };
-    const juce::Colour violet       { 0xff9a5cff };   // viola delle onde e del master
+    const juce::Colour background   { 0xff0a0a0a };
+    const juce::Colour panel        { 0xff141313 };
+    const juce::Colour panelLight   { 0xff201d1d };
+    const juce::Colour outline      { 0xff302b2c };
+    const juce::Colour violet       { 0xffe0405a };   // rosso vivo: cio' che si misura e il master
     const juce::Colour text         { 0xffffffff };
     const juce::Colour textDim      { 0xffa0a0a0 };
-    const juce::Colour focus        { 0xffffd34d };   // anello di focus da tastiera
-    const juce::Colour accent       { 0xffff4d1a };   // arancio-rosso fuoco
-    const juce::Colour fireRed      { 0xffe8151b };
-    const juce::Colour fireOrange   { 0xffff7a1a };
-    const juce::Colour fireYellow   { 0xffffc21f };
-    const juce::Colour mute         { 0xffe5484d };   // rosso: traccia muta (diverso dall'arancio delle azioni)
+    const juce::Colour focus        { 0xffffd34d };   // anello di focus da tastiera: giallo, l'unico
+    const juce::Colour accent       { 0xffdc1f3a };   // rosso sangue
+    const juce::Colour fireRed      { 0xffb8182f };
+    const juce::Colour fireOrange   { 0xfff4475f };
+    const juce::Colour fireYellow   { 0xffff93ae };
+    const juce::Colour warning      { 0xffffc21f };   // avvisi: ambra, per non confonderli con il tema
+    const juce::Colour mute         { 0xffff8a1e };   // arancio: traccia muta o errore, si stacca dal rosso del tema
     const juce::Colour solo         { 0xfff5c400 };   // giallo: solo
     const juce::Colour danger       { 0xffff2020 };
 
     inline juce::Colour trackColour (int i)
     {
-        static const juce::uint32 cols[] = { 0xffe8151b, 0xffff7a1a, 0xffffc21f, 0xffff4d1a,
-                                             0xffb3121a, 0xffffa040, 0xffd4321e, 0xffffde59 };
+        static const juce::uint32 cols[] = { 0xffdc1f3a, 0xffff93ae, 0xfffff3ec, 0xfff4475f,
+                                             0xff94142b, 0xffd28995, 0xffb8182f, 0xffffc4cf };
         return juce::Colour (cols[(size_t) juce::jmax (0, i) % std::size (cols)]);
     }
 
@@ -48,10 +50,10 @@ namespace Ui
     constexpr float panelRadius = 12.0f, controlRadius = 7.0f;
     constexpr float stripRadius = 9.0f, slotRadius = 5.0f;   // colonne del mixer e righe degli effetti: meno importanti, angoli piu' piccoli
     inline juce::Colour hairline (float a = 0.075f)              { return juce::Colours::white.withAlpha (a); }
-    inline juce::Colour controlFill()                            { return juce::Colour (0xff231f2e); }
+    inline juce::Colour controlFill()                            { return juce::Colour (0xff252222); }
 
     /** Pannello a riposo: superficie scura e bordo sottile neutro (l'alone resta alle cose attive). */
-    inline void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour top = juce::Colour (0xf0191623), juce::Colour bottom = juce::Colour (0xf00f0d16))
+    inline void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour top = juce::Colour (0xf01c1919), juce::Colour bottom = juce::Colour (0xf0110f0f))
     {
         g.setGradientFill (juce::ColourGradient (top, 0.0f, r.getY(), bottom, 0.0f, r.getBottom(), false));
         g.fillRoundedRectangle (r, panelRadius);
@@ -320,8 +322,8 @@ namespace Ui
     inline juce::Colour levelColour (float db)
     {
         struct Stop { float db; juce::uint32 c; };
-        static const Stop s[] = { { -60.0f, 0xff40286f }, { -36.0f, 0xff6239ab }, { -18.0f, 0xff8a52e6 }, { -9.0f, 0xffa673ff }, { -5.0f, 0xffceb0ff }, { 0.0f, 0xfff3eaff } };
-        if (db >= 0.0f) return juce::Colour (0xffff2b2b);
+        static const Stop s[] = { { -60.0f, 0xff560f20 }, { -36.0f, 0xff94142b }, { -18.0f, 0xffdc1f3a }, { -9.0f, 0xfff4475f }, { -5.0f, 0xffff93ae }, { 0.0f, 0xfffff3ec } };
+        if (db >= 0.0f) return Palette::warning;   // sopra lo zero: giallo, l'unico colore che non e' sangue
         if (db <= s[0].db) return juce::Colour (s[0].c);
         for (size_t i = 1; i < std::size (s); ++i)
             if (db < s[i].db) return juce::Colour (s[i - 1].c).interpolatedWith (juce::Colour (s[i].c), (db - s[i - 1].db) / (s[i].db - s[i - 1].db));
@@ -346,7 +348,7 @@ public:
         setColour (juce::ComboBox::arrowColourId, Palette::textDim);
         setColour (juce::Slider::trackColourId, Palette::textDim);
         setColour (juce::Slider::backgroundColourId, juce::Colour (0xff050304));
-        setColour (juce::Slider::thumbColourId, juce::Colour (0xfff5e9df));
+        setColour (juce::Slider::thumbColourId, juce::Colour (0xfffff3ec));
         setColour (juce::Slider::rotarySliderFillColourId, Palette::text);
         setColour (juce::Slider::rotarySliderOutlineColourId, juce::Colour (0xff050304));
         setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
@@ -443,7 +445,7 @@ public:
             p.startNewSubPath (tick.getX() + box * 0.24f, tick.getCentreY());
             p.lineTo (tick.getX() + box * 0.43f, tick.getBottom() - box * 0.27f);
             p.lineTo (tick.getRight() - box * 0.22f, tick.getY() + box * 0.27f);
-            g.setColour (juce::Colour (0xff140d0b));
+            g.setColour (juce::Colour (0xff120d0e));
             g.strokePath (p, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
         g.setColour (b.findColour (juce::ToggleButton::textColourId).withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.45f));
@@ -521,7 +523,7 @@ public:
                                      int, int, const juce::Image* icon, bool) override
     {
         const auto b = juce::Rectangle<float> (0.0f, 0.0f, (float) width, (float) height);
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff15121f), 0.0f, 0.0f, juce::Colour (0xff0d0b14), 0.0f, (float) height, false));
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff181516), 0.0f, 0.0f, juce::Colour (0xff0f0d0e), 0.0f, (float) height, false));
         g.fillRect (b);
         g.setGradientFill (juce::ColourGradient (Palette::violet.withAlpha (0.28f), (float) width * 0.8f, 0.0f, Palette::violet.withAlpha (0.0f), (float) width * 0.45f, (float) height * 2.0f, true));
         g.fillRect (b);
@@ -639,7 +641,7 @@ public:
         auto r = l.getLocalBounds().toFloat().reduced (0.5f);
         if (l.isBeingEdited())
         {
-            g.setColour (juce::Colour (0xff0b0910));
+            g.setColour (juce::Colour (0xff0c0b0b));
             g.fillRoundedRectangle (r, 5.0f);
             g.setColour (Palette::fireOrange);
             g.drawRoundedRectangle (r.reduced (0.5f), 5.0f, 1.2f);
@@ -693,7 +695,7 @@ public:
             // azione principale: fuoco pieno, senza riflessi
             const float br = down ? -0.1f : (hot ? 0.18f : 0.0f);
             auto tone = [br] (juce::Colour c) { return br < 0.0f ? c.darker (-br) : c.brighter (br); };
-            juce::ColourGradient fg (tone (juce::Colour (0xffffb02a)), r.getX(), r.getY(), tone (juce::Colour (0xffff5a1f)), r.getRight(), r.getBottom(), false);
+            juce::ColourGradient fg (tone (juce::Colour (0xffdc1f3a)), r.getX(), r.getY(), tone (juce::Colour (0xffa8152b)), r.getRight(), r.getBottom(), false);
             g.setGradientFill (fg);
             g.fillRoundedRectangle (r, radius);
         }
@@ -958,7 +960,7 @@ public:
             const float hot = Ui::soft (s, Ui::softHover, en && (dragging || s.isMouseOverOrDragging()));
             const float press = Ui::soft (s, Ui::softDown, dragging);
             const float capW = width < 48 ? 22.0f : 26.0f, cx = track.getCentreX();
-            g.setColour (juce::Colour (0xff060509));
+            g.setColour (juce::Colour (0xff070606));
             g.fillRoundedRectangle (track, 2.5f);
             g.setColour (Ui::hairline (0.11f));
             g.drawRoundedRectangle (track.expanded (0.5f), 3.0f, 1.0f);
@@ -972,7 +974,7 @@ public:
                     g.fillRoundedRectangle (fill.expanded (3.0f, 0.0f), 4.0f);
                 }
                 const float lum = 0.62f + 0.38f * jmaxf (light, hot);
-                juce::ColourGradient cg (juce::Colour (0xff8a3d14).withMultipliedBrightness (lum), 0.0f, track.getBottom(), Palette::fireOrange.interpolatedWith (juce::Colour (0xffffb357), light).withMultipliedBrightness (lum), 0.0f, track.getY(), false);
+                juce::ColourGradient cg (juce::Colour (0xff8a1428).withMultipliedBrightness (lum), 0.0f, track.getBottom(), Palette::fireOrange.interpolatedWith (juce::Colour (0xfff3637b), light).withMultipliedBrightness (lum), 0.0f, track.getY(), false);
                 cg.addColour (0.5, Palette::fireOrange.withMultipliedBrightness (lum));
                 g.setGradientFill (cg);
                 g.fillRoundedRectangle (fill, 1.5f);
@@ -997,10 +999,10 @@ public:
                 g.setColour (juce::Colours::black.withAlpha (0.20f));
                 g.fillRoundedRectangle (cap.expanded ((float) k * 0.8f).translated (0.0f, 1.0f), 4.0f + (float) k);
             }
-            g.setGradientFill (juce::ColourGradient (juce::Colour (0xff7d7391).brighter (0.12f * hot), 0.0f, cap.getY(), juce::Colour (0xff2a2438), 0.0f, cap.getBottom(), false));
+            g.setGradientFill (juce::ColourGradient (juce::Colour (0xff867e80).brighter (0.12f * hot), 0.0f, cap.getY(), juce::Colour (0xff2c2829), 0.0f, cap.getBottom(), false));
             g.fillRoundedRectangle (cap, 4.0f);
-            juce::ColourGradient face (juce::Colour (0xff544a68).brighter (0.10f * hot), 0.0f, cap.getY(), juce::Colour (0xff3d354e).brighter (0.10f * hot), 0.0f, cap.getBottom(), false);
-            face.addColour (0.5, juce::Colour (0xff2b2539));   // conca al centro, dove si appoggia il dito
+            juce::ColourGradient face (juce::Colour (0xff554f50).brighter (0.10f * hot), 0.0f, cap.getY(), juce::Colour (0xff3f3a3b).brighter (0.10f * hot), 0.0f, cap.getBottom(), false);
+            face.addColour (0.5, juce::Colour (0xff2d292a));   // conca al centro, dove si appoggia il dito
             g.setGradientFill (face);
             g.fillRoundedRectangle (cap.reduced (1.0f), 3.2f);
             const auto line = cap.withSizeKeepingCentre (capW - 7.0f, 2.0f);
@@ -1009,7 +1011,7 @@ public:
                 g.setColour (Palette::fireOrange.withAlpha (0.55f * hot));
                 g.fillRoundedRectangle (line.expanded (1.5f), 2.5f);
             }
-            g.setColour (en ? juce::Colour (0xfffff1de) : Palette::textDim);
+            g.setColour (en ? juce::Colour (0xfffff3ec) : Palette::textDim);
             g.fillRoundedRectangle (line, 1.0f);
             if (hot > 0.0f)
             {
@@ -1083,8 +1085,8 @@ public:
         }
         const float glow = jmaxf (Ui::lightOf (slider), hot);   // la luce segue l'audio, o la mano
         const auto full = arc (startAngle, endAngle);
-        g.setColour (juce::Colour (0xff060409)); g.strokePath (full, pen (tw + 2.0f));
-        g.setColour (juce::Colour (0xff2d2640)); g.strokePath (full, pen (tw));
+        g.setColour (juce::Colour (0xff060506)); g.strokePath (full, pen (tw + 2.0f));
+        g.setColour (juce::Colour (0xff322c2d)); g.strokePath (full, pen (tw));
         const bool bipolar = slider.getMinimum() < 0.0 && slider.getMaximum() > 0.0;
         const float from = bipolar ? startAngle + (float) slider.valueToProportionOfLength (0.0) * (endAngle - startAngle) : startAngle;
         const float lo = juce::jmin (from, ang), hi = juce::jmax (from, ang);
@@ -1094,7 +1096,7 @@ public:
             if (on)
             {
                 if (glow > 0.0f) { g.setColour (Palette::fireOrange.withAlpha (0.20f * glow)); g.strokePath (lit, pen (tw * 2.2f)); }
-                juce::ColourGradient grad (juce::Colour (bipolar ? 0xffffb866 : 0xffd96a14), c.x - rr, 0.0f, juce::Colour (0xffffb866), c.x + rr, 0.0f, false);   // stesso arancio a sinistra e a destra
+                juce::ColourGradient grad (juce::Colour (bipolar ? 0xfff47187 : 0xffd91435), c.x - rr, 0.0f, juce::Colour (0xfff47187), c.x + rr, 0.0f, false);   // stesso arancio a sinistra e a destra
                 grad.addColour (0.5, Palette::fireOrange);
                 g.setGradientFill (grad);
             }
@@ -1112,10 +1114,10 @@ public:
             const float bs = juce::jmin (R + 1.0f - rr, tw * 1.6f);
             if (glow > 0.0f)
             {
-                g.setGradientFill (juce::ColourGradient (juce::Colour (0xffffe6c4).withAlpha (0.85f * glow), tp.x, tp.y, Palette::fireOrange.withAlpha (0.0f), tp.x + bs, tp.y, true));
+                g.setGradientFill (juce::ColourGradient (juce::Colour (0xfffff3ec).withAlpha (0.85f * glow), tp.x, tp.y, Palette::fireOrange.withAlpha (0.0f), tp.x + bs, tp.y, true));
                 g.fillEllipse (juce::Rectangle<float> (bs * 2.0f, bs * 2.0f).withCentre (tp));
             }
-            g.setColour (juce::Colour (0xfffff6ea));
+            g.setColour (juce::Colour (0xfffff3ec));
             g.fillEllipse (juce::Rectangle<float> (tw * 0.75f, tw * 0.75f).withCentre (tp));
         }
         const float rc = R * 0.66f;
@@ -1125,14 +1127,14 @@ public:
             g.setColour (juce::Colours::black.withAlpha (0.18f));
             g.fillEllipse (cap.expanded ((float) k * 0.9f).translated (0.0f, R * 0.035f * (float) k));
         }
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff5a5070), c.x, cap.getY(), juce::Colour (0xff120e1a), c.x, cap.getBottom(), false));
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff67595b), c.x, cap.getY(), juce::Colour (0xff141112), c.x, cap.getBottom(), false));
         g.fillEllipse (cap);
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff332c43).brighter (0.10f * hot), c.x, cap.getY(), juce::Colour (0xff17131f), c.x, cap.getBottom(), false));
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff353132).brighter (0.10f * hot), c.x, cap.getY(), juce::Colour (0xff181616), c.x, cap.getBottom(), false));
         g.fillEllipse (cap.reduced (1.1f));
         if (hot > 0.0f) { g.setColour (Palette::fireOrange.withAlpha (0.55f * hot)); g.drawEllipse (cap.reduced (0.6f), 1.2f); }
         {
             juce::Path hand; hand.startNewSubPath (pt (rc * 0.42f, ang)); hand.lineTo (pt (rc * 0.80f, ang));
-            g.setColour (on ? juce::Colour (0xffffb357).brighter (0.3f * hot) : Palette::textDim.withAlpha (0.6f));
+            g.setColour (on ? juce::Colour (0xfff3637b).brighter (0.3f * hot) : Palette::textDim.withAlpha (0.6f));
             g.strokePath (hand, pen (juce::jmax (2.0f, R * 0.09f)));
         }
         if (slider.hasKeyboardFocus (false))
@@ -1164,7 +1166,7 @@ public:
         const bool hot = box.isMouseOver (true) && box.isEnabled();
         const float rad = juce::jmin (Ui::controlRadius, r.getHeight() * 0.34f);
         const float fHot = Ui::soft (box, Ui::softHover, hot);
-        glossyFill (g, r, rad, juce::Colour (0xff14121b).withMultipliedAlpha (box.isEnabled() ? 1.0f : 0.6f), fHot, 0.0f);
+        glossyFill (g, r, rad, juce::Colour (0xff161414).withMultipliedAlpha (box.isEnabled() ? 1.0f : 0.6f), fHot, 0.0f);
         g.setColour (Ui::hairline (0.11f).interpolatedWith (Palette::fireOrange.withAlpha (0.8f), fHot));
         g.drawRoundedRectangle (r.reduced (0.5f), rad, 1.0f);
         if (box.hasKeyboardFocus (true))

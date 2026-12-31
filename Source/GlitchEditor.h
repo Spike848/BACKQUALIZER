@@ -625,7 +625,7 @@ namespace AuditionFx
                 const float rad = 10.0f;
                 if (live) g.setGradientFill (ColourGradient (measureLight, 0, r.getY(), measureDeep, 0, r.getBottom(), false));
                 else if (lit) g.setGradientFill (ColourGradient (accentLight, 0, r.getY(), accentDeep, 0, r.getBottom(), false));
-                else g.setGradientFill (ColourGradient (Colour (hot ? 0xff332b47 : 0xff262036), 0, r.getY(), Colour (0xff15111f), 0, r.getBottom(), false));
+                else g.setGradientFill (ColourGradient (Colour (hot ? 0xff373233 : 0xff2a2526), 0, r.getY(), Colour (0xff171515), 0, r.getBottom(), false));
                 g.fillRoundedRectangle (r, rad);
                 g.setColour (chosen ? accentLight : outline.brighter (hot ? 0.4f : 0.1f)); g.drawRoundedRectangle (r, rad, chosen ? 1.8f : 1.0f);
                 if (hasKeyboardFocus (false)) PluginLook::focusRing (g, r.reduced (2.5f), rad - 2.0f);
@@ -961,7 +961,7 @@ namespace AuditionFx
                 const bool ghost = (am < 0.9999f && GlitchDsp::Engine::rank (b, roundToInt (ed.p.seed->get())) >= am) || (ed.view.solo != 0 && ed.view.solo != b.kind);
                 const float rad = jmin (11.0f, r.getWidth() * 0.4f), beats = (float) b.len / (float) sc().divs, k = ghost ? 0.30f : 1.0f;
                 Path box; box.addRoundedRectangle (r, rad);
-                g.setGradientFill (ColourGradient (Colour (live ? 0xff3a2470 : 0xff40250f).withAlpha (0.90f * k), 0, r.getY(), Colour (live ? 0xff1f1440 : 0xff221307).withAlpha (0.90f * k), 0, r.getBottom(), false));
+                g.setGradientFill (ColourGradient (Colour (live ? 0xff5b393f : 0xff400f17).withAlpha (0.90f * k), 0, r.getY(), Colour (live ? 0xff2b2224 : 0xff1d0c0f).withAlpha (0.90f * k), 0, r.getBottom(), false));
                 g.fillPath (box);
                 {
                     // forma dell'effetto lungo il blocco; l'altezza segue il mix
