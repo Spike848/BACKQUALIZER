@@ -1120,7 +1120,7 @@ void MainComponent::paint (Graphics& g)
         ga.createPath (titlePath);
     }
     g.setColour (Palette::text);
-    if (bar && logoTextVisible) g.fillPath (titlePath);
+    if (logoTextVisible && g.clipRegionIntersects (titlePath.getBounds().getSmallestIntegerContainer())) g.fillPath (titlePath);
 
     if (bar) for (int x : toolbarSeparators)
     {
@@ -1161,15 +1161,16 @@ void MainComponent::paint (Graphics& g)
 /** Progetto senza tracce: cosa fa il programma in tre passi, sopra i pulsanti per iniziare. */
 void MainComponent::paintEmptyProject (Graphics& g)
 {
+    // sotto il pannello, in mezzo il sangue, sopra i testi: solo il sangue cambia a ogni fotogramma
+    const auto key = emptyArea.toString() + " " + String (emptyAddButton.getY());
+    emptyUnder.draw (g, emptyArea, key, [this] (Graphics& ig) { Ui::drawPanel (ig, emptyArea.toFloat()); });
+    emptyVein.paint (g);
+    emptyAbove.draw (g, emptyArea, key, [this] (Graphics& ig) { paintEmptyText (ig); });
+}
+
+void MainComponent::paintEmptyText (Graphics& g)
+{
     const auto r = emptyArea.toFloat();
-    Ui::drawPanel (g, r);
-    {
-        Graphics::ScopedSaveState ss (g);
-        Path clip;
-        clip.addRoundedRectangle (r, Ui::panelRadius);
-        g.reduceClipRegion (clip);
-        emptyVein.paint (g);
-    }
     const float cx = r.getCentreX(), top = (float) emptyAddButton.getY();
     const bool steps = r.getHeight() > 330.0f && r.getWidth() > 560.0f;
     g.setColour (Palette::text);
@@ -1351,7 +1352,7 @@ void MainComponent::resized()
         line.removeFromLeft (gap);
         emptyOpenButton.setBounds (line);
         const float above = (float) (emptyAddButton.getY() - r.getY()) - (steps ? 222.0f : 84.0f);   // spazio sopra il titolo: ci batte il cuore
-        emptyVein.set (r, { .film = 13.0f, .drops = 1.8f, .heart = { (float) r.getWidth() * 0.5f, above * 0.56f }, .size = above > 70.0f ? jmin (110.0f, above * 0.62f) : 0.0f });
+        emptyVein.set (r, { .film = 13.0f, .drops = 1.8f, .heart = { (float) r.getWidth() * 0.5f, above * 0.56f }, .size = above > 70.0f ? jmin (110.0f, above * 0.62f) : 0.0f, .corner = Ui::panelRadius });
     }
     fxDragOverlay.setBounds (getLocalBounds());
     {
@@ -2962,7 +2963,7 @@ void MainComponent::timerCallback()
     // finestra nascosta nella tray o ridotta a icona: niente meter, il timer rallenta
     // lo stesso se e' coperta del tutto, su un altro desktop, o con schermo spento o PC bloccato (WindowActivity)
     const bool asLive = ! previewMode || benchLive;
-    if (! activity.hidden() && getTimerInterval() <= 34) vein.pace();   // stesso fotogramma dei meter: un ridisegno solo
+    if (! activity.hidden() && getTimerInterval() <= 34) Sangue::Vita::pace();   // stesso fotogramma dei meter: un ridisegno solo
     if (asLive && activity.hidden())
     {
         if (getTimerInterval() != 500) startTimer (500);

@@ -1768,10 +1768,12 @@ private:
     juce::TextButton emptyAddButton { "Aggiungi traccia" }, emptyOpenButton { "Apri un progetto" };   // progetto senza tracce
     juce::Rectangle<int> emptyArea;
     void paintEmptyProject (juce::Graphics&);
+    void paintEmptyText (juce::Graphics&);
     void updatePrimary();   // un solo pulsante pieno per volta: quello del prossimo passo da fare
     juce::Rectangle<int> noDeviceArea;
     bool showNoDeviceBanner = false;
     juce::TextButton addRowButton { "Aggiungi traccia" };
+    Sangue::Ready emptyUnder, emptyAbove;
     Sangue::Vita vein { *this }, emptyVein { *this };   // sangue della barra in alto (con il cuore al posto del logo) e del progetto vuoto
     juce::Image watermark, watermarkScaled;   // filigrana gia' alla dimensione di disegno
     juce::Image backdrop;                  // sfondo con le onde, disegnato una volta per dimensione

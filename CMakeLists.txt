@@ -35,12 +35,14 @@ target_sources(Backqualizer PRIVATE
     Source/Main.cpp
     Source/MainComponent.cpp
     Source/DarkTitleBar.cpp
-    Source/WinUtil.cpp)
+    Source/WinUtil.cpp
+    Source/Scheda.cpp)
 
 # Header VST2 open-source (FST, GPLv3) per ospitare plugin VST2
-target_include_directories(Backqualizer PRIVATE ThirdParty/FST)
+target_include_directories(Backqualizer PRIVATE ThirdParty/FST Source/Scheda)
 
 target_compile_definitions(Backqualizer PRIVATE
+    D3D11CreateDevice=schedaCrea   # Source/Scheda.cpp
     JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:Backqualizer,JUCE_PRODUCT_NAME>"
     JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:Backqualizer,JUCE_VERSION>"
     JUCE_PLUGINHOST_VST=1
