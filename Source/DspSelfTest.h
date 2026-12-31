@@ -1075,6 +1075,33 @@ namespace DspSelfTest
         return log;
     }
 
+    /** Rete della voce: tante righe insieme (mulAddRows) = una riga per volta (mulAdd), fino all'ultimo bit. */
+    inline String voiceNetRowsTest()
+    {
+        Random rnd (5);
+        int bad = 0, done = 0;
+        auto compare = [&] (auto simd)
+        {
+            using S = decltype (simd);
+            for (int out : { 8, 16, 24, 40, 48, 120, 240 }) for (int in : { 1, 5, 16, 80 }) for (int rows : { 1, 5, 6, 7, 24, 47 })
+            {
+                VoiceNet::detail::Mat m; m.init (in, out);
+                const int sx = in + 3, sy = out + 8;   // righe distanziate: gli spazi in mezzo non si toccano
+                std::vector<float> x ((size_t) (rows * sx)), a ((size_t) (rows * sy)), b;
+                for (auto* v : { &m.w, &x, &a }) for (auto& f : *v) f = rnd.nextFloat() - 0.5f;
+                b = a;
+                S::mulAddRows (m, rows, x.data(), sx, a.data(), sy);
+                for (int f = 0; f < rows; ++f) S::mulAdd (m.w.data(), m.pad, in, x.data() + f * sx, b.data() + f * sy);
+                ++done; if (std::memcmp (a.data(), b.data(), a.size() * sizeof (float)) != 0) ++bad;
+            }
+        };
+        compare (VoiceNet::detail::Base {});
+       #if VN_AVX2
+        if (VoiceNet::detail::hasAvx2()) compare (VoiceNet::detail::Avx2 {});
+       #endif
+        return "Righe insieme e una per volta: " + String (done) + " prove, diverse " + String (bad) + (bad == 0 ? "  ok\n" : "  <-- ERRORE\n");
+    }
+
     /** Restauro voce: bande ricostruite su una voce "al telefono", ritardo reale = dichiarato, valori validi, CPU. */
     inline String voiceRestoreTest();
     /** Togli riverbero: a Quantita' 0 esce l'ingresso ritardato della latenza dichiarata, blocchi diversi stesso suono,
@@ -1559,6 +1586,7 @@ namespace DspSelfTest
     inline String run()
     {
         if (SystemStats::getEnvironmentVariable ("BQ_DSP_ONLY", {}) == "glitch") return "== Voce a scatti ==\n" + GlitchSelfTest::run();
+        if (SystemStats::getEnvironmentVariable ("BQ_DSP_ONLY", {}) == "rete") return "== Rete della voce ==\n" + voiceNetRowsTest();
         String log;
         // avanzamento scritto subito accanto all'exe: se un test fa chiudere il programma si vede dove
         const File progress = File::getSpecialLocation (File::currentExecutableFile).getSiblingFile ("dsp-avanzamento.txt");
@@ -1598,7 +1626,7 @@ namespace DspSelfTest
         mark ("Autotune");
         log << "\n== Autotune ==\n" << pitchCorrectorTest();
         mark ("Restauro voce");
-        log << "\n== Restauro voce ==\n" << voiceRestoreTest() << "\n== Togli riverbero ==\n" << dereverbTest();
+        log << "\n== Rete della voce ==\n" << voiceNetRowsTest() << "\n== Restauro voce ==\n" << voiceRestoreTest() << "\n== Togli riverbero ==\n" << dereverbTest();
         mark ("Voce a scatti");
         log << "\n== Voce a scatti ==\n" << GlitchSelfTest::run();
         mark ("Creazione");

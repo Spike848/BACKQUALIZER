@@ -46,6 +46,9 @@ namespace VoiceNet
 
         struct Base
         {
+            /** Y[f] += W X[f] per tante righe f. */
+            static void mulAddRows (const Mat& m, int rows, const float* x, int sx, float* y, int sy)
+            { for (int f = 0; f < rows; ++f) mulAdd (m.w.data(), m.pad, m.in, x + f * sx, y + f * sy); }
             static void mulAdd (const float* w, int pad, int in, const float* x, float* y)
             {
                 for (int j = 0; j < in; ++j) { const float a = x[j]; if (a == 0.0f) continue; const float* q = w + j * pad; for (int i = 0; i < pad; ++i) y[i] += a * q[i]; }
@@ -64,6 +67,34 @@ namespace VoiceNet
        #if VN_AVX2
         struct Avx2
         {
+            /** Y[f] += W X[f] per tante righe f: i pesi si leggono una volta ogni sei righe. Stesse somme nello stesso ordine di mulAdd. */
+            VN_TARGET static void mulAddRows (const Mat& m, int rows, const float* x, int sx, float* y, int sy)
+            {
+                const int pad = m.pad, in = m.in; int f = 0;
+                for (; f + 6 <= rows; f += 6)
+                {
+                    const float* X = x + f * sx; float* Y = y + f * sy; int i = 0;
+                    for (; i + 16 <= pad; i += 16)
+                    {
+                        __m256 a[6], b[6]; for (int r = 0; r < 6; ++r) { a[r] = _mm256_loadu_ps (Y + r * sy + i); b[r] = _mm256_loadu_ps (Y + r * sy + i + 8); }
+                        __m256 a0=a[0],a1=a[1],a2=a[2],a3=a[3],a4=a[4],a5=a[5],b0=b[0],b1=b[1],b2=b[2],b3=b[3],b4=b[4],b5=b[5]; const float* q = m.w.data() + i;
+                        for (int j = 0; j < in; ++j, q += pad)
+                        {
+                            const __m256 u = _mm256_loadu_ps (q), v = _mm256_loadu_ps (q + 8); __m256 k;
+                            k = _mm256_broadcast_ss (X + j); a0 = _mm256_fmadd_ps (k, u, a0); b0 = _mm256_fmadd_ps (k, v, b0);
+                            k = _mm256_broadcast_ss (X + sx + j); a1 = _mm256_fmadd_ps (k, u, a1); b1 = _mm256_fmadd_ps (k, v, b1);
+                            k = _mm256_broadcast_ss (X + 2 * sx + j); a2 = _mm256_fmadd_ps (k, u, a2); b2 = _mm256_fmadd_ps (k, v, b2);
+                            k = _mm256_broadcast_ss (X + 3 * sx + j); a3 = _mm256_fmadd_ps (k, u, a3); b3 = _mm256_fmadd_ps (k, v, b3);
+                            k = _mm256_broadcast_ss (X + 4 * sx + j); a4 = _mm256_fmadd_ps (k, u, a4); b4 = _mm256_fmadd_ps (k, v, b4);
+                            k = _mm256_broadcast_ss (X + 5 * sx + j); a5 = _mm256_fmadd_ps (k, u, a5); b5 = _mm256_fmadd_ps (k, v, b5);
+                        }
+                        const __m256 A[6] { a0,a1,a2,a3,a4,a5 }, B[6] { b0,b1,b2,b3,b4,b5 }; for (int r = 0; r < 6; ++r) { _mm256_storeu_ps (Y + r * sy + i, A[r]); _mm256_storeu_ps (Y + r * sy + i + 8, B[r]); }
+                    }
+                    for (; i < pad; i += 8) for (int r = 0; r < 6; ++r)
+                    { __m256 a = _mm256_loadu_ps (Y + r * sy + i); const float* q = m.w.data() + i; for (int j = 0; j < in; ++j, q += pad) a = _mm256_fmadd_ps (_mm256_broadcast_ss (X + r * sx + j), _mm256_loadu_ps (q), a); _mm256_storeu_ps (Y + r * sy + i, a); }
+                }
+                for (; f < rows; ++f) mulAdd (m.w.data(), pad, in, x + f * sx, y + f * sy);
+            }
             VN_TARGET static void mulAdd (const float* w, int pad, int in, const float* x, float* y)
             {
                 int i = 0;
@@ -232,7 +263,7 @@ namespace VoiceNet
             const auto& q = *W; const int F = bands / 8;
             feat.assign ((size_t) (bands * nIn), 0.0f); prev = feat; x1.assign ((size_t) (bands / 2 * q.c1), 0.0f); x2.assign ((size_t) (bands / 4 * q.c2), 0.0f); x3.assign ((size_t) (F * q.c3), 0.0f);
             z = x3; y3 = x2; y2 = x1; y1.assign ((size_t) (bands * 16), 0.0f); tmp.assign ((size_t) (F * q.c3), 0.0f); mask.assign ((size_t) bands * 8, 0.0f);
-            hF.assign ((size_t) (F * q.h), 0.0f); state.assign (q.blocks.size(), std::vector<float> ((size_t) (F * q.h), 0.0f)); ga.assign ((size_t) (3 * q.h + 8), 0.0f); gb = ga; nrm.assign ((size_t) q.c3 + 8, 0.0f);
+            hF.assign ((size_t) (F * q.h), 0.0f); state.assign (q.blocks.size(), std::vector<float> ((size_t) (F * q.h), 0.0f)); gw = 3 * q.h + 8; gb.assign ((size_t) gw, 0.0f); gA.assign ((size_t) (F * gw), 0.0f); gB = gA;
            #if VN_AVX2
             avx = detail::hasAvx2();
            #endif
@@ -272,13 +303,16 @@ namespace VoiceNet
         static void prelu (float* x, int F, int C, const std::vector<float>& a) { for (int f = 0; f < F; ++f, x += C) for (int c = 0; c < C; ++c) x[c] = x[c] < 0.0f ? x[c] * a[(size_t) c] : x[c]; }
         static void bias (float* y, int F, int C, const std::vector<float>& b) { for (int f = 0; f < F; ++f, y += C) for (int c = 0; c < C; ++c) y[c] = b[(size_t) c]; }
         template <class S> static void down (const Weights::Conv& w, const float* x, int F, float* y)      // nucleo 5, passo 2
-        { for (int f = 0; f < F / 2; ++f) for (int k = 0; k < 5; ++k) { const int s = 2 * f + k - 2; if (s >= 0 && s < F) S::mulAdd (w.m[(size_t) k].w.data(), w.m[(size_t) k].pad, w.in, x + s * w.in, y + f * w.out); } }
+        { for (int k = 0; k < 5; ++k) { const int a = k < 2 ? 1 : 0, z = k > 3 ? F / 2 - 1 : F / 2; S::mulAddRows (w.m[(size_t) k], z - a, x + (2 * a + k - 2) * w.in, 2 * w.in, y + a * w.out, w.out); } }
         template <class S> static void up (const Weights::Conv& w, const float* x, int F, float* y)        // trasposta, nucleo 6, passo 2
-        { for (int f = 0; f < F; ++f) for (int k = 0; k < 6; ++k) { const int s = 2 * f + k - 2; if (s >= 0 && s < 2 * F) S::mulAdd (w.m[(size_t) k].w.data(), w.m[(size_t) k].pad, w.in, x + f * w.in, y + s * w.out); } }
+        { for (int k = 6; --k >= 0;) { const int a = k < 2 ? 1 : 0, z = k > 3 ? F - 1 : F; S::mulAddRows (w.m[(size_t) k], z - a, x + a * w.in, w.in, y + (2 * a + k - 2) * w.out, 2 * w.out); } }   // k al contrario: ogni uscita somma prima gli ingressi piu' bassi, come una riga per volta
         template <class S> static void skip (const Weights::Conv& w, const float* x, int F, float* y)       // y += K x + b
-        { for (int f = 0; f < F; ++f) { float* o = y + f * w.out; for (int c = 0; c < w.out; ++c) o[c] += w.b[(size_t) c]; S::mulAdd (w.m[0].w.data(), w.m[0].pad, w.in, x + f * w.in, o); } }
-        template <class S> void gruStep (const Weights::Gru& g, const float* x, float* s)
-        { std::copy (g.ba.begin(), g.ba.end(), ga.begin()); std::copy (g.bu.begin(), g.bu.end(), gb.begin()); S::mulAdd (g.a.w.data(), g.a.pad, g.in, x, ga.data()); S::mulAdd (g.u.w.data(), g.u.pad, g.h, s, gb.data()); S::gruStep (ga.data(), gb.data(), s, g.h); }
+        { for (int f = 0; f < F; ++f) { float* o = y + f * w.out; for (int c = 0; c < w.out; ++c) o[c] += w.b[(size_t) c]; } S::mulAddRows (w.m[0], F, x, w.in, y, w.out); }
+        /** Wx + b di tutte le righe insieme: non dipende dallo stato. */
+        template <class S> void gruIn (const Weights::Gru& g, const float* x, int F)
+        { for (int f = 0; f < F; ++f) std::copy (g.ba.begin(), g.ba.end(), gA.begin() + f * gw); S::mulAddRows (g.a, F, x, g.in, gA.data(), gw); }
+        template <class S> void gruStep (const Weights::Gru& g, const float* a, float* s)
+        { std::copy (g.bu.begin(), g.bu.end(), gb.begin()); S::mulAdd (g.u.w.data(), g.u.pad, g.h, s, gb.data()); S::gruStep (a, gb.data(), s, g.h); }
         static void norm (const Weights::Ln& l, const float* x, int C, float* y)
         { float m = 0.0f, v = 0.0f; for (int c = 0; c < C; ++c) m += x[c]; m /= (float) C; for (int c = 0; c < C; ++c) v += (x[c] - m) * (x[c] - m); const float k = 1.0f / std::sqrt (v / (float) C + 1.0e-5f); for (int c = 0; c < C; ++c) y[c] = (x[c] - m) * k * l.g[(size_t) c] + l.b[(size_t) c]; }
 
@@ -293,25 +327,26 @@ namespace VoiceNet
             {
                 const auto& k = q.blocks[b]; float *nz = tmp.data(), s[256] {};
                 for (int f = 0; f < F; ++f) norm (k.fn, z.data() + f * C, C, nz + f * C);
-                for (int f = 0; f < F; ++f) { gruStep<S> (k.ff, nz + f * C, s); std::copy (s, s + h2, hF.data() + f * H); }
+                gruIn<S> (k.ff, nz, F); for (int f = 0; f < F; ++f) { gruStep<S> (k.ff, gA.data() + f * gw, s); std::copy (s, s + h2, hF.data() + f * H); }
                 std::fill (s, s + h2, 0.0f);
-                for (int f = F; --f >= 0;) { gruStep<S> (k.fb, nz + f * C, s); std::copy (s, s + h2, hF.data() + f * H + h2); }
-                for (int f = 0; f < F; ++f) { float* o = z.data() + f * C; for (int c = 0; c < C; ++c) o[c] += k.fl.b[(size_t) c]; S::mulAdd (k.fl.m.w.data(), k.fl.m.pad, H, hF.data() + f * H, o); }
-                for (int f = 0; f < F; ++f)
-                {
-                    float *o = z.data() + f * C, *st = state[b].data() + f * H; norm (k.tn, o, C, nrm.data()); gruStep<S> (k.t, nrm.data(), st);
-                    for (int c = 0; c < C; ++c) o[c] += k.tl.b[(size_t) c]; S::mulAdd (k.tl.m.w.data(), k.tl.m.pad, H, st, o);
-                }
+                gruIn<S> (k.fb, nz, F); for (int f = F; --f >= 0;) { gruStep<S> (k.fb, gA.data() + f * gw, s); std::copy (s, s + h2, hF.data() + f * H + h2); }
+                for (int f = 0; f < F; ++f) { float* o = z.data() + f * C; for (int c = 0; c < C; ++c) o[c] += k.fl.b[(size_t) c]; } S::mulAddRows (k.fl.m, F, hF.data(), H, z.data(), C);
+                // nel tempo ogni riga ha il suo stato: anche Uh si fa per tutte insieme
+                for (int f = 0; f < F; ++f) { norm (k.tn, z.data() + f * C, C, nz + f * C); std::copy (k.t.bu.begin(), k.t.bu.end(), gB.begin() + f * gw); }
+                gruIn<S> (k.t, nz, F); S::mulAddRows (k.t.u, F, state[b].data(), H, gB.data(), gw);
+                for (int f = 0; f < F; ++f) { S::gruStep (gA.data() + f * gw, gB.data() + f * gw, state[b].data() + f * H, H); float* o = z.data() + f * C; for (int c = 0; c < C; ++c) o[c] += k.tl.b[(size_t) c]; }
+                S::mulAddRows (k.tl.m, F, state[b].data(), H, z.data(), C);
             }
             skip<S> (q.k3, x3.data(), F, z.data());
             bias (y3.data(), 2 * F, q.c2, q.d3.b); up<S> (q.d3, z.data(), F, y3.data()); prelu (y3.data(), 2 * F, q.c2, q.g3); skip<S> (q.k2, x2.data(), 2 * F, y3.data());
             bias (y2.data(), 4 * F, q.c1, q.d2.b); up<S> (q.d2, y3.data(), 2 * F, y2.data()); prelu (y2.data(), 4 * F, q.c1, q.g2); skip<S> (q.k1, x1.data(), 4 * F, y2.data());
             bias (y1.data(), bands, 16, q.d1.b); up<S> (q.d1, y2.data(), 4 * F, y1.data()); prelu (y1.data(), bands, 16, q.g1);
-            for (int f = 0; f < bands; ++f) { float* o = mask.data() + f * 8; std::copy (q.out.b.begin(), q.out.b.begin() + 8, o); S::mulAdd (q.out.m[0].w.data(), q.out.m[0].pad, 16, y1.data() + f * 16, o); }
+            for (int f = 0; f < bands; ++f) { float* o = mask.data() + f * 8; std::copy (q.out.b.begin(), q.out.b.begin() + 8, o); }
+            S::mulAddRows (q.out.m[0], bands, y1.data(), 16, mask.data(), 8);
         }
 
         std::shared_ptr<const Weights> W; int nIn;
-        std::vector<float> feat, prev, x1, x2, x3, z, y3, y2, y1, tmp, mask, hF, ga, gb, nrm; std::vector<std::vector<float>> state;
+        std::vector<float> feat, prev, x1, x2, x3, z, y3, y2, y1, tmp, mask, hF, gb, gA, gB; std::vector<std::vector<float>> state; int gw = 0;   // gA, gB: una riga di gw valori per banda
         double lev = 0.0, levW = 0.0; float P[bands] {}, gainIn = 1.0f; bool avx = false;
     };
 
