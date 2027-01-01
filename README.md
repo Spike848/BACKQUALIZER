@@ -5,10 +5,10 @@
 <h1 align="center">BACKQUALIZER</h1>
 
 <p align="center">
-  <a href="https://github.com/Spike848/BACKQUALIZER/releases/latest"><img src="https://img.shields.io/github/v/release/Spike848/BACKQUALIZER?style=flat-square&color=ff7a1a&label=versione" alt="versione"></a>
-  <a href="#inizia"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-8b5cf6?style=flat-square" alt="Windows 10 / 11"></a>
-  <img src="https://img.shields.io/badge/plugin-VST2%20%7C%20VST3-ff7a1a?style=flat-square" alt="VST2 e VST3">
-  <img src="https://img.shields.io/badge/effetti%20integrati-20-8b5cf6?style=flat-square" alt="20 effetti integrati">
+  <a href="https://github.com/Spike848/BACKQUALIZER/releases/latest"><img src="https://img.shields.io/github/v/release/Spike848/BACKQUALIZER?style=flat-square&color=d4122e&label=versione" alt="versione"></a>
+  <a href="#inizia"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-8a0f22?style=flat-square" alt="Windows 10 / 11"></a>
+  <img src="https://img.shields.io/badge/plugin-VST2%20%7C%20VST3-d4122e?style=flat-square" alt="VST2 e VST3">
+  <img src="https://img.shields.io/badge/effetti%20integrati-20-8a0f22?style=flat-square" alt="20 effetti integrati">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licenza-AGPLv3-555555?style=flat-square" alt="licenza AGPLv3"></a>
 </p>
 
@@ -28,10 +28,12 @@
 <p align="center">
   <img src="assets/gif/mixer.gif" alt="BACKQUALIZER in funzione: tracce in colonne con i meter, analizzatore di spettro al centro e catena effetti in basso" width="100%">
   <br>
-  <sub><b>Arancio</b> è quello che regoli tu. <b>Viola</b> è quello che il programma sente. In silenzio, tutto si calma.</sub>
+  <sub><b>Rosso</b> è quello che regoli tu. <b>Rosa chiaro</b> è quello che il programma sente. Il sangue cola mentre suoni; in silenzio, tutto si calma.</sub>
 </p>
 
 ## Guardalo suonare
+
+Dalla 1.4.0 è nero e sangue: un cuore anatomico batte con la tua voce e il sangue cola dai pannelli. Si ferma da solo quando non succede niente, e sta fermo se hai spento le animazioni di Windows.
 
 <table>
   <tr>
@@ -118,7 +120,8 @@ L'eseguibile è in `build/Backqualizer_artefacts/Release/`. Note tecniche e stor
 BACKQUALIZER è distribuito con licenza **GNU AGPLv3** (vedi [LICENSE](LICENSE)).
 
 Usa il framework [JUCE](https://juce.com) (AGPLv3), gli header VST2 open source [FST](https://git.iem.at/zmoelnig/FST) (GPLv3, in `ThirdParty/FST`),
-[DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT/Apache) e [RNNoise](https://github.com/xiph/rnnoise) (BSD-3).
+[DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT/Apache), [RNNoise](https://github.com/xiph/rnnoise) (BSD-3)
+e parti della libreria del linguaggio [Blood](https://blood-lang.org), con cui è dipinto il sangue (licenze in `ThirdParty/blood/LICENZE.txt`).
 
 Le reti di Togli riverbero, Voce rapida e Restauro voce sono state addestrate per questo programma con queste registrazioni:
 [VCTK](https://datashare.ed.ac.uk/handle/10283/3443) (Yamagishi, Veaux, MacDonald), [VocalSet](https://zenodo.org/records/1193957) (Wilkins, Seetharaman, Wahl, Pardo)
