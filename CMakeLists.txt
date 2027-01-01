@@ -27,7 +27,7 @@ juce_add_gui_app(Backqualizer
     NEEDS_WEB_BROWSER FALSE
     NEEDS_CURL FALSE)
 
-juce_add_binary_data(BackqualizerData SOURCES Resources/logo.png Resources/tray.png)
+juce_add_binary_data(BackqualizerData SOURCES Resources/logo.png Resources/tray.png Resources/cuore.png)
 
 juce_generate_juce_header(Backqualizer)
 

@@ -507,6 +507,7 @@ void TrackRow::paint (Graphics& g)
     const float rad = Ui::stripRadius;
     g.setColour (Colour (track.isMaster ? 0xf41e1a1b : 0xf4181516).interpolatedWith (Colour (0xf4252122), 0.35f * hover));
     g.fillRoundedRectangle (r, rad);
+    Sangue::dried (g, r, track.isMaster ? 5.6f : 4.8f, rad, 0.95f, 3.8f);
     if (selected > 0.0f)
     {
         g.setGradientFill (ColourGradient (accent.withAlpha (0.13f * selected), 0.0f, r.getY(), accent.withAlpha (0.0f), 0.0f, r.getY() + 110.0f, false));
@@ -920,7 +921,7 @@ MainComponent::MainComponent()
     for (auto* b : { &emptyAddButton, &emptyOpenButton }) { b->getProperties().set ("bq.bar", true); addChildComponent (b); }
 
     {
-        auto src = ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+        auto src = ImageCache::getFromMemory (BinaryData::cuore_png, BinaryData::cuore_pngSize);
         if (src.isValid())
         {
             // filigrana opaca già miscelata con lo sfondo (niente alpha parziale = niente artefatti)
@@ -1097,6 +1098,7 @@ void MainComponent::renderBackdrop (float px)
     g.setColour (Ui::hairline (0.08f));
     g.fillRect (1.0f, (float) toolbarHeight - 1.0f, w - 2.0f, 1.0f);
     g.fillRect (1.0f, h - (float) statusBarHeight, w - 2.0f, 1.0f);
+    Sangue::dried (g, { 0.0f, 0.0f, w, h }, 0.0f, 0.0f, 0.95f, 6.0f);   // la pozza in fondo alla finestra
 }
 
 void MainComponent::paint (Graphics& g)
@@ -1163,7 +1165,7 @@ void MainComponent::paintEmptyProject (Graphics& g)
 {
     // sotto il pannello, in mezzo il sangue, sopra i testi: solo il sangue cambia a ogni fotogramma
     const auto key = emptyArea.toString() + " " + String (emptyAddButton.getY());
-    emptyUnder.draw (g, emptyArea, key, [this] (Graphics& ig) { Ui::drawPanel (ig, emptyArea.toFloat()); });
+    emptyUnder.draw (g, emptyArea, key, [this] (Graphics& ig) { Ui::drawPanel (ig, emptyArea.toFloat(), Colour (0xf01c1919), Colour (0xf0110f0f), false); });
     emptyVein.paint (g);
     emptyAbove.draw (g, emptyArea, key, [this] (Graphics& ig) { paintEmptyText (ig); });
 }
@@ -1220,7 +1222,7 @@ void MainComponent::updatePrimary()
 void MainComponent::resized()
 {
     updatePrimary();
-    vein.set ({ 0, 0, getWidth(), toolbarHeight - 1 }, { .film = 5.0f, .drops = 0.9f, .heart = { 23.0f, 22.0f }, .size = 30.0f, .floor = (float) toolbarHeight - 1.0f, .cell = 1.0f });
+    vein.set ({ 0, 0, getWidth(), toolbarHeight - 1 }, { .film = 7.0f, .drops = 1.8f, .heart = { 22.0f, 23.0f }, .size = 31.0f, .floor = (float) toolbarHeight - 1.0f, .cell = 1.0f });
     auto r = getLocalBounds();
     auto top = r.removeFromTop (toolbarHeight).reduced (margin, 6);
 
@@ -1352,7 +1354,7 @@ void MainComponent::resized()
         line.removeFromLeft (gap);
         emptyOpenButton.setBounds (line);
         const float above = (float) (emptyAddButton.getY() - r.getY()) - (steps ? 222.0f : 84.0f);   // spazio sopra il titolo: ci batte il cuore
-        emptyVein.set (r, { .film = 13.0f, .drops = 1.8f, .heart = { (float) r.getWidth() * 0.5f, above * 0.56f }, .size = above > 70.0f ? jmin (110.0f, above * 0.62f) : 0.0f, .corner = Ui::panelRadius });
+        emptyVein.set (r, { .film = 16.0f, .drops = 3.0f, .heart = { (float) r.getWidth() * 0.5f, above * 0.60f }, .size = above > 70.0f ? jmin (190.0f, above * 0.70f) : 0.0f, .pool = 16.0f, .corner = Ui::panelRadius });
     }
     fxDragOverlay.setBounds (getLocalBounds());
     {

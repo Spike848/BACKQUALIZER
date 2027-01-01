@@ -597,7 +597,7 @@ namespace AuditionFx
             g.fillRect (r);
         }
 
-        /** Il cuore della finestra: un cuore di puntini che si gira piano, uno di sangue in mezzo che batte con l'audio. */
+        /** Il cuore della finestra: un guscio di puntini che si gira piano, dentro il cuore di sangue che batte con l'audio. */
         static void drawOrb (Graphics& g, Rectangle<float> area, float phase, float lv, float lvIn)
         {
             const auto accent = Palette::accent;
@@ -607,24 +607,29 @@ namespace AuditionFx
             const float kick = std::exp (-beat * 7.0f) * (0.25f + 0.75f * lv);   // lo stesso colpo muove puntini e alone
             g.setGradientFill (ColourGradient (accent.withAlpha (0.05f + 0.22f * lv + 0.10f * kick), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.45f, c.y, true));
             g.fillEllipse (Rectangle<float> (R * 2.9f, R * 2.9f).withCentre (c));
-            // puntini sparsi su una sfera, tirata a forma di cuore
+            // puntini sparsi sulla superficie del cuore, un poco staccati
             struct Pt { float x, y, z, s; };
             static const std::vector<Pt> pts = []
             {
                 std::vector<Pt> v; Random rnd (4242);
-                const int n = 1100;
-                for (int i = 0; i < n; ++i)
+                for (const auto& t : Sangue::tubes)
                 {
-                    const float y = 1.0f - 2.0f * ((float) i + 0.5f) / (float) n, rad = std::sqrt (1.0f - y * y), th = 2.39996323f * (float) i;
-                    const float x = std::cos (th) * rad, out = 0.94f + 0.16f * std::pow (rnd.nextFloat(), 2.0f);
-                    v.push_back ({ 0.98f * x * out, (0.92f * y - 0.55f * std::sqrt (std::abs (x)) + 0.26f) * out, 0.6f * std::sin (th) * rad * out, rnd.nextFloat() });
+                    const float dx = t.x1 - t.x0, dy = t.y1 - t.y0, len = jmax (0.001f, std::sqrt (dx * dx + dy * dy)), wide = jmax (t.r0, t.r1);
+                    for (int i = 0, n = roundToInt (640.0f * wide * (len + wide)) + 12; i < n; ++i)
+                    {
+                        // un punto attorno al tubo, che ai capi si chiude tondo
+                        const float along = rnd.nextFloat() * (len + 2.0f * wide) - wide, u = jlimit (0.0f, 1.0f, along / len), a = rnd.nextFloat() * MathConstants<float>::twoPi;
+                        const float over = along < 0.0f ? -along : jmax (0.0f, along - len), rad = t.r0 + (t.r1 - t.r0) * u;
+                        const float ring = std::sqrt (jmax (0.0f, rad * rad - over * over)) + 0.035f, side = std::cos (a) * ring;
+                        v.push_back ({ (t.x0 + dx * along / len - dy / len * side) * 1.12f, (t.y0 + dy * along / len + dx / len * side + 0.10f) * 1.12f, t.z + std::sin (a) * ring, rnd.nextFloat() });
+                    }
                 }
                 return v;
             }();
             const float yaw = 0.55f * std::sin (phase * 0.35f), cy = std::cos (yaw), sy = std::sin (yaw);
             for (auto& p : pts)
             {
-                const float x = p.x * cy + p.z * sy, z = -p.x * sy + p.z * cy, depth = jlimit (0.0f, 1.0f, (z + 0.8f) / 1.6f);
+                const float x = p.x * cy + p.z * sy, z = -p.x * sy + p.z * cy, depth = jlimit (0.0f, 1.0f, (z + 0.45f) / 0.9f);
                 const float rr = R * (0.90f + 0.10f * kick + lv * 0.05f * std::sin (phase * 5.0f + p.s * 40.0f));
                 const float sz = 1.0f + 1.4f * depth;
                 g.setColour ((p.s > 0.86f ? Sangue::bone : p.s > 0.5f ? Sangue::kick : Sangue::blood).withAlpha ((0.14f + 0.62f * depth) * (0.55f + 0.45f * lv)));
@@ -647,7 +652,7 @@ namespace AuditionFx
                     g.setGradientFill (grad); g.strokePath (lit, pen (tw));
                 }
             }
-            Sangue::heart (g, c.translated (0.0f, R * 0.04f), R * 0.86f, beat, lv);
+            Sangue::heart (g, c.translated (0.0f, R * 0.10f), R * 1.12f, beat, lv);
         }
 
         static PluginLook& get() { static PluginLook l; return l; }
