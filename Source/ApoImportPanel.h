@@ -82,7 +82,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         using namespace juce;
-        g.fillAll (Dlg::bg);
+        Dlg::drawWindow (g, getLocalBounds());
         Dlg::drawField (g, listArea);
         Dlg::drawField (g, graphArea);
         if (program == nullptr)

@@ -498,6 +498,16 @@ void TrackRow::refreshPresets()
 
 void TrackRow::paint (Graphics& g)
 {
+    static const Identifier selId ("bq.sSel");
+    const float hover = Ui::soft (*this, Ui::softHover, hovered), selected = Ui::soft (*this, selId, owner.isSelected (&track));
+    if ((hover > 0.0f && hover < 1.0f) || (selected > 0.0f && selected < 1.0f) || ! Sangue::onWholePixels (g, *this)) { paintColumn (g); return; }
+    column.draw (g, getLocalBounds(), track.name + (hover > 0.0f ? "h" : "-") + (selected > 0.0f ? "s" : "-") + (silenced ? "m" : "-") + (shownAsleep ? "z" : "-") + (inMissing ? "i" : "-") + (outMissing ? "o" : "-")
+                                          + headIcon.toString() + inCaption.toString() + outCaption.toString() + panCaption.toString(), [this] (Graphics& ig) { paintColumn (ig); });
+}
+
+/** Il fondo della colonna: cambia di rado, i meter sopra si muovono sempre. */
+void TrackRow::paintColumn (Graphics& g)
+{
     // colonna piatta con bordo neutro: bordo colorato e luce solo per quella scelta (arancio, viola per il master)
     const auto r = getLocalBounds().toFloat().reduced ((float) inset);
     static const Identifier selId ("bq.sSel");
@@ -1350,11 +1360,13 @@ void MainComponent::resized()
         const bool steps = r.getHeight() > 330 && r.getWidth() > 560;   // come paintEmptyProject
         const int bw = 178, bw2 = 158, gap = 10;
         Rectangle<int> line (r.getCentreX() - (bw + gap + bw2) / 2, r.getCentreY() + (steps ? 84 : 14), bw + gap + bw2, 36);
+        // finestra bassa: i testi scendono finche' sopra c'e' posto per il cuore
+        if (steps) line.setY (jmax (line.getY(), jmin (r.getY() + 222 + 96, r.getBottom() - 36 - 30)));
         emptyAddButton.setBounds (line.removeFromLeft (bw));
         line.removeFromLeft (gap);
         emptyOpenButton.setBounds (line);
         const float above = (float) (emptyAddButton.getY() - r.getY()) - (steps ? 222.0f : 84.0f);   // spazio sopra il titolo: ci batte il cuore
-        emptyVein.set (r, { .film = 16.0f, .drops = 3.0f, .heart = { (float) r.getWidth() * 0.5f, above * 0.60f }, .size = above > 70.0f ? jmin (190.0f, above * 0.70f) : 0.0f, .pool = 16.0f, .corner = Ui::panelRadius });
+        emptyVein.set (r, { .film = 16.0f, .drops = 3.0f, .heart = { (float) r.getWidth() * 0.5f, above * 0.60f }, .size = above > 56.0f ? jmin (190.0f, above * 0.70f) : 0.0f, .pool = 16.0f, .corner = Ui::panelRadius });
     }
     fxDragOverlay.setBounds (getLocalBounds());
     {

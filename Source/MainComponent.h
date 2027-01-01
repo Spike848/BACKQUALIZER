@@ -768,6 +768,8 @@ private:
     bool silenced = false, shownAsleep = false, hovered = false;
     void updateHover();
     void paintVeil (juce::Graphics&, float amount);
+    void paintColumn (juce::Graphics&);
+    Sangue::Ready column;   // il fondo gia' dipinto
     /** Clic in qualsiasi punto della riga (anche sui controlli): la traccia diventa quella selezionata. */
     struct SelectOnClick : juce::MouseListener
     {
@@ -1248,6 +1250,8 @@ public:
         DarkTitleBar::applySecondary (*this);
     }
     ~SimpleWindow() override { clearContentComponent(); setLookAndFeel (nullptr); }
+
+    void paint (juce::Graphics& g) override { Dlg::drawWindow (g, getLocalBounds()); }
 
     void closeButtonPressed() override { if (onClose) onClose(); }
     /** Esc chiude, come la X. Rimandato: chiudere distrugge la finestra che sta ancora gestendo il tasto. */

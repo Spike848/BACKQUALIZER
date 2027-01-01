@@ -489,6 +489,7 @@ namespace AuditionFx
                 const auto s = col[selBand].box.toFloat();
                 g.setGradientFill (ColourGradient (Colour (0xff262324), 0, s.getY(), Colour (0xff181516), 0, s.getBottom(), false));
                 g.fillRoundedRectangle (s, 14.0f);
+                Sangue::dried (g, s, 4.6f, 14.0f, 0.95f, 3.8f);
                 g.setColour (Palette::accent.withAlpha (0.8f)); g.drawRoundedRectangle (s.reduced (0.7f), 13.5f, 1.4f);
             }
             for (int k = 0; k < MultibandCompressor::numBands; ++k)
@@ -2108,6 +2109,7 @@ namespace AuditionFx
                 {
                     g.setGradientFill (ColourGradient (accent.withAlpha (0.20f), 0, c.getY(), accent.withAlpha (0.05f), 0, c.getBottom(), false));
                     g.fillRoundedRectangle (c, 8.0f);
+                    Sangue::dried (g, c, 4.6f, 8.0f, 0.95f, 3.8f);
                     g.setColour (accent.withAlpha (0.75f)); g.drawRoundedRectangle (c.reduced (0.7f), 7.5f, 1.3f);
                     // linguetta che unisce la scheda al pannello dei suoi controlli
                     Path tri; const float x = c.getCentreX(), y = c.getBottom() + 1.0f;
@@ -2154,6 +2156,7 @@ namespace AuditionFx
             g.fillRoundedRectangle (t.body, 14.0f);
             g.setTiledImageFill (PluginLook::noiseTexture(), 0, 0, 0.4f);
             g.fillRoundedRectangle (t.body, 14.0f);
+            Sangue::dried (g, t.body, 4.6f, 14.0f, 0.95f, 3.8f);
             g.setColour (outline); g.drawRoundedRectangle (t.body.reduced (0.5f), 14.0f, 1.0f);
             // etichetta di carta con tre righe di colore (ambra, arancio, viola)
             g.setGradientFill (ColourGradient (Colour (0xffe8c8cd), t.label.getX(), t.label.getY(), Colour (0xffa5636e), t.label.getRight(), t.label.getBottom(), false));

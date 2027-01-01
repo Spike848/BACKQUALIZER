@@ -18,7 +18,7 @@ namespace DarkTitleBar
     inline void applySecondary (juce::Component& window)
     {
         if (auto* peer = window.getPeer())
-            bqSetDarkTitleBar (peer->getNativeHandle(), 0x0d0b13, 0x352f45);
+            bqSetDarkTitleBar (peer->getNativeHandle(), 0x0f0d0d, 0x4a1c26);
     }
     /** Una volta sola per ogni finestra vera di Windows. */
     inline void roundPopup (juce::Component& window)
@@ -28,6 +28,6 @@ namespace DarkTitleBar
         const auto id = (juce::int64) (juce::pointer_sized_int) peer->getNativeHandle();
         if ((juce::int64) window.getProperties()["bq.round"] == id) return;
         window.getProperties().set ("bq.round", id);
-        bqRoundPopup (peer->getNativeHandle(), 0x3d364e);
+        bqRoundPopup (peer->getNativeHandle(), 0x4a1c26);
     }
 }

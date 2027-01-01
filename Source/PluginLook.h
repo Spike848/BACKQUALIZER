@@ -189,6 +189,57 @@ namespace AuditionFx
         /** Raggio dell'anello luminoso (anche per le scintille). R = meta' del cerchio meno un pixel. */
         static float ringRadius (float R) { return R * 0.845f; }
 
+        /** Le parti ferme di una manopola, tenute pronte in un'immagine: con l'audio si ridisegnano solo le luci e l'indice.
+            Mentre il valore cambia si disegna direttamente: l'immagine si fa quando lo stesso aspetto serve di nuovo. */
+        struct Still : ReferenceCountedObject { Sangue::Ready ready; String seen; };
+        template <typename Paint> static void drawStill (Graphics& g, Slider& s, bool on, bool hot, Paint&& paint)
+        {
+            static const Identifier id ("bq.still"), nameId ("bq.name");
+            auto& pr = s.getProperties();
+            auto* still = dynamic_cast<Still*> (pr[id].getObject());
+            if (still == nullptr) { still = new Still(); pr.set (id, var (still)); }
+            const auto key = s.getTextFromValue (s.getValue()) + (on ? "|1" : "|0") + (hot ? "1|" : "0|") + pr[nameId].toString();
+            const bool again = still->seen == key;
+            still->seen = key;
+            if (again && Sangue::onWholePixels (g, s)) still->ready.draw (g, s.getLocalBounds(), key, paint);
+            else paint (g);
+        }
+        static void paintKnobBody (Graphics& g, Slider& s, Rectangle<float> b, Rectangle<float> circle, const Path& full, bool on, bool hot)
+        {
+            using namespace Palette;
+            const auto c = circle.getCentre();
+            const float R = circle.getWidth() * 0.5f - 1.0f, tw = jmax (3.0f, R * 0.105f);
+            auto pen = [] (float t) { return PathStrokeType (t, PathStrokeType::curved, PathStrokeType::rounded); };
+            g.setColour (Colour (0xff060506)); g.strokePath (full, pen (tw + 2.4f));
+            g.setColour (Colour (0xff292526)); g.strokePath (full, pen (tw));
+            // tappo: disco scuro satinato con ombra, riflesso in alto e indice che gira
+            const float rc = R * 0.68f;
+            const auto cap = Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c);
+            for (int k = 3; k > 0; --k)
+            {
+                g.setColour (Colours::black.withAlpha (0.16f));
+                g.fillEllipse (cap.expanded ((float) k * 1.2f).translated (0.0f, R * 0.03f * (float) k));
+            }
+            g.setGradientFill (ColourGradient (Colour (0xff474243), c.x, cap.getY(), Colour (0xff141112), c.x, cap.getBottom(), false));
+            g.fillEllipse (cap);
+            g.setGradientFill (ColourGradient (Colour (0xff2e2a2a), c.x, cap.getY(), Colour (0xff171415), c.x, cap.getBottom(), false));
+            g.fillEllipse (cap.reduced (jmax (1.2f, R * 0.035f)));
+            if (hot && on) { g.setColour (accent.withAlpha (0.5f)); g.drawEllipse (cap.reduced (0.6f), 1.2f); }
+            // valore dentro al tappo, nome sotto la manopola
+            const auto name = s.getProperties()["bq.name"].toString();
+            const float vh = jlimit (8.0f, 30.0f, rc * 0.40f);
+            auto vr = Rectangle<float> (rc * 1.52f, vh + 2.0f).withCentre (c);
+            drawValue (g, s.getTextFromValue (s.getValue()), vr, vh, on ? Colour (0xfffff3ec) : textDim, 0.0f);
+            if (name.isNotEmpty())
+            {
+                g.setColour (on ? text.withAlpha (0.85f) : textDim);
+                Font f (captionFont (s.getProperties().contains ("bq.big")));
+                if (const float nw = GlyphArrangement::getStringWidth (f, name); nw > b.getWidth()) f.setHorizontalScale (jmax (0.7f, b.getWidth() / nw));
+                g.setFont (f);
+                g.drawSingleLineText (name, roundToInt (b.getCentreX()), roundToInt (circle.getBottom()) + 14, Justification::horizontallyCentred);
+            }
+        }
+
         void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider& s) override
         {
             using namespace Palette;
@@ -215,9 +266,8 @@ namespace AuditionFx
             const float rr = ringRadius (R), tw = jmax (3.0f, R * 0.105f);
             auto arc = [&] (float f, float t) { Path p; p.addCentredArc (c.x, c.y, rr, rr, 0.0f, f, t, true); return p; };
             auto pen = [] (float t) { return PathStrokeType (t, PathStrokeType::curved, PathStrokeType::rounded); };
-            const auto full = arc (a0, a1);
-            g.setColour (Colour (0xff060506)); g.strokePath (full, pen (tw + 2.4f));
-            g.setColour (Colour (0xff292526)); g.strokePath (full, pen (tw));
+            const float rc = R * 0.68f;
+            drawStill (g, s, on, hot, [&] (Graphics& still) { paintKnobBody (still, s, b, circle, arc (a0, a1), on, hot); });
             float from = a0;
             const bool bipolar = s.getMinimum() < 0.0 && s.getMaximum() > 0.0;
             if (bipolar) from = a0 + (float) s.valueToProportionOfLength (0.0) * (a1 - a0);
@@ -254,19 +304,6 @@ namespace AuditionFx
                 }
                 g.setColour (accentLight.interpolatedWith (Colour (0xfffff3ec), jmax (0.35f, shine))); g.fillEllipse (Rectangle<float> (tw * 0.62f, tw * 0.62f).withCentre (tp));
             }
-            // tappo: disco scuro satinato con ombra, riflesso in alto e indice che gira
-            const float rc = R * 0.68f;
-            const auto cap = Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c), body = cap;
-            for (int k = 3; k > 0; --k)
-            {
-                g.setColour (Colours::black.withAlpha (0.16f));
-                g.fillEllipse (cap.expanded ((float) k * 1.2f).translated (0.0f, R * 0.03f * (float) k));
-            }
-            g.setGradientFill (ColourGradient (Colour (0xff474243), c.x, cap.getY(), Colour (0xff141112), c.x, cap.getBottom(), false));
-            g.fillEllipse (cap);
-            g.setGradientFill (ColourGradient (Colour (0xff2e2a2a), c.x, cap.getY(), Colour (0xff171415), c.x, cap.getBottom(), false));
-            g.fillEllipse (cap.reduced (jmax (1.2f, R * 0.035f)));
-            if (hot && on) { g.setColour (accent.withAlpha (0.5f)); g.drawEllipse (cap.reduced (0.6f), 1.2f); }
             {
                 const Line<float> hand (pt (rc * 0.80f, ang), pt (rc * 0.93f, ang));
                 g.setColour (on ? accentLight.brighter (0.3f * glow) : textDim.withAlpha (0.6f));
@@ -274,23 +311,10 @@ namespace AuditionFx
                 g.strokePath (hp, pen (jmax (2.0f, R * 0.055f)));
             }
 
-            // valore dentro al tappo, nome sotto la manopola
-            const auto name = s.getProperties()["bq.name"].toString();
-            const float vh = jlimit (8.0f, 30.0f, rc * 0.40f);
-            auto vr = Rectangle<float> (rc * 1.52f, vh + 2.0f).withCentre (c);
-            drawValue (g, s.getTextFromValue (s.getValue()), vr, vh, on ? Colour (0xfffff3ec) : textDim, glow);
-            if (name.isNotEmpty())
-            {
-                g.setColour (on ? text.withAlpha (0.85f) : textDim);
-                Font f (captionFont (s.getProperties().contains ("bq.big")));
-                if (const float nw = GlyphArrangement::getStringWidth (f, name); nw > b.getWidth()) f.setHorizontalScale (jmax (0.7f, b.getWidth() / nw));
-                g.setFont (f);
-                g.drawSingleLineText (name, roundToInt (b.getCentreX()), roundToInt (circle.getBottom()) + 14, Justification::horizontallyCentred);
-            }
             if (s.hasKeyboardFocus (false))
             {
                 g.setColour (focus.withAlpha (0.8f));
-                g.drawEllipse (body.expanded (2.0f), 1.2f);
+                g.drawEllipse (Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c).expanded (2.0f), 1.2f);
             }
         }
 
@@ -501,6 +525,7 @@ namespace AuditionFx
         void drawPopupMenuBackground (Graphics& g, int w, int h) override
         {
             g.fillAll (findColour (PopupMenu::backgroundColourId));
+            Sangue::dried (g, { 0.0f, 0.0f, (float) w, (float) h }, 3.2f, 0.0f, 0.85f, 4.0f);
             g.setColour (Palette::accent.withAlpha (0.4f));
             g.drawRect (0, 0, w, h);
         }
@@ -529,6 +554,7 @@ namespace AuditionFx
         {
             g.setGradientFill (ColourGradient (Colour (0xff090808), 0, r.getY(), Colour (0xff110f0f), 0, r.getBottom(), false));
             g.fillRoundedRectangle (r, 10.0f);
+            if (r.getHeight() > 90.0f) Sangue::dried (g, r, 3.4f, 10.0f, 0.9f, 3.4f);
             edge (g, r, 10.0f, 0.6f);
         }
         /** Curva con un bagliore che segue l'audio: in silenzio e' una linea netta. */
