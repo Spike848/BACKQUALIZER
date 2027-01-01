@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(Backqualizer VERSION 1.4.0 LANGUAGES C CXX)
+project(Backqualizer VERSION 1.4.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,7 +27,7 @@ juce_add_gui_app(Backqualizer
     NEEDS_WEB_BROWSER FALSE
     NEEDS_CURL FALSE)
 
-juce_add_binary_data(BackqualizerData SOURCES Resources/logo.png Resources/tray.png Resources/cuore.png)
+juce_add_binary_data(BackqualizerData SOURCES Resources/logo.png Resources/tray.png Resources/marchio.png)
 
 juce_generate_juce_header(Backqualizer)
 
@@ -71,10 +71,6 @@ target_link_libraries(Backqualizer PRIVATE
 if (NOT BQ_DEV)
     target_link_libraries(Backqualizer PRIVATE juce::juce_recommended_lto_flags)
 endif()
-
-# Sangue dell'interfaccia, in Blood gia' compilato: sorgente e ricostruisci.ps1 in ThirdParty/blood
-target_link_libraries(Backqualizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/blood/sangue.lib" synchronization)
-target_link_options(Backqualizer PRIVATE /NOIMPLIB /NOEXP)
 
 # Riduzione rumore: RNNoise (BSD-3, sorgenti C con il modello incluso)
 set(BQ_RNNOISE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/rnnoise")

@@ -750,7 +750,6 @@ private:
         const float dim = off() ? 0.6f : 1.0f;
         g.setGradientFill (ColourGradient (Colour (0xff242121).withMultipliedAlpha (dim), 0.0f, 0.0f, Colour (0xff181516).withMultipliedAlpha (dim), 0.0f, r.getBottom(), false));
         g.fillRoundedRectangle (r, corner);
-        Sangue::dried (g, r, 3.8f, corner, 0.95f * dim, 3.4f);   // nello strato fermo: non costa niente a ogni fotogramma
 
         // nome: acceso o spento lo dice gia' il pulsante a destra, niente altre spie
         const auto pr = powerRect();

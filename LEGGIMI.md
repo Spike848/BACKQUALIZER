@@ -80,9 +80,9 @@ Mixer multitraccia live con effetti VST2/VST3 in tempo reale (ingresso, poi cate
 - Il cavo virtuale VB-Audio compare tra le uscite anche quando la scheda principale usa ASIO: scegli "CABLE Input -> CABLE Output" e l'audio arriva su CABLE Output (da usare come microfono in Discord, OBS...).
 - Tutti i dispositivi di Windows sono disponibili come ingressi/uscite aggiuntivi; se un driver rifiuta il dispositivo viene provato il successivo (prima la modalita' a bassa latenza).
 
-## Novita' 1.4.0
+## Novita' 1.4.1
 
-- **Interfaccia nera e sangue** (stesso suono): un cuore anatomico batte con l'audio, il sangue cola da barre, riquadri, menu e finestre. Rosso = quello che regoli, rosa chiaro = quello che il programma misura. Si ferma da solo quando non succede nulla per un po', e resta fermo con le animazioni di Windows spente. Il sangue e' dipinto in Blood (`ThirdParty/blood`, gia' compilato; `ricostruisci.ps1` lo rifa'). L'icona della barra e quella vicino all'orologio sono le stesse.
+- **Disegni di prima, con i colori nuovi**: nero e rosso. Rosso = quello che regoli, rosa chiaro = quello che il programma misura. Tolti il cuore e le colate della 1.4.0. L'icona della barra e quella vicino all'orologio sono le stesse.
 - **Reti della voce piu' leggere**, stesso suono fino all'ultimo bit. A 48 kHz stereo, % di un core di un i9-14900KS: Voce rapida da 9,6 a 6,9, Togli riverbero da 5,2 a 3,7, Restauro voce da 5,7 a 4,3. RNNoise usa AVX2 dove il processore ce l'ha: da 1,6 a 1,1.
 - Corretto: la casella del nome di un preset non riceveva la tastiera, bisognava prima cliccarci sopra.
 

@@ -498,16 +498,6 @@ void TrackRow::refreshPresets()
 
 void TrackRow::paint (Graphics& g)
 {
-    static const Identifier selId ("bq.sSel");
-    const float hover = Ui::soft (*this, Ui::softHover, hovered), selected = Ui::soft (*this, selId, owner.isSelected (&track));
-    if ((hover > 0.0f && hover < 1.0f) || (selected > 0.0f && selected < 1.0f) || ! Sangue::onWholePixels (g, *this)) { paintColumn (g); return; }
-    column.draw (g, getLocalBounds(), track.name + (hover > 0.0f ? "h" : "-") + (selected > 0.0f ? "s" : "-") + (silenced ? "m" : "-") + (shownAsleep ? "z" : "-") + (inMissing ? "i" : "-") + (outMissing ? "o" : "-")
-                                          + headIcon.toString() + inCaption.toString() + outCaption.toString() + panCaption.toString(), [this] (Graphics& ig) { paintColumn (ig); });
-}
-
-/** Il fondo della colonna: cambia di rado, i meter sopra si muovono sempre. */
-void TrackRow::paintColumn (Graphics& g)
-{
     // colonna piatta con bordo neutro: bordo colorato e luce solo per quella scelta (arancio, viola per il master)
     const auto r = getLocalBounds().toFloat().reduced ((float) inset);
     static const Identifier selId ("bq.sSel");
@@ -517,7 +507,6 @@ void TrackRow::paintColumn (Graphics& g)
     const float rad = Ui::stripRadius;
     g.setColour (Colour (track.isMaster ? 0xf41e1a1b : 0xf4181516).interpolatedWith (Colour (0xf4252122), 0.35f * hover));
     g.fillRoundedRectangle (r, rad);
-    Sangue::dried (g, r, track.isMaster ? 5.6f : 4.8f, rad, 0.95f, 3.8f);
     if (selected > 0.0f)
     {
         g.setGradientFill (ColourGradient (accent.withAlpha (0.13f * selected), 0.0f, r.getY(), accent.withAlpha (0.0f), 0.0f, r.getY() + 110.0f, false));
@@ -810,11 +799,6 @@ void MainComponent::fxCountChanged (const TrackRow& changed)
 MainComponent::MainComponent()
 {
     LookAndFeel::setDefaultLookAndFeel (&lnf);
-    Sangue::Vita::view() = [this] (Component&)   // qui si sa anche quando la finestra e' coperta da altre
-    {
-        using Seen = Sangue::Vita::Seen;
-        return activity.hidden() ? Seen::no : activity.level() == WindowActivity::Level::active ? Seen::front : Seen::behind;
-    };
     Dlg::installTexts();   // testi di JUCE in italiano, prima che nascano le finestre
 
     // nuovo nome: porta con sé impostazioni, lista plugin e ultima sessione del vecchio "BackMultitrack LIVE"
@@ -931,9 +915,11 @@ MainComponent::MainComponent()
     for (auto* b : { &emptyAddButton, &emptyOpenButton }) { b->getProperties().set ("bq.bar", true); addChildComponent (b); }
 
     {
-        auto src = ImageCache::getFromMemory (BinaryData::cuore_png, BinaryData::cuore_pngSize);
+        auto src = ImageCache::getFromMemory (BinaryData::marchio_png, BinaryData::marchio_pngSize);
         if (src.isValid())
         {
+            logo = src;   // il PNG ha gia' la trasparenza
+
             // filigrana opaca già miscelata con lo sfondo (niente alpha parziale = niente artefatti)
             watermark = Image (Image::RGB, src.getWidth(), src.getHeight(), false, SoftwareImageType());
             for (int y = 0; y < src.getHeight(); ++y)
@@ -1047,7 +1033,6 @@ MainComponent::MainComponent()
 
 MainComponent::~MainComponent()
 {
-    Sangue::Vita::view() = nullptr;
     removeMouseListener (&sparkLayer);
     stopTimer();
     pendingLoader.stopTimer();
@@ -1099,7 +1084,94 @@ void MainComponent::renderBackdrop (float px)
     Graphics g (backdrop);
     g.addTransform (AffineTransform::scale (px));
     const float w = (float) getWidth(), h = (float) getHeight();
-    Sangue::backdrop (g, w, h);
+    g.setGradientFill (ColourGradient (Colour (0xff120e0e), 0.0f, 0.0f, Colour (0xff080707), 0.0f, h, false));
+    g.fillAll();
+    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.22f), w * 0.85f, 0.0f, Palette::violet.withAlpha (0.0f), w * 0.4f, h * 0.5f, true));
+    g.fillAll();
+    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.10f), w * 0.15f, h, Palette::fireOrange.withAlpha (0.0f), w * 0.55f, h * 0.4f, true));
+    g.fillAll();
+
+    // onde di seta: curve morbide (campionate fitte, nessuno spigolo) fatte di tanti fili paralleli, con alone
+    struct Wave { float y0, y1, amp, freq, phase, spread; Colour a, b; float alpha; };
+    const Wave waves[] = {
+        { 0.92f, 0.30f, 0.07f, 0.9f, 0.10f, 0.110f, Palette::fireOrange, Palette::violet, 1.00f },
+        { 1.02f, 0.52f, 0.06f, 0.8f, 0.35f, 0.035f, Palette::fireRed,    Palette::violet, 0.55f },
+        { 0.70f, 0.08f, 0.08f, 0.7f, 0.60f, 0.080f, Palette::violet,     Palette::fireOrange, 0.55f },
+        { 1.10f, 0.78f, 0.05f, 1.1f, 0.85f, 0.030f, Palette::violet,     Palette::violet.brighter (0.4f), 0.50f },
+    };
+    auto smooth = [] (float t) { return t * t * (3.0f - 2.0f * t); };
+    for (auto& wv : waves)
+    {
+        auto curve = [&] (float off)
+        {
+            Path p;
+            for (int i = 0; i <= 160; ++i)
+            {
+                const float t = (float) i / 160.0f;
+                const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase))
+                                + off * (0.6f + 0.4f * std::sin (MathConstants<float>::twoPi * (t * 0.8f + wv.phase)));
+                const Point<float> pt (-0.05f * w + t * 1.1f * w, y * h);
+                if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+            }
+            return p;
+        };
+        auto grad = [&] (float al)
+        {
+            ColourGradient cg (wv.a.withAlpha (0.0f), 0.0f, 0.0f, wv.b.withAlpha (0.0f), w, 0.0f, false);
+            cg.addColour (0.18, wv.a.withAlpha (al));
+            cg.addColour (0.55, wv.a.interpolatedWith (wv.b, 0.5f).withAlpha (al));
+            cg.addColour (0.85, wv.b.withAlpha (al));
+            return cg;
+        };
+        // velo sotto la curva
+        {
+            Path fillP (curve (0.0f));
+            fillP.lineTo (1.05f * w, h * 1.1f);
+            fillP.lineTo (-0.05f * w, h * 1.1f);
+            fillP.closeSubPath();
+            g.setGradientFill (ColourGradient (wv.a.withAlpha (0.045f * wv.alpha), 0.0f, wv.y1 * h, wv.b.withAlpha (0.0f), 0.0f, h, false));
+            g.fillPath (fillP);
+        }
+        const auto main = curve (0.0f);
+        for (int k = 3; k >= 1; --k)   // alone
+        {
+            g.setGradientFill (grad (wv.alpha * 0.09f / (float) k));
+            g.strokePath (main, PathStrokeType (6.0f + 10.0f * (float) k, PathStrokeType::curved, PathStrokeType::rounded));
+        }
+        {
+            // nastro tra il filo principale e quello piu' lontano: superficie di seta sfumata
+            Path ribbon (curve (0.0f));
+            Path far = curve (wv.spread);
+            for (int i = 160; i >= 0; --i)
+            {
+                const float t = (float) i / 160.0f;
+                const float y = wv.y0 + (wv.y1 - wv.y0) * smooth (t) + wv.amp * std::sin (MathConstants<float>::twoPi * (wv.freq * t + wv.phase))
+                                + wv.spread * (0.6f + 0.4f * std::sin (MathConstants<float>::twoPi * (t * 0.8f + wv.phase)));
+                ribbon.lineTo (-0.05f * w + t * 1.1f * w, y * h);
+            }
+            ribbon.closeSubPath();
+            g.setGradientFill (grad (wv.alpha * 0.07f));
+            g.fillPath (ribbon);
+        }
+        for (int k = 0; k < 14; ++k)   // fili di seta
+        {
+            g.setGradientFill (grad (wv.alpha * (k == 0 ? 1.0f : 0.26f / std::sqrt ((float) k))));
+            g.strokePath (curve (wv.spread * (float) k / 13.0f), PathStrokeType (k == 0 ? 1.8f : 0.9f));
+        }
+    }
+    // vignettatura ai bordi
+    g.setGradientFill (ColourGradient (Colours::transparentBlack, w * 0.5f, h * 0.45f, Colours::black.withAlpha (0.55f), 0.0f, h * 1.1f, true));
+    g.fillAll();
+    // bordi della finestra: luce arancio a sinistra, viola a destra
+    g.setGradientFill (ColourGradient (Palette::fireOrange.withAlpha (0.14f), 0.0f, h * 0.6f, Palette::fireOrange.withAlpha (0.0f), w * 0.12f, h * 0.6f, false));
+    g.fillRect (0.0f, 0.0f, w * 0.12f, h);
+    g.setGradientFill (ColourGradient (Palette::violet.withAlpha (0.14f), w, h * 0.4f, Palette::violet.withAlpha (0.0f), w * 0.88f, h * 0.4f, false));
+    g.fillRect (w * 0.88f, 0.0f, w * 0.12f, h);
+    {
+        ColourGradient eg (Palette::fireOrange.withAlpha (0.38f), 0.0f, 0.0f, Palette::violet.withAlpha (0.42f), w, 0.0f, false);
+        g.setGradientFill (eg);
+        g.drawRoundedRectangle (Rectangle<float> (0.5f, 0.5f, w - 1.0f, h - 1.0f), 10.0f, 1.0f);
+    }
     // barra in alto e barra di stato: fasce scure piene con una linea sottile, come parte della finestra
     const auto bar = Colour (0xff0d0c0c);
     g.setColour (bar.withAlpha (0.80f));
@@ -1108,7 +1180,6 @@ void MainComponent::renderBackdrop (float px)
     g.setColour (Ui::hairline (0.08f));
     g.fillRect (1.0f, (float) toolbarHeight - 1.0f, w - 2.0f, 1.0f);
     g.fillRect (1.0f, h - (float) statusBarHeight, w - 2.0f, 1.0f);
-    Sangue::dried (g, { 0.0f, 0.0f, w, h }, 0.0f, 0.0f, 0.95f, 6.0f);   // la pozza in fondo alla finestra
 }
 
 void MainComponent::paint (Graphics& g)
@@ -1123,7 +1194,8 @@ void MainComponent::paint (Graphics& g)
     // la barra in alto si ridisegna solo se serve (l'analizzatore chiede 60 ridisegni al secondo, ma non qui)
     const bool bar = g.clipRegionIntersects ({ 0, 0, getWidth(), toolbarHeight });
     g.setOpacity (1.0f);
-    vein.paint (g);
+    if (bar && logo.isValid())
+        g.drawImage (logo, Rectangle<float> (8.0f, 5.0f, 30.0f, 30.0f), RectanglePlacement::centred);
 
     if (titlePath.isEmpty())   // il titolo non cambia: il tracciato si crea una volta sola
     {
@@ -1132,7 +1204,7 @@ void MainComponent::paint (Graphics& g)
         ga.createPath (titlePath);
     }
     g.setColour (Palette::text);
-    if (logoTextVisible && g.clipRegionIntersects (titlePath.getBounds().getSmallestIntegerContainer())) g.fillPath (titlePath);
+    if (bar && logoTextVisible) g.fillPath (titlePath);
 
     if (bar) for (int x : toolbarSeparators)
     {
@@ -1173,16 +1245,8 @@ void MainComponent::paint (Graphics& g)
 /** Progetto senza tracce: cosa fa il programma in tre passi, sopra i pulsanti per iniziare. */
 void MainComponent::paintEmptyProject (Graphics& g)
 {
-    // sotto il pannello, in mezzo il sangue, sopra i testi: solo il sangue cambia a ogni fotogramma
-    const auto key = emptyArea.toString() + " " + String (emptyAddButton.getY());
-    emptyUnder.draw (g, emptyArea, key, [this] (Graphics& ig) { Ui::drawPanel (ig, emptyArea.toFloat(), Colour (0xf01c1919), Colour (0xf0110f0f), false); });
-    emptyVein.paint (g);
-    emptyAbove.draw (g, emptyArea, key, [this] (Graphics& ig) { paintEmptyText (ig); });
-}
-
-void MainComponent::paintEmptyText (Graphics& g)
-{
     const auto r = emptyArea.toFloat();
+    Ui::drawPanel (g, r);
     const float cx = r.getCentreX(), top = (float) emptyAddButton.getY();
     const bool steps = r.getHeight() > 330.0f && r.getWidth() > 560.0f;
     g.setColour (Palette::text);
@@ -1232,7 +1296,6 @@ void MainComponent::updatePrimary()
 void MainComponent::resized()
 {
     updatePrimary();
-    vein.set ({ 0, 0, getWidth(), toolbarHeight - 1 }, { .film = 7.0f, .drops = 1.8f, .heart = { 22.0f, 23.0f }, .size = 31.0f, .floor = (float) toolbarHeight - 1.0f, .cell = 1.0f });
     auto r = getLocalBounds();
     auto top = r.removeFromTop (toolbarHeight).reduced (margin, 6);
 
@@ -1353,20 +1416,15 @@ void MainComponent::resized()
     viewport.setBounds (r.expanded (in));
     emptyArea = rows.isEmpty() ? r : Rectangle<int>();
     addRowButton.setVisible (! rows.isEmpty());
-    if (! rows.isEmpty()) emptyVein.set ({}, {});
     for (auto* b : { &emptyAddButton, &emptyOpenButton }) { b->setVisible (rows.isEmpty()); if (rows.isEmpty()) b->toFront (false); }
     if (rows.isEmpty())
     {
         const bool steps = r.getHeight() > 330 && r.getWidth() > 560;   // come paintEmptyProject
         const int bw = 178, bw2 = 158, gap = 10;
         Rectangle<int> line (r.getCentreX() - (bw + gap + bw2) / 2, r.getCentreY() + (steps ? 84 : 14), bw + gap + bw2, 36);
-        // finestra bassa: i testi scendono finche' sopra c'e' posto per il cuore
-        if (steps) line.setY (jmax (line.getY(), jmin (r.getY() + 222 + 96, r.getBottom() - 36 - 30)));
         emptyAddButton.setBounds (line.removeFromLeft (bw));
         line.removeFromLeft (gap);
         emptyOpenButton.setBounds (line);
-        const float above = (float) (emptyAddButton.getY() - r.getY()) - (steps ? 222.0f : 84.0f);   // spazio sopra il titolo: ci batte il cuore
-        emptyVein.set (r, { .film = 16.0f, .drops = 3.0f, .heart = { (float) r.getWidth() * 0.5f, above * 0.60f }, .size = above > 56.0f ? jmin (190.0f, above * 0.70f) : 0.0f, .pool = 16.0f, .corner = Ui::panelRadius });
     }
     fxDragOverlay.setBounds (getLocalBounds());
     {
@@ -2977,7 +3035,6 @@ void MainComponent::timerCallback()
     // finestra nascosta nella tray o ridotta a icona: niente meter, il timer rallenta
     // lo stesso se e' coperta del tutto, su un altro desktop, o con schermo spento o PC bloccato (WindowActivity)
     const bool asLive = ! previewMode || benchLive;
-    if (! activity.hidden() && getTimerInterval() <= 34) Sangue::Vita::pace();   // stesso fotogramma dei meter: un ridisegno solo
     if (asLive && activity.hidden())
     {
         if (getTimerInterval() != 500) startTimer (500);

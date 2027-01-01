@@ -1,10 +1,9 @@
 #pragma once
 
 #include "NumberFont.h"
-#include "Sangue.h"
 #include <JuceHeader.h>
 
-// Tema "sangue": nero quasi pieno, rosso sangue, osso. I nomi vecchi (fire*, violet) restano per non toccare ogni riga.
+// Nero quasi pieno, rosso e bianco caldo. I nomi vecchi (fire*, violet) restano per non toccare ogni riga.
 namespace Palette
 {
     // contrasti pensati per la leggibilita' (testo secondario >= 7:1 sul fondo)
@@ -21,7 +20,7 @@ namespace Palette
     const juce::Colour fireRed      { 0xffb8182f };
     const juce::Colour fireOrange   { 0xfff4475f };
     const juce::Colour fireYellow   { 0xffff93ae };
-    const juce::Colour warning      { 0xffffc21f };   // avvisi: ambra, per non confonderli con il tema
+    const juce::Colour warning      { 0xfffff3ec };   // avvisi: ambra, per non confonderli con il tema
     const juce::Colour mute         { 0xffff8a1e };   // arancio: traccia muta o errore, si stacca dal rosso del tema
     const juce::Colour solo         { 0xfff5c400 };   // giallo: solo
     const juce::Colour danger       { 0xffff2020 };
@@ -53,11 +52,10 @@ namespace Ui
     inline juce::Colour controlFill()                            { return juce::Colour (0xff252222); }
 
     /** Pannello a riposo: superficie scura e bordo sottile neutro (l'alone resta alle cose attive). */
-    inline void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour top = juce::Colour (0xf01c1919), juce::Colour bottom = juce::Colour (0xf0110f0f), bool wet = true)
+    inline void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour top = juce::Colour (0xf01c1919), juce::Colour bottom = juce::Colour (0xf0110f0f))
     {
         g.setGradientFill (juce::ColourGradient (top, 0.0f, r.getY(), bottom, 0.0f, r.getBottom(), false));
         g.fillRoundedRectangle (r, panelRadius);
-        if (wet) Sangue::dried (g, r, 5.2f, panelRadius, 0.95f, 4.2f);
         g.setColour (hairline());
         g.drawRoundedRectangle (r.reduced (0.5f), panelRadius, 1.0f);
     }
@@ -324,7 +322,7 @@ namespace Ui
     {
         struct Stop { float db; juce::uint32 c; };
         static const Stop s[] = { { -60.0f, 0xff560f20 }, { -36.0f, 0xff94142b }, { -18.0f, 0xffdc1f3a }, { -9.0f, 0xfff4475f }, { -5.0f, 0xffff93ae }, { 0.0f, 0xfffff3ec } };
-        if (db >= 0.0f) return Palette::warning;   // sopra lo zero: giallo, l'unico colore che non e' sangue
+        if (db >= 0.0f) return Palette::warning;   // sopra lo zero: giallo, l'unico colore che non e' rosso
         if (db <= s[0].db) return juce::Colour (s[0].c);
         for (size_t i = 1; i < std::size (s); ++i)
             if (db < s[i].db) return juce::Colour (s[i - 1].c).interpolatedWith (juce::Colour (s[i].c), (db - s[i - 1].db) / (s[i].db - s[i - 1].db));
@@ -532,7 +530,7 @@ public:
         g.fillRect (b.withTop ((float) height - 1.0f));
 
         float x = 12.0f;
-        static const juce::Image titleLogo = juce::ImageCache::getFromMemory (BinaryData::cuore_png, BinaryData::cuore_pngSize);
+        static const juce::Image titleLogo = juce::ImageCache::getFromMemory (BinaryData::marchio_png, BinaryData::marchio_pngSize);
         juce::ignoreUnused (icon);
         if (titleLogo.isValid())
         {

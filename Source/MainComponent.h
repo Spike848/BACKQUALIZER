@@ -75,8 +75,8 @@ private:
         if (litH > 0.0f)
         {
             auto bar = r.withTop (r.getBottom() - litH);
-            juce::ColourGradient cg (Sangue::deep, 0.0f, r.getBottom(), Sangue::pale, 0.0f, r.getY(), false);
-            cg.addColour (0.6, Sangue::blood);
+            juce::ColourGradient cg (juce::Colour (0xff94142b), 0.0f, r.getBottom(), juce::Colour (0xffff93ae), 0.0f, r.getY(), false);
+            cg.addColour (0.6, juce::Colour (0xffdc1f3a));
             g.setGradientFill (cg);
             g.fillRect (bar);
             g.setColour (juce::Colour (0xfffff3ec));
@@ -398,15 +398,15 @@ private:
     juce::Image litCache;     // verticale: barre tutte accese, se ne copia la parte sotto il livello
     float scaleCacheScale = 0.0f;
 
-    /** Segmenti da 3 px (passo 4) con il colore della loro posizione (dal sangue scuro all'osso).
+    /** Segmenti da 3 px (passo 4) con il colore della loro posizione (giallo, arancio, rosso).
         Coordinate intere e colori precalcolati: riempimenti pieni, senza bordi sfumati da calcolare. */
     void drawBar (juce::Graphics& g, juce::Rectangle<float> rf, float level)
     {
         const float litX = juce::jmin (rf.getRight(), xFor (juce::Decibels::gainToDecibels (level, -60.0f), rf));
         if (litX <= rf.getX() + 0.25f) return;
         auto lit = rf.withRight (litX);
-        juce::ColourGradient cg (Sangue::deep, rf.getX(), 0.0f, Sangue::pale, rf.getRight(), 0.0f, false);
-        cg.addColour (0.7, Sangue::blood);
+        juce::ColourGradient cg (juce::Colour (0xff94142b), rf.getX(), 0.0f, juce::Colour (0xffff93ae), rf.getRight(), 0.0f, false);
+        cg.addColour (0.7, juce::Colour (0xffdc1f3a));
         g.setGradientFill (cg);
         g.fillRect (lit);
         g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.28f), 0.0f, lit.getY(), juce::Colours::white.withAlpha (0.0f), 0.0f, lit.getCentreY(), false));
@@ -725,7 +725,6 @@ public:
         const int ns = track.energySamples.exchange (0);
         const float eL = track.energyL.exchange (0.0f), eR = track.energyR.exchange (0.0f);
         dbMeter.setLevels (l, r, ns > 0 ? eL / (float) ns : -1.0f, ns > 0 ? eR / (float) ns : -1.0f, ticks);
-        if (track.isMaster) Sangue::pulse() = juce::jlimit (0.0f, 1.0f, (dbMeter.levelDb() + 48.0f) / 48.0f);   // i cuori sentono l'uscita
         if (track.asleep.load() != shownAsleep) { shownAsleep = ! shownAsleep; repaint(); }
         // la luce di fader e pan segue il livello vero, a scatti piccoli e al massimo 15 volte al secondo
         if ((lightTicks += ticks) < 3.5f) return;
@@ -768,8 +767,6 @@ private:
     bool silenced = false, shownAsleep = false, hovered = false;
     void updateHover();
     void paintVeil (juce::Graphics&, float amount);
-    void paintColumn (juce::Graphics&);
-    Sangue::Ready column;   // il fondo gia' dipinto
     /** Clic in qualsiasi punto della riga (anche sui controlli): la traccia diventa quella selezionata. */
     struct SelectOnClick : juce::MouseListener
     {
@@ -1251,8 +1248,6 @@ public:
     }
     ~SimpleWindow() override { clearContentComponent(); setLookAndFeel (nullptr); }
 
-    void paint (juce::Graphics& g) override { Dlg::drawWindow (g, getLocalBounds()); }
-
     void closeButtonPressed() override { if (onClose) onClose(); }
     /** Esc chiude, come la X. Rimandato: chiudere distrugge la finestra che sta ancora gestendo il tasto. */
     bool keyPressed (const juce::KeyPress& k) override
@@ -1270,7 +1265,7 @@ private:
 //==============================================================================
 
 //==============================================================================
-/** Strato sopra tutta l'app (non prende i clic): gocce e onde d'urto quando si clicca o si trascina,
+/** Strato sopra tutta l'app (non prende i clic): scintille e onde d'urto quando si clicca o si trascina,
     animazione d'apertura (dissolvenza dal nero e lama di luce). Lavora a 60 fps solo mentre c'e' qualcosa da animare. */
 class SparkOverlay : public juce::Component, private juce::Timer
 {
@@ -1309,12 +1304,14 @@ public:
         }
         for (auto& s : sparks)   // gocce: tonde, tirate dalla velocita', che si assottigliano
         {
-            const float a = 1.0f - s.t / s.life, d = (1.6f + 3.2f * a) * (0.6f + s.life);
-            g.setColour (Sangue::blood);
-            g.drawLine ({ s.p - s.v * 0.03f, s.p }, d * 0.45f);
-            g.fillEllipse (juce::Rectangle<float> (d, d).withCentre (s.p));
-            g.setColour (Sangue::bone.withAlpha (0.8f * a));
-            g.fillEllipse (juce::Rectangle<float> (d * 0.3f, d * 0.3f).withCentre (s.p - juce::Point<float> (d, d) * 0.18f));
+            const float u = s.t / s.life, a = 1.0f - u;
+            const auto tail = s.p - s.v * 0.035f;
+            g.setColour (Palette::fireOrange.withAlpha (0.55f * a));
+            g.drawLine ({ tail, s.p }, 2.2f * a + 0.4f);
+            g.setColour (Palette::fireYellow.withAlpha (0.25f * a));
+            g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (s.p));
+            g.setColour (juce::Colour (0xfffff3ec).withAlpha (a));
+            g.fillEllipse (juce::Rectangle<float> (2.4f, 2.4f).withCentre (s.p));
         }
         if (introOn)
         {
@@ -1351,7 +1348,7 @@ private:
         for (int i = 0; i < n && sparks.size() < 300; ++i)
         {
             const float a = rng.nextFloat() * juce::MathConstants<float>::twoPi, sp = speed * (0.4f + 0.8f * rng.nextFloat());
-            sparks.push_back ({ p, { std::cos (a) * sp, std::sin (a) * sp - 90.0f }, 0.0f, 0.35f + 0.35f * rng.nextFloat() });
+            sparks.push_back ({ p, { std::cos (a) * sp, std::sin (a) * sp - 40.0f }, 0.0f, 0.35f + 0.35f * rng.nextFloat() });
         }
     }
     void wake() { if (! isTimerRunning()) { lastT = juce::Time::getMillisecondCounterHiRes(); startTimerHz (60); } }
@@ -1360,7 +1357,7 @@ private:
         const double now = juce::Time::getMillisecondCounterHiRes();
         const float dt = (float) juce::jmin (0.05, (now - lastT) * 0.001);
         lastT = now;
-        for (auto& s : sparks) { s.t += dt; s.p += s.v * dt; s.v.y += 620.0f * dt; s.v *= 0.97f; }
+        for (auto& s : sparks) { s.t += dt; s.p += s.v * dt; s.v.y += 260.0f * dt; s.v *= 0.97f; }
         for (auto& r : rings) r.t += dt;
         sparks.erase (std::remove_if (sparks.begin(), sparks.end(), [] (const Spark& s) { return s.t >= s.life; }), sparks.end());
         rings.erase (std::remove_if (rings.begin(), rings.end(), [] (const Ring& r) { return r.t >= r.life; }), rings.end());
@@ -1772,14 +1769,11 @@ private:
     juce::TextButton emptyAddButton { "Aggiungi traccia" }, emptyOpenButton { "Apri un progetto" };   // progetto senza tracce
     juce::Rectangle<int> emptyArea;
     void paintEmptyProject (juce::Graphics&);
-    void paintEmptyText (juce::Graphics&);
     void updatePrimary();   // un solo pulsante pieno per volta: quello del prossimo passo da fare
     juce::Rectangle<int> noDeviceArea;
     bool showNoDeviceBanner = false;
     juce::TextButton addRowButton { "Aggiungi traccia" };
-    Sangue::Ready emptyUnder, emptyAbove;
-    Sangue::Vita vein { *this }, emptyVein { *this };   // sangue della barra in alto (con il cuore al posto del logo) e del progetto vuoto
-    juce::Image watermark, watermarkScaled;   // filigrana gia' alla dimensione di disegno
+    juce::Image logo, watermark, watermarkScaled;   // filigrana gia' alla dimensione di disegno
     juce::Image backdrop;                  // sfondo con le onde, disegnato una volta per dimensione
     float backdropScale = 0.0f;
     void renderBackdrop (float px);

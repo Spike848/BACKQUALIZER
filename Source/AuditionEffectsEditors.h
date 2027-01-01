@@ -680,7 +680,7 @@ namespace AuditionFx
         {
             using namespace Palette;
             PluginLook::drawBackdrop (g, b);
-            if (! slabArea.isEmpty()) { PluginLook::drawSlab (g, slabArea.toFloat()); Sangue::dried (g, slabArea.toFloat(), 4.6f, 16.0f, 0.95f, 3.8f); }
+            if (! slabArea.isEmpty()) PluginLook::drawSlab (g, slabArea.toFloat());
             const auto primary = primarySection();
             for (auto& r : sections)
             {
@@ -690,7 +690,6 @@ namespace AuditionFx
                 g.fillRoundedRectangle (r.toFloat(), rad);
                 if (main) PluginLook::primaryEdge (g, r.toFloat(), rad, 0.75f);
                 else PluginLook::edge (g, r.toFloat(), rad, 0.55f);
-                Sangue::dried (g, r.toFloat(), 3.6f, rad, 0.9f, 3.0f);
             }
             // testata
             const auto head = b.withHeight ((float) headerH);
@@ -698,12 +697,10 @@ namespace AuditionFx
             g.fillRect (head);
             g.setColour (outline);
             g.fillRect (head.withTop (head.getBottom() - 1.0f));
-            Sangue::dried (g, head, 5.5f, 0.0f, 0.95f);
             // barra in basso
             const auto foot = b.withTop (b.getBottom() - (float) footerH);
             g.setColour (Colour (0xc00b0a0a)); g.fillRect (foot);
             g.setColour (outline.withAlpha (0.6f)); g.fillRect (foot.withHeight (1.0f));
-            Sangue::dried (g, foot, 0.0f, 0.0f, 0.95f, 4.5f);
         }
         /** Barra in basso: la latenza (sempre qui, per tutti gli effetti) e i formati compatibili. */
         void paintFooter (Graphics& g) const;
@@ -735,7 +732,7 @@ namespace AuditionFx
                 g.fillEllipse (logoR.expanded (8.0f));
             }
             g.setColour (Colours::black); g.fillEllipse (logoR);
-            static const Image logo = ImageCache::getFromMemory (BinaryData::cuore_png, BinaryData::cuore_pngSize);
+            static const Image logo = ImageCache::getFromMemory (BinaryData::marchio_png, BinaryData::marchio_pngSize);
             {
                 Graphics::ScopedSaveState s (g);
                 Path clip; clip.addEllipse (logoR.reduced (2.0f));
@@ -1335,8 +1332,7 @@ namespace AuditionFx
         static void quiet (Graphics& g, Rectangle<int> r, float rad = 8.0f)
         {
             if (! g.clipRegionIntersects (r)) return;
-            g.setColour (Colour (0xa81c191a)); g.fillRoundedRectangle (r.toFloat(), rad);
-            if (r.getHeight() > 70) Sangue::dried (g, r.toFloat(), 3.6f, rad, 0.9f, 3.0f);
+            g.setColour (Colour (0xa81c1717)); g.fillRoundedRectangle (r.toFloat(), rad);
         }
 
         /** Barra di misura continua, viola: canale scuro, luce da lo a hi e punta chiara sull'estremo che si muove. Vuota non fa luce. */

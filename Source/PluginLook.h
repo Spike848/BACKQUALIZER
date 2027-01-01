@@ -1,6 +1,5 @@
 #pragma once
 #include "NumberFont.h"
-#include "Sangue.h"
 // Stile delle finestre degli effetti integrati, ispirato ai plugin "dopaminici" (metaTune di Slate Digital):
 // notte viola con scie arancio e viola come la finestra principale, lastre di vetro scuro, manopole con anello luminoso continuo,
 // pulsanti a pillola che si accendono e lampeggiano quando vengono premuti, tutto che si illumina con l'audio
@@ -28,7 +27,7 @@ namespace AuditionFx
         const Colour measureDeep  { 0xff8e5760 };
         const Colour measure      { 0xffd7949f };
         const Colour measureLight { 0xffefd6da };
-        const Colour accent       { 0xffe8324c };   // rosso sangue vivo
+        const Colour accent       { 0xffe8324c };   // rosso vivo
         const Colour accentLight  { 0xfff66a80 };
         const Colour accentDeep   { 0xff94142b };   // inizio dell'anello (sangue scuro)
         const Colour fireRed      { 0xffee2345 };
@@ -189,57 +188,6 @@ namespace AuditionFx
         /** Raggio dell'anello luminoso (anche per le scintille). R = meta' del cerchio meno un pixel. */
         static float ringRadius (float R) { return R * 0.845f; }
 
-        /** Le parti ferme di una manopola, tenute pronte in un'immagine: con l'audio si ridisegnano solo le luci e l'indice.
-            Mentre il valore cambia si disegna direttamente: l'immagine si fa quando lo stesso aspetto serve di nuovo. */
-        struct Still : ReferenceCountedObject { Sangue::Ready ready; String seen; };
-        template <typename Paint> static void drawStill (Graphics& g, Slider& s, bool on, bool hot, Paint&& paint)
-        {
-            static const Identifier id ("bq.still"), nameId ("bq.name");
-            auto& pr = s.getProperties();
-            auto* still = dynamic_cast<Still*> (pr[id].getObject());
-            if (still == nullptr) { still = new Still(); pr.set (id, var (still)); }
-            const auto key = s.getTextFromValue (s.getValue()) + (on ? "|1" : "|0") + (hot ? "1|" : "0|") + pr[nameId].toString();
-            const bool again = still->seen == key;
-            still->seen = key;
-            if (again && Sangue::onWholePixels (g, s)) still->ready.draw (g, s.getLocalBounds(), key, paint);
-            else paint (g);
-        }
-        static void paintKnobBody (Graphics& g, Slider& s, Rectangle<float> b, Rectangle<float> circle, const Path& full, bool on, bool hot)
-        {
-            using namespace Palette;
-            const auto c = circle.getCentre();
-            const float R = circle.getWidth() * 0.5f - 1.0f, tw = jmax (3.0f, R * 0.105f);
-            auto pen = [] (float t) { return PathStrokeType (t, PathStrokeType::curved, PathStrokeType::rounded); };
-            g.setColour (Colour (0xff060506)); g.strokePath (full, pen (tw + 2.4f));
-            g.setColour (Colour (0xff292526)); g.strokePath (full, pen (tw));
-            // tappo: disco scuro satinato con ombra, riflesso in alto e indice che gira
-            const float rc = R * 0.68f;
-            const auto cap = Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c);
-            for (int k = 3; k > 0; --k)
-            {
-                g.setColour (Colours::black.withAlpha (0.16f));
-                g.fillEllipse (cap.expanded ((float) k * 1.2f).translated (0.0f, R * 0.03f * (float) k));
-            }
-            g.setGradientFill (ColourGradient (Colour (0xff474243), c.x, cap.getY(), Colour (0xff141112), c.x, cap.getBottom(), false));
-            g.fillEllipse (cap);
-            g.setGradientFill (ColourGradient (Colour (0xff2e2a2a), c.x, cap.getY(), Colour (0xff171415), c.x, cap.getBottom(), false));
-            g.fillEllipse (cap.reduced (jmax (1.2f, R * 0.035f)));
-            if (hot && on) { g.setColour (accent.withAlpha (0.5f)); g.drawEllipse (cap.reduced (0.6f), 1.2f); }
-            // valore dentro al tappo, nome sotto la manopola
-            const auto name = s.getProperties()["bq.name"].toString();
-            const float vh = jlimit (8.0f, 30.0f, rc * 0.40f);
-            auto vr = Rectangle<float> (rc * 1.52f, vh + 2.0f).withCentre (c);
-            drawValue (g, s.getTextFromValue (s.getValue()), vr, vh, on ? Colour (0xfffff3ec) : textDim, 0.0f);
-            if (name.isNotEmpty())
-            {
-                g.setColour (on ? text.withAlpha (0.85f) : textDim);
-                Font f (captionFont (s.getProperties().contains ("bq.big")));
-                if (const float nw = GlyphArrangement::getStringWidth (f, name); nw > b.getWidth()) f.setHorizontalScale (jmax (0.7f, b.getWidth() / nw));
-                g.setFont (f);
-                g.drawSingleLineText (name, roundToInt (b.getCentreX()), roundToInt (circle.getBottom()) + 14, Justification::horizontallyCentred);
-            }
-        }
-
         void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider& s) override
         {
             using namespace Palette;
@@ -266,8 +214,9 @@ namespace AuditionFx
             const float rr = ringRadius (R), tw = jmax (3.0f, R * 0.105f);
             auto arc = [&] (float f, float t) { Path p; p.addCentredArc (c.x, c.y, rr, rr, 0.0f, f, t, true); return p; };
             auto pen = [] (float t) { return PathStrokeType (t, PathStrokeType::curved, PathStrokeType::rounded); };
-            const float rc = R * 0.68f;
-            drawStill (g, s, on, hot, [&] (Graphics& still) { paintKnobBody (still, s, b, circle, arc (a0, a1), on, hot); });
+            const auto full = arc (a0, a1);
+            g.setColour (Colour (0xff060506)); g.strokePath (full, pen (tw + 2.4f));
+            g.setColour (Colour (0xff292324)); g.strokePath (full, pen (tw));
             float from = a0;
             const bool bipolar = s.getMinimum() < 0.0 && s.getMaximum() > 0.0;
             if (bipolar) from = a0 + (float) s.valueToProportionOfLength (0.0) * (a1 - a0);
@@ -304,6 +253,19 @@ namespace AuditionFx
                 }
                 g.setColour (accentLight.interpolatedWith (Colour (0xfffff3ec), jmax (0.35f, shine))); g.fillEllipse (Rectangle<float> (tw * 0.62f, tw * 0.62f).withCentre (tp));
             }
+            // tappo: disco scuro satinato con ombra, riflesso in alto e indice che gira
+            const float rc = R * 0.68f;
+            const auto cap = Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c), body = cap;
+            for (int k = 3; k > 0; --k)
+            {
+                g.setColour (Colours::black.withAlpha (0.16f));
+                g.fillEllipse (cap.expanded ((float) k * 1.2f).translated (0.0f, R * 0.03f * (float) k));
+            }
+            g.setGradientFill (ColourGradient (Colour (0xff4a4042), c.x, cap.getY(), Colour (0xff141112), c.x, cap.getBottom(), false));
+            g.fillEllipse (cap);
+            g.setGradientFill (ColourGradient (Colour (0xff2e2728), c.x, cap.getY(), Colour (0xff161213), c.x, cap.getBottom(), false));
+            g.fillEllipse (cap.reduced (jmax (1.2f, R * 0.035f)));
+            if (hot && on) { g.setColour (accent.withAlpha (0.5f)); g.drawEllipse (cap.reduced (0.6f), 1.2f); }
             {
                 const Line<float> hand (pt (rc * 0.80f, ang), pt (rc * 0.93f, ang));
                 g.setColour (on ? accentLight.brighter (0.3f * glow) : textDim.withAlpha (0.6f));
@@ -311,10 +273,23 @@ namespace AuditionFx
                 g.strokePath (hp, pen (jmax (2.0f, R * 0.055f)));
             }
 
+            // valore dentro al tappo, nome sotto la manopola
+            const auto name = s.getProperties()["bq.name"].toString();
+            const float vh = jlimit (8.0f, 30.0f, rc * 0.40f);
+            auto vr = Rectangle<float> (rc * 1.52f, vh + 2.0f).withCentre (c);
+            drawValue (g, s.getTextFromValue (s.getValue()), vr, vh, on ? Colour (0xfffff3ec) : textDim, glow);
+            if (name.isNotEmpty())
+            {
+                g.setColour (on ? text.withAlpha (0.85f) : textDim);
+                Font f (captionFont (s.getProperties().contains ("bq.big")));
+                if (const float nw = GlyphArrangement::getStringWidth (f, name); nw > b.getWidth()) f.setHorizontalScale (jmax (0.7f, b.getWidth() / nw));
+                g.setFont (f);
+                g.drawSingleLineText (name, roundToInt (b.getCentreX()), roundToInt (circle.getBottom()) + 14, Justification::horizontallyCentred);
+            }
             if (s.hasKeyboardFocus (false))
             {
                 g.setColour (focus.withAlpha (0.8f));
-                g.drawEllipse (Rectangle<float> (rc * 2.0f, rc * 2.0f).withCentre (c).expanded (2.0f), 1.2f);
+                g.drawEllipse (body.expanded (2.0f), 1.2f);
             }
         }
 
@@ -525,7 +500,6 @@ namespace AuditionFx
         void drawPopupMenuBackground (Graphics& g, int w, int h) override
         {
             g.fillAll (findColour (PopupMenu::backgroundColourId));
-            Sangue::dried (g, { 0.0f, 0.0f, (float) w, (float) h }, 3.2f, 0.0f, 0.85f, 4.0f);
             g.setColour (Palette::accent.withAlpha (0.4f));
             g.drawRect (0, 0, w, h);
         }
@@ -554,7 +528,6 @@ namespace AuditionFx
         {
             g.setGradientFill (ColourGradient (Colour (0xff090808), 0, r.getY(), Colour (0xff110f0f), 0, r.getBottom(), false));
             g.fillRoundedRectangle (r, 10.0f);
-            if (r.getHeight() > 90.0f) Sangue::dried (g, r, 3.4f, 10.0f, 0.9f, 3.4f);
             edge (g, r, 10.0f, 0.6f);
         }
         /** Curva con un bagliore che segue l'audio: in silenzio e' una linea netta. */
@@ -623,43 +596,51 @@ namespace AuditionFx
             g.fillRect (r);
         }
 
-        /** Il cuore della finestra: un guscio di puntini che si gira piano, dentro il cuore di sangue che batte con l'audio. */
+        /** Il cuore della finestra: un guscio di puntini che si gira piano e si accende con l'audio. */
         static void drawOrb (Graphics& g, Rectangle<float> area, float phase, float lv, float lvIn)
         {
-            const auto accent = Palette::accent;
+            const auto accent = Palette::measure, accentLight = Palette::measureLight;   // la sfera misura il suono: viola
             const auto c = area.getCentre();
             const float R = jmin (area.getWidth(), area.getHeight()) * 0.355f;
-            const float beat = std::fmod (phase * 1.15f, 1.0f);
-            const float kick = std::exp (-beat * 7.0f) * (0.25f + 0.75f * lv);   // lo stesso colpo muove puntini e alone
-            g.setGradientFill (ColourGradient (accent.withAlpha (0.05f + 0.22f * lv + 0.10f * kick), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.45f, c.y, true));
+            auto at = [&c] (float rad, float a) { return Point<float> (c.x + rad * std::cos (a), c.y + rad * std::sin (a)); };
+            // alone
+            g.setGradientFill (ColourGradient (accent.withAlpha (0.28f * lv), c.x, c.y, accent.withAlpha (0.0f), c.x + R * 1.45f, c.y, true));
             g.fillEllipse (Rectangle<float> (R * 2.9f, R * 2.9f).withCentre (c));
-            // puntini sparsi sulla superficie del cuore, un poco staccati
-            struct Pt { float x, y, z, s; };
+            // guscio di fumo
+            {
+                ColourGradient sm (Colour (0x00ffffff), c.x, c.y, Colour (0x00ffffff), c.x + R * 1.1f, c.y, true);
+                sm.addColour (0.62, Colour (0x08ffffff));
+                sm.addColour (0.88, Colour (0x2effffff).interpolatedWith (accentLight.withAlpha (0.18f), lv * 0.6f));
+                sm.addColour (0.96, Colour (0x12ffffff));
+                g.setGradientFill (sm);
+                g.fillEllipse (Rectangle<float> (R * 2.2f, R * 2.2f).withCentre (c));
+            }
+            // particelle su una sfera che ruota
+            struct Pt { float x, y, z, r, s; };
             static const std::vector<Pt> pts = []
             {
                 std::vector<Pt> v; Random rnd (4242);
-                for (const auto& t : Sangue::tubes)
+                const int n = 1100;
+                for (int i = 0; i < n; ++i)
                 {
-                    const float dx = t.x1 - t.x0, dy = t.y1 - t.y0, len = jmax (0.001f, std::sqrt (dx * dx + dy * dy)), wide = jmax (t.r0, t.r1);
-                    for (int i = 0, n = roundToInt (640.0f * wide * (len + wide)) + 12; i < n; ++i)
-                    {
-                        // un punto attorno al tubo, che ai capi si chiude tondo
-                        const float along = rnd.nextFloat() * (len + 2.0f * wide) - wide, u = jlimit (0.0f, 1.0f, along / len), a = rnd.nextFloat() * MathConstants<float>::twoPi;
-                        const float over = along < 0.0f ? -along : jmax (0.0f, along - len), rad = t.r0 + (t.r1 - t.r0) * u;
-                        const float ring = std::sqrt (jmax (0.0f, rad * rad - over * over)) + 0.035f, side = std::cos (a) * ring;
-                        v.push_back ({ (t.x0 + dx * along / len - dy / len * side) * 1.12f, (t.y0 + dy * along / len + dx / len * side + 0.10f) * 1.12f, t.z + std::sin (a) * ring, rnd.nextFloat() });
-                    }
+                    const float y = 1.0f - 2.0f * ((float) i + 0.5f) / (float) n, rad = std::sqrt (1.0f - y * y), th = 2.39996323f * (float) i;
+                    v.push_back ({ std::cos (th) * rad, y, std::sin (th) * rad, 0.82f + 0.26f * std::pow (rnd.nextFloat(), 1.6f), rnd.nextFloat() });
                 }
                 return v;
             }();
-            const float yaw = 0.55f * std::sin (phase * 0.35f), cy = std::cos (yaw), sy = std::sin (yaw);
+            const float yaw = phase * 0.30f, pitch = 0.45f + 0.18f * std::sin (phase * 0.23f);
+            const float cy = std::cos (yaw), sy = std::sin (yaw), cp = std::cos (pitch), sp = std::sin (pitch);
+            const auto warm = Colour (0xfffff3ec);
             for (auto& p : pts)
             {
-                const float x = p.x * cy + p.z * sy, z = -p.x * sy + p.z * cy, depth = jlimit (0.0f, 1.0f, (z + 0.45f) / 0.9f);
-                const float rr = R * (0.90f + 0.10f * kick + lv * 0.05f * std::sin (phase * 5.0f + p.s * 40.0f));
-                const float sz = 1.0f + 1.4f * depth;
-                g.setColour ((p.s > 0.86f ? Sangue::bone : p.s > 0.5f ? Sangue::kick : Sangue::blood).withAlpha ((0.14f + 0.62f * depth) * (0.55f + 0.45f * lv)));
-                g.fillRect (c.x + x * rr - sz * 0.5f, c.y + p.y * rr - sz * 0.5f, sz, sz);
+                const float x = p.x * cy + p.z * sy, z0 = -p.x * sy + p.z * cy;
+                const float y = p.y * cp - z0 * sp, z = p.y * sp + z0 * cp;
+                const float wob = 1.0f + lv * (0.07f + 0.08f * p.s) * std::sin (phase * 5.0f + p.s * 40.0f);
+                const float rr = R * p.r * wob, depth = (z + 1.0f) * 0.5f;
+                const float a = (0.08f + 0.6f * depth) * (0.5f + 0.5f * lv);
+                const float sz = 0.8f + 1.4f * depth;
+                g.setColour ((p.s > 0.72f ? warm.interpolatedWith (accentLight, 0.4f + 0.6f * lv) : warm).withAlpha (a));
+                g.fillRect (c.x + x * rr - sz * 0.5f, c.y + y * rr - sz * 0.5f, sz, sz);
             }
             // due archi esterni continui: ingresso a sinistra, uscita a destra (dal basso verso l'alto)
             {
@@ -673,12 +654,130 @@ namespace AuditionFx
                     g.setColour (Colour (0xff272324)); g.strokePath (track, pen (tw));
                     if (v < 0.01f) continue;
                     Path lit; lit.addCentredArc (c.x, c.y, rr, rr, 0.0f, start, start + len * v, true);
-                    ColourGradient grad (Sangue::deep, 0.0f, c.y + rr, Sangue::pale, 0.0f, c.y - rr, false);
-                    grad.addColour (0.5, Sangue::blood);
+                    ColourGradient grad (juce::Colour (0xff94142b), 0.0f, c.y + rr, juce::Colour (0xffff93ae), 0.0f, c.y - rr, false);
+                    grad.addColour (0.5, juce::Colour (0xffdc1f3a));
                     g.setGradientFill (grad); g.strokePath (lit, pen (tw));
                 }
             }
-            Sangue::heart (g, c.translated (0.0f, R * 0.10f), R * 1.12f, beat, lv);
+            // anello luminoso
+            const float ring = R * (0.60f + 0.03f * lv);
+            {
+                Path p; p.addEllipse (Rectangle<float> (ring * 2.0f, ring * 2.0f).withCentre (c));
+                glowCurve (g, p, 1.6f + 4.9f * lv, accent.withMultipliedAlpha (jmin (1.0f, 0.45f + 2.0f * lv)), lv);
+            }
+            // scintille in orbita sull'anello
+            if (lv > 0.01f) for (int k = 0; k < 16; ++k)
+            {
+                const float sp2 = 0.5f + 0.9f * std::fmod ((float) k * 0.618f, 1.0f);
+                const float a = phase * sp2 * (k % 2 == 0 ? 1.0f : -0.7f) + (float) k * 0.93f;
+                const auto p = at (ring + (float) (k % 3 - 1) * R * 0.035f, a);
+                const float s = 2.0f + 4.0f * lv * (0.5f + 0.5f * std::sin (phase * 3.0f + (float) k));
+                g.setGradientFill (ColourGradient (Colours::white.withAlpha (jmin (0.95f, 1.3f * lv)), p.x, p.y, accent.withAlpha (0.0f), p.x + s * 2.0f, p.y, true));
+                g.fillEllipse (Rectangle<float> (s * 4.0f, s * 4.0f).withCentre (p));
+            }
+            // nucleo che si deforma con l'audio
+            const float rb = R * 0.42f;
+            Path blob;
+            for (int i = 0; i <= 96; ++i)
+            {
+                const float th = MathConstants<float>::twoPi * (float) i / 96.0f;
+                const float rad = rb * (1.0f + 0.11f * lv * std::sin (3.0f * th + phase * 2.3f) + 0.07f * lv * std::sin (5.0f * th - phase * 3.4f)
+                                        + 0.025f * std::sin (2.0f * th + phase * 0.9f));
+                const auto p = at (rad, th);
+                if (i == 0) blob.startNewSubPath (p); else blob.lineTo (p);
+            }
+            blob.closeSubPath();
+            // sfera scura con riflessi interni
+            g.setGradientFill (ColourGradient (Colour (0xff331820), c.x - rb * 0.3f, c.y - rb * 0.4f, Colour (0xff060506), c.x + rb * 0.9f, c.y + rb * 0.9f, true));
+            g.fillPath (blob);
+            {
+                Graphics::ScopedSaveState s (g);
+                g.reduceClipRegion (blob);
+                // luce interna che gira lentamente
+                for (int k = 0; k < 2; ++k)
+                {
+                    const float a = phase * (0.8f + 0.5f * (float) k) + (float) k * 2.5f;
+                    const auto lp = at (rb * (0.38f + 0.1f * (float) k), a);
+                    g.setGradientFill (ColourGradient (accentLight.withAlpha (0.12f + 0.38f * lv), lp.x, lp.y, accent.withAlpha (0.0f), lp.x + rb * 0.8f, lp.y, true));
+                    g.fillEllipse (Rectangle<float> (rb * 1.6f, rb * 1.6f).withCentre (lp));
+                }
+                g.setGradientFill (ColourGradient (accent.withAlpha (0.10f + 0.35f * lv), c.x, c.y + rb * 0.9f, accent.withAlpha (0.0f), c.x, c.y - rb * 0.2f, false));
+                g.fillPath (blob);
+            }
+            // bordo incandescente fatto di scintille
+            glowCurve (g, blob, 1.4f + 1.4f * lv, Palette::measureLight.withMultipliedAlpha (jmin (1.0f, 0.5f + 2.0f * lv)), lv);
+            {
+                static const std::vector<float> jit = [] { std::vector<float> v; Random rnd (99); for (int i = 0; i < 420 * 2; ++i) v.push_back (rnd.nextFloat()); return v; }();
+                for (int i = 0; i < 420; ++i)
+                {
+                    const float th = MathConstants<float>::twoPi * ((float) i + jit[(size_t) i * 2]) / 420.0f;
+                    const float base = rb * (1.0f + 0.11f * lv * std::sin (3.0f * th + phase * 2.3f) + 0.07f * lv * std::sin (5.0f * th - phase * 3.4f)
+                                             + 0.025f * std::sin (2.0f * th + phase * 0.9f));
+                    const float j = jit[(size_t) i * 2 + 1];
+                    const float rad = base + (j - 0.5f) * (3.0f + 9.0f * lv) * (1.0f + 0.6f * std::sin (phase * 6.0f + (float) i));
+                    const auto p = at (rad, th);
+                    const float s = 0.8f + 1.4f * j;
+                    g.setColour (Colour (0xfffff4ea).withAlpha ((0.25f + 0.6f * j) * (0.55f + 0.45f * lv)));
+                    g.fillRect (p.x - s * 0.5f, p.y - s * 0.5f, s, s);
+                }
+            }
+            // fulmini che girano attorno al nucleo: quanti e quanto forti dipende dal suono
+            {
+                auto hash = [] (int a, int b, int k)
+                {
+                    uint32 h = (uint32) a * 374761393u + (uint32) b * 668265263u + (uint32) k * 2246822519u;
+                    h = (h ^ (h >> 13)) * 1274126177u;
+                    return (float) ((h ^ (h >> 16)) & 0xffffu) / 65535.0f;
+                };
+                const int nb = lv < 0.03f ? 0 : 1 + (int) (lv * 6.5f);
+                const int tick = (int) (phase * 24.0f);   // il zig-zag cambia ~24 volte al secondo: sfarfallio da scarica elettrica
+                const float rIn = rb * 1.06f, rOut = ring * 0.96f;
+                for (int i = 0; i < nb; ++i)
+                {
+                    const float dir = i % 2 == 0 ? 1.0f : -1.0f;
+                    const float start = phase * (1.8f + 0.35f * (float) i) * dir + (float) i * 2.4f;
+                    const float span = (0.7f + 1.1f * hash (i, tick, 7)) * (0.6f + 0.6f * lv);
+                    const int segs = 18;
+                    Path bolt;
+                    for (int s = 0; s <= segs; ++s)
+                    {
+                        const float t = (float) s / (float) segs;
+                        const float env = std::sin (t * MathConstants<float>::pi);   // le estremita' toccano il nucleo e l'anello
+                        const float rad = rIn + (rOut - rIn) * (0.5f + 0.5f * std::sin (t * 5.0f + (float) i))
+                                          + (hash (i, tick, s) - 0.5f) * (rOut - rIn) * 0.9f * env;
+                        const auto p = at (rad, start + span * t * dir);
+                        if (s == 0) bolt.startNewSubPath (p); else bolt.lineTo (p);
+                        // ramo che salta verso l'anello
+                        if (s == 6 + (int) (hash (i, tick, 51) * 6.0f) && hash (i, tick, 52) > 0.45f)
+                        {
+                            Path br; br.startNewSubPath (p);
+                            const float a0 = start + span * t * dir;
+                            for (int q = 1; q <= 4; ++q)
+                                br.lineTo (at (rad + (rOut + R * 0.06f - rad) * (float) q / 4.0f, a0 + (hash (i, tick, 60 + q) - 0.5f) * 0.25f));
+                            bolt.addPath (br);
+                        }
+                    }
+                    const float fl = (0.55f + 0.45f * hash (i, tick, 99)) * (0.5f + 0.5f * lv);
+                    g.setColour (accent.withAlpha (0.22f * fl)); g.strokePath (bolt, PathStrokeType (9.0f, PathStrokeType::mitered, PathStrokeType::rounded));
+                    g.setColour (accentLight.withAlpha (0.55f * fl)); g.strokePath (bolt, PathStrokeType (3.2f, PathStrokeType::mitered, PathStrokeType::rounded));
+                    g.setColour (Colour (0xfffff8f0).withAlpha (0.95f * fl)); g.strokePath (bolt, PathStrokeType (1.2f, PathStrokeType::mitered, PathStrokeType::rounded));
+                }
+                // scarica dal nucleo all'anello sui colpi forti
+                if (lv > 0.55f)
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        if (hash (i, tick, 200) > (lv - 0.45f) * 1.6f) continue;
+                        const float a0 = hash (i, tick, 201) * MathConstants<float>::twoPi;
+                        Path z; z.startNewSubPath (at (rb, a0));
+                        for (int q = 1; q <= 7; ++q)
+                            z.lineTo (at (rb + (ring - rb) * (float) q / 7.0f, a0 + (hash (i, tick, 210 + q) - 0.5f) * 0.22f));
+                        g.setColour (accentLight.withAlpha (0.5f)); g.strokePath (z, PathStrokeType (3.5f));
+                        g.setColour (Colours::white.withAlpha (0.95f)); g.strokePath (z, PathStrokeType (1.3f));
+                    }
+            }
+            // riflesso
+            g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.22f), c.x - rb * 0.35f, c.y - rb * 0.45f, Colours::white.withAlpha (0.0f), c.x - rb * 0.05f, c.y - rb * 0.1f, true));
+            g.fillEllipse (Rectangle<float> (rb * 0.7f, rb * 0.45f).withCentre ({ c.x - rb * 0.32f, c.y - rb * 0.45f }));
         }
 
         static PluginLook& get() { static PluginLook l; return l; }

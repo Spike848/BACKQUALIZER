@@ -177,7 +177,7 @@ namespace UiSelfTest
         // barra di stato con la CPU alta
         for (auto [cpu, col, name] : { std::tuple { 0.12f, Palette::violet.brighter (0.25f), "stato_bassa.png" }, std::tuple { 0.63f, Palette::fireYellow, "stato_media.png" }, std::tuple { 0.91f, Palette::danger, "stato_alta.png" } })
         {
-            struct Dark : Component { void paint (Graphics& g) override { g.fillAll (Colour (0xff0b0a11)); } } back;   // sul fondo vero della barra
+            struct Dark : Component { void paint (Graphics& g) override { g.fillAll (Colour (0xff0d0c0c)); } } back;   // sul fondo vero della barra
             StatusPills p;
             back.setSize (420, 30);
             back.addAndMakeVisible (p);

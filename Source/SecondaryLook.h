@@ -24,15 +24,8 @@ namespace Dlg
     {
         g.setColour (card);
         g.fillRoundedRectangle (r.toFloat(), cardRadius);
-        if (r.getHeight() > 70) Sangue::dried (g, r.toFloat(), 4.2f, cardRadius, 0.95f, 3.6f);
         g.setColour (hairline());
         g.drawRoundedRectangle (r.toFloat().reduced (0.5f), cardRadius, 1.0f);
-    }
-    /** Fondo di una finestra: nero, sangue che scende dal bordo alto e una pozza in basso. */
-    inline void drawWindow (juce::Graphics& g, juce::Rectangle<int> r)
-    {
-        g.fillAll (bg);
-        Sangue::dried (g, r.toFloat(), 5.0f, 0.0f, 0.95f, 5.0f);
     }
     inline void drawField (juce::Graphics& g, juce::Rectangle<int> r)
     {
@@ -228,7 +221,6 @@ public:
     void drawPopupMenuBackground (juce::Graphics& g, int w, int h) override
     {
         g.fillAll (findColour (juce::PopupMenu::backgroundColourId));
-        Sangue::dried (g, { 0.0f, 0.0f, (float) w, (float) h }, 3.2f, 0.0f, 0.85f, 4.0f);   // sottile: le voci si leggono bene
         if (! systemRounds()) { g.setColour (Dlg::hairline (0.16f)); g.drawRect (0, 0, w, h); }
     }
     void drawPopupMenuBackgroundWithOptions (juce::Graphics& g, int w, int h, const juce::PopupMenu::Options&) override { drawPopupMenuBackground (g, w, h); }
@@ -411,7 +403,6 @@ public:
             g.setColour (Dlg::bg);       g.fillRect (footer);
             g.setColour (Dlg::hairline()); g.fillRect (footer.withHeight (1));
         }
-        Sangue::dried (g, r.toFloat(), 4.6f, 0.0f, 0.95f, 4.2f);
         if (systemRounds()) DarkTitleBar::roundPopup (a);
         else { g.setColour (a.findColour (AlertWindow::outlineColourId)); g.drawRect (r); }
 
@@ -715,7 +706,6 @@ struct GenericEditor : juce::GenericAudioProcessorEditor
 {
     explicit GenericEditor (juce::AudioProcessor& p) : GenericAudioProcessorEditor (p) { setLookAndFeel (&look.get()); }
     ~GenericEditor() override { setLookAndFeel (nullptr); }
-    void paint (juce::Graphics& g) override { Dlg::drawWindow (g, getLocalBounds()); }
     juce::SharedResourcePointer<DialogLookAndFeel> look;
 };
 inline juce::AudioProcessorEditor* makeGenericEditor (juce::AudioProcessor& p) { return new GenericEditor (p); }
